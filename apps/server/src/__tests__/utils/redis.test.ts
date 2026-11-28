@@ -113,8 +113,11 @@ describe('utils/redis — lazy initialization', () => {
       socket: {
         reconnectStrategy: expect.any(Function),
         keepAlive: true,
+        keepAliveInitialDelay: 5000,
         connectTimeout: 10000,
       },
+      commandOptions: { timeout: undefined },
+      maintNotifications: 'disabled',
     });
     delete process.env.REDIS_URL;
   });

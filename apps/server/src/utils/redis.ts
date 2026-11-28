@@ -20,13 +20,41 @@ let redisConfigSub: RedisClientType;
 const REDIS_SOCKET_OPTIONS: NonNullable<RedisClientOptions<RedisModules, RedisFunctions, RedisScripts>['socket']> = {
   reconnectStrategy: (retries: number) => Math.min(retries * 50, 2000),
   keepAlive: true,
+  keepAliveInitialDelay: 5000,
   connectTimeout: 10000,
 };
+
+/**
+ * The options every Redis client of the server is made with (the pub/sub
+ * duplicates inherit them). Three of them state what major 5 of the client
+ * did by default and major 6 changed, so what the server does while Redis is
+ * away is the same under both:
+ *  - `commandOptions.timeout` undefined: a command issued while the
+ *    connection is down waits for the reconnect. By default major 6 rejects
+ *    it after 5 s, unsent. The few calls that must not wait bound themselves
+ *    (the statistics cache, the visibility resync's publish); the rest wait,
+ *    as they did.
+ *  - `maintNotifications` 'disabled': a connection's hand-shake sends no
+ *    maintenance-notification command. By default major 6 sends one, and
+ *    resolves the host's address for it; the server uses neither.
+ *  - `socket.keepAliveInitialDelay` 5000: the first keep-alive probe of an
+ *    idle connection (a subscriber's above all) goes out after 5 s. Major 6
+ *    waits 30 s by default.
+ * The wire protocol is the client's own default (RESP3 since major 6).
+ */
+export function redisClientOptions(url: string): RedisClientOptions<RedisModules, RedisFunctions, RedisScripts> {
+  return {
+    url,
+    socket: REDIS_SOCKET_OPTIONS,
+    commandOptions: { timeout: undefined },
+    maintNotifications: 'disabled',
+  };
+}
 
 export async function initRedis(): Promise<RedisClientType> {
   const url = process.env.REDIS_URL || 'redis://localhost:6379';
 
-  redisClient = createClient({ url, socket: REDIS_SOCKET_OPTIONS });
+  redisClient = createClient(redisClientOptions(url));
   redisClient.on('error', (err) => console.error('[Redis] Error:', err));
   await redisClient.connect();
 
