@@ -1,5 +1,5 @@
 import { E2E_CHANNEL_SCOPE_PREFIX, isE2EScopeStatesScope } from '@voxium/shared';
-import type { Prisma } from '../generated/prisma/client';
+import { Prisma } from '../generated/prisma/client';
 import { prisma } from './prisma';
 import { VALID_ATTACHMENT_KEY_RE } from './s3';
 import { deleteAttachmentBlobs } from './attachmentBlobs';
@@ -30,8 +30,10 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  * computed in SQL with an explicit CASE over the two sides, never with
  * PostgreSQL's two functions that pick the smaller of a pair: both ignore a
  * NULL, so one side's floor alone would purge the other person's visible
- * history. `created_at` and `cleared_at` are both `timestamp(3)`, compared
- * column to column inside the statement: no time travels as a parameter.
+ * history. That CASE is written ONCE (purgeFloorOf), and both the batch read
+ * and the nightly walk use it. `created_at` and `cleared_at` are both
+ * `timestamp(3)`, compared column to column inside the statement: no time
+ * travels as a parameter.
  *
  * THE GUARD. The rows of each batch are checked again in JavaScript, before
  * anything is deleted, against each live side's floor as an independent read
@@ -51,10 +53,13 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  *    shape only, as utils/attachmentBlobs.ts reads them) and deleted after
  *    the commit through deleteAttachmentBlobs (in the background, a storage
  *    failure logged; the nightly orphan sweep is the backstop);
- *  - a reply to it loses its link (messages.reply_to_id, SET NULL): a reply
- *    lives in the same conversation, and every person already gets that
- *    quote as absent (quoteForViewer: the quoted row is at or below their
- *    floor);
+ *  - a reply to it loses its link (messages.reply_to_id, SET NULL). A reply
+ *    lives in the same conversation. Before the purge, a person who can see
+ *    the reply is served it with its `replyToId` and no quote
+ *    (quoteForViewer: the quoted row is at or below their floor), and the
+ *    desktop shows it as a reply whose original message was deleted. After
+ *    the purge the link is NULL: the reply is served, and shown, as a plain
+ *    message, exactly as after any deletion of a quoted row;
  *  - a report on it loses its link (reports.message_id, SET NULL) and keeps
  *    its copy of the reported text (`message_content`).
  * The conversation row is never written (its `updated_at` orders both
@@ -76,20 +81,30 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  *     that lock they cannot change: the sides change only under FOR UPDATE
  *     (an account deletion), and a floor is written only by a removal, which
  *     takes the row FOR UPDATE first;
- *  3. the batch, oldest first (`created_at`, then `id`), locked FOR UPDATE in
- *     that order as it is read; the purge floor is computed by the CASE in
- *     this very statement;
+ *  3. the batch, oldest first (`created_at`, then `id`), at or below the
+ *     purge floor that purgeFloorOf computes in this very statement; in mode
+ *     `on` the rows are locked FOR UPDATE in that order as they are read, in
+ *     mode `count` it is a plain read that locks no row;
  *  4. the JavaScript check (the guard above);
  *  5. the live attachment keys of those rows;
  *  6. with mode `on`, ONE delete of exactly those ids.
  * The files go after the commit, only for committed batches. A conversation
  * is purged batch after batch until a batch comes back short, the cap of the
  * caller is reached, or the conversation is skipped. In mode `count` the same
- * statements run, the delete and the files excepted, and the next batch
- * starts after the last row read.
+ * reads run, without the message rows' lock, the delete and the files, and
+ * the next batch starts after the last row read. A count locks no message
+ * row and deletes nothing. The conversation row's FOR KEY SHARE SKIP LOCKED
+ * stays in both modes: a count waits for no row, and the only transaction
+ * that waits for it is a FOR UPDATE of that conversation row (a removal, an
+ * account deletion's settlement), until the end of one batch's reads; a
+ * conversation such a transaction already holds is counted as left for
+ * later. A count walks by the id of the last row it read, so that row,
+ * deleted before the next batch, ends that conversation's count early
+ * (counting only: nothing is deleted on a count).
  *
- * LOCK ORDER. Ours: the conversation row (FOR KEY SHARE), then the batch's
- * message rows (FOR UPDATE, oldest first), then, through the delete's own
+ * LOCK ORDER (mode `on`; a count waits for no row, see above). Ours: the
+ * conversation row (FOR KEY SHARE), then the batch's message rows (FOR
+ * UPDATE, oldest first), then, through the delete's own
  * foreign-key actions at the end of its statement, the reaction and
  * attachment rows of those messages (deleted), the replies to them (updated,
  * reply_to_id NULL) and the reports on them (updated, message_id NULL). It
@@ -118,10 +133,12 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  *    take the reply row (FOR NO KEY UPDATE, the strength of an update that
  *    changes no key column). When the edit is first, our SET NULL waits for
  *    its commit; when we are first, the edit waits for ours and then updates
- *    the row as we left it: its content and edit time land, its quote reads
- *    as absent, which is what everyone already saw of it. The delete of
- *    one's own message unlinks the replies to it, which are newer rows: it
- *    takes a parent before its replies, as we do.
+ *    the row as we left it: its content and edit time land on a row whose
+ *    link is now NULL, so the edited reply is served as a plain message, as
+ *    any reply is once its quoted row is deleted (before the purge it was
+ *    served with its link and no quote). The delete of one's own message
+ *    unlinks the replies to it, which are newer rows: it takes a parent
+ *    before its replies, as we do.
  *  - removeConversationForUser and the real deletion it may run: the
  *    conversation FOR UPDATE FIRST. Held: we skip (step 1). Not yet: it waits
  *    for our batch at its first statement, holding nothing. No cycle.
@@ -173,7 +190,21 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  *  - another purge of the same conversation (the event path of another node,
  *    or the nightly pass): the shared FOR KEY SHARE, then the same rows FOR
  *    UPDATE in the same order: one waits for the other at the first row they
- *    share, then passes over what the other deleted.
+ *    share, then passes over what the other deleted. A count of it meets
+ *    either without waiting: it locks no message row.
+ *  - the attachment expiry (utils/attachmentCleanup.ts): one statement of its
+ *    own that marks up to 100 live attachment rows expired, in the order its
+ *    plan visits them, while our delete's cascade deletes the attachment rows
+ *    message by message. No common order exists between the two (the
+ *    expiry's depends on the planner), so when both hold attachment rows of
+ *    one batch at once they can close a cycle: PostgreSQL aborts one side.
+ *    Ours runs again whole; the expiry's statement fails, its run records the
+ *    failure, and its next run marks what is left. Neither holds anything
+ *    else the other needs.
+ *  - the report retention (utils/reportRetention.ts): it deletes reports
+ *    FOR UPDATE SKIP LOCKED, so it never waits for a report row our SET NULL
+ *    holds; ours waits for its statement on a row it holds, and it holds
+ *    nothing we need.
  * The mark-read upsert writes only a read row, without the conversation's
  * lock; we lock no read row, and a read row it inserts has no floor.
  *
@@ -187,20 +218,30 @@ import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMod
  * drops, the nightly pass finds). Each event first asks the mode of the job
  * `unreachable-rows` (jobModeNow, utils/jobs.ts): only `on` purges, at most
  * UNREACHABLE_EVENT_MAX_ROWS rows (the rest is the nightly pass's); `count`,
- * `off` and a mode that cannot be read do nothing at all, not one statement.
+ * `off` and a mode that cannot be read send no statement on messages (the
+ * mode read is the only statement such an event sends) and delete nothing.
  * No run is recorded for an event; one that deleted something logs one line
  * with counts only.
  *
  * THE NIGHTLY PASS (runUnreachableRows: the job `unreachable-rows` of the
  * registry, utils/jobs.ts, in its mode, under its own cluster lock):
- *  A1. the conversations that may hold such rows: a keyset walk of
- *      `conversation_reads` by its primary key over the rows with a floor,
- *      each conversation taken at the read row of its smallest user id with
- *      a floor only (a conversation both people cleared is counted once), and
- *      only when a message lies at or below that floor (a necessary
- *      condition, never a decision: the purge floor is never above it). Each
- *      is purged by the rule above, up to UNREACHABLE_NIGHT_MAX_MESSAGES rows
- *      a night.
+ *  A1. the conversations that can hold such rows: a keyset walk of
+ *      `conversation_reads` over the rows with a floor, in the order of its
+ *      primary key (user_id, conversation_id), each conversation taken at the
+ *      read row of its smallest user id with a floor only (taken, and
+ *      counted, once), and only while the rule's own necessary condition
+ *      holds: every live side has a floor, at least one side is live, and
+ *      the conversation's OLDEST message lies at or below the PURGE floor,
+ *      computed by the same sub-select as the batch read (purgeFloorOf). The
+ *      oldest message is read by one ordered probe of the messages index on
+ *      (conversation_id, created_at), so what a read row costs the walk does
+ *      not grow with the messages of its conversation or of the table. A
+ *      conversation of two people that only one of them cleared, or whose
+ *      rows all lie between two floors, is never taken. The walk decides
+ *      nothing: each
+ *      conversation it names is purged
+ *      by the rule above (the lock, the reads again, the JavaScript check),
+ *      up to UNREACHABLE_NIGHT_MAX_MESSAGES rows a night.
  *  A2. the history-key backups (`e2e_message_key_backups`) whose scope no
  *      longer exists: a direct conversation's id (OPAQUE_ID_RE) that names no
  *      conversation, or `ch:` and a channel id that names no secure channel
@@ -338,8 +379,9 @@ function purgeBatch(conversationId: string, mode: 'on' | 'count', limit: number,
     const floors = sides ? liveSideFloors(sides) : null;
     if (!floors) return { kind: 'nothing' };
 
-    // 3. the batch, the floor computed by the CASE, the rows locked oldest first
-    const rows = await readBatch(tx, conversationId, limit, after);
+    // 3. the batch, the floor computed by the CASE, the rows locked oldest
+    // first when they are to be deleted
+    const rows = await readBatch(tx, conversationId, mode, limit, after);
     if (rows.length === 0) return { kind: 'nothing' };
 
     // 4. every row again, in JavaScript, against every live side's floor
@@ -365,18 +407,18 @@ function purgeBatch(conversationId: string, mode: 'on' | 'count', limit: number,
 }
 
 /**
- * The oldest rows of the conversation at or below the purge floor, after the
- * row `after` when one is given, locked FOR UPDATE in the order they are
- * read. The floor is the explicit CASE over the two sides (see the header):
- * NULL, which selects nothing, whenever a live side has no floor or both
- * sides are NULL; the other side's floor when one side is NULL; otherwise the
- * smaller of the two.
+ * The purge floor of ONE conversation, as a scalar sub-select: the one copy
+ * of the rule's CASE in the source, which the batch read and the nightly
+ * walk both use. `conversation` names the conversation: a parameter (the
+ * batch) or a column of the statement around it (the walk). The explicit
+ * CASE over the two sides (see the header): NULL, which compares true with
+ * nothing and so selects nothing, whenever a live side has no floor (no read
+ * row, or one without `cleared_at`) or both sides are NULL; the other side's
+ * floor when one side is NULL; otherwise the smaller of the two. NULL too
+ * when the conversation is gone (the sub-select returns no row).
  */
-function readBatch(tx: Prisma.TransactionClient, conversationId: string, limit: number, after: string | null) {
-  return tx.$queryRaw<Array<{ id: string; createdAt: Date }>>`
-    SELECT m.id, m.created_at AS "createdAt"
-    FROM messages m
-    JOIN (
+function purgeFloorOf(conversation: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`(
       SELECT CASE
         WHEN c.user1_id IS NULL AND c.user2_id IS NULL THEN NULL
         WHEN c.user1_id IS NOT NULL AND r1.cleared_at IS NULL THEN NULL
@@ -385,17 +427,33 @@ function readBatch(tx: Prisma.TransactionClient, conversationId: string, limit: 
         WHEN c.user2_id IS NULL THEN r1.cleared_at
         WHEN r1.cleared_at <= r2.cleared_at THEN r1.cleared_at
         ELSE r2.cleared_at
-      END AS purge_floor
+      END
       FROM conversations c
       LEFT JOIN conversation_reads r1 ON r1.conversation_id = c.id AND r1.user_id = c.user1_id
       LEFT JOIN conversation_reads r2 ON r2.conversation_id = c.id AND r2.user_id = c.user2_id
-      WHERE c.id = ${conversationId}
-    ) f ON m.created_at <= f.purge_floor
+      WHERE c.id = ${conversation}
+    )`;
+}
+
+/** The lock of a batch that is to be deleted (mode `on` only): the message rows, in the order they are read. */
+const LOCK_BATCH_ROWS = Prisma.sql`FOR UPDATE OF m`;
+
+/**
+ * The oldest rows of the conversation at or below the purge floor
+ * (purgeFloorOf), after the row `after` when one is given. Mode `on` locks
+ * them FOR UPDATE in the order they are read; mode `count` reads them
+ * without any lock.
+ */
+function readBatch(tx: Prisma.TransactionClient, conversationId: string, mode: 'on' | 'count', limit: number, after: string | null) {
+  return tx.$queryRaw<Array<{ id: string; createdAt: Date }>>`
+    SELECT m.id, m.created_at AS "createdAt"
+    FROM messages m
     WHERE m.conversation_id = ${conversationId}
+      AND m.created_at <= ${purgeFloorOf(Prisma.sql`${conversationId}`)}
       AND (${after}::text IS NULL OR (m.created_at, m.id) > (SELECT a.created_at, a.id FROM messages a WHERE a.id = ${after}))
     ORDER BY m.created_at, m.id
     LIMIT ${limit}
-    FOR UPDATE OF m`;
+    ${mode === 'on' ? LOCK_BATCH_ROWS : Prisma.empty}`;
 }
 
 /** The live attachment files of `messageIds`: expired rows hold no file, and only keys of the attachment shape ever reach the store. */
@@ -453,8 +511,9 @@ let queueFullWarned = false;
  * After a committed removal that cleared (and kept) a conversation, or an
  * account deletion or hygiene sweep batch that kept conversations for the
  * other person: queue one purge per conversation on this node's chain (see
- * the header). Returns at once; never throws, never waits, and does nothing
- * unless the job `unreachable-rows` is `on` when the event's turn comes.
+ * the header). Returns at once; never throws, never waits, and sends no
+ * statement on messages unless the job `unreachable-rows` is `on` when the
+ * event's turn comes (the mode read is the one statement it sends otherwise).
  */
 export function purgeUnreachableAfterEvent(conversationIds: readonly string[]): void {
   for (const conversationId of conversationIds) {
@@ -612,7 +671,7 @@ export async function sweepUnreachableRows(run?: JobRun): Promise<UnreachableRow
   return result;
 }
 
-/** A1: the conversations that may hold unreachable rows, each purged by the rule (see the header). */
+/** A1: the conversations that can hold unreachable rows, each purged by the rule (see the header). */
 async function sweepMessages(result: UnreachableRowsResult): Promise<void> {
   let after = { userId: '', conversationId: '' };
   for (;;) {
@@ -625,10 +684,12 @@ async function sweepMessages(result: UnreachableRowsResult): Promise<void> {
           SELECT 1 FROM conversation_reads o
           WHERE o.conversation_id = r.conversation_id AND o.cleared_at IS NOT NULL AND o.user_id < r.user_id
         )
-        AND EXISTS (
-          SELECT 1 FROM messages m
-          WHERE m.conversation_id = r.conversation_id AND m.created_at <= r.cleared_at
-        )
+        AND (
+          SELECT m.created_at FROM messages m
+          WHERE m.conversation_id = r.conversation_id
+          ORDER BY m.created_at
+          LIMIT 1
+        ) <= ${purgeFloorOf(Prisma.sql`r.conversation_id`)}
       ORDER BY r.user_id, r.conversation_id
       LIMIT ${UNREACHABLE_CANDIDATE_PAGE}`;
     for (const candidate of page) {

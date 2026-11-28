@@ -1,11 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Prisma } from '../../generated/prisma/client';
 import { lazyStatement } from '../helpers/lazyStatement';
 
 // The messages nobody can reach any more (utils/unreachableRows.ts): the rule
 // in JavaScript, and one conversation's purge, batch by batch, on a
 // transaction client that records each statement when it RUNS. The
-// statements themselves are proven on PostgreSQL; here their text, their
+// statements are not run on a database in this file: here their text, their
 // order, and what the code does with their answers.
+
+/** A tagged-template call as the driver gets it: nested Prisma.sql fragments inlined, their values in place. */
+function flatten(strings: TemplateStringsArray, values: unknown[]): { sql: string; values: unknown[] } {
+  const q = Prisma.sql(strings, ...values);
+  return { sql: q.sql, values: q.values };
+}
 
 const h = vi.hoisted(() => ({
   ran: [] as string[],
@@ -36,8 +45,8 @@ function answer(name: string, fallback: unknown): unknown {
 }
 
 const tx = {
-  $queryRaw: vi.fn((strings: TemplateStringsArray, ...values: unknown[]) => {
-    const sql = strings.join('?');
+  $queryRaw: vi.fn((strings: TemplateStringsArray, ...given: unknown[]) => {
+    const { sql, values } = flatten(strings, given);
     h.raw.push({ sql, values });
     const name = rawName(sql);
     return lazyStatement(h.ran, name, answer(name, []));
@@ -169,29 +178,57 @@ describe('the rule: who must have a floor, and which floor counts', () => {
   });
 });
 
+/** The purge floor's sub-select, as both statements that use it carry it, up to the conversation it names. */
+const PURGE_FLOOR_SQL = '( SELECT CASE '
+  + 'WHEN c.user1_id IS NULL AND c.user2_id IS NULL THEN NULL '
+  + 'WHEN c.user1_id IS NOT NULL AND r1.cleared_at IS NULL THEN NULL '
+  + 'WHEN c.user2_id IS NOT NULL AND r2.cleared_at IS NULL THEN NULL '
+  + 'WHEN c.user1_id IS NULL THEN r2.cleared_at '
+  + 'WHEN c.user2_id IS NULL THEN r1.cleared_at '
+  + 'WHEN r1.cleared_at <= r2.cleared_at THEN r1.cleared_at '
+  + 'ELSE r2.cleared_at END '
+  + 'FROM conversations c '
+  + 'LEFT JOIN conversation_reads r1 ON r1.conversation_id = c.id AND r1.user_id = c.user1_id '
+  + 'LEFT JOIN conversation_reads r2 ON r2.conversation_id = c.id AND r2.user_id = c.user2_id '
+  + 'WHERE c.id = ';
+
 describe('the batch statement', () => {
   it('computes the floor with an explicit CASE over the two sides, never LEAST or MIN over the pair', async () => {
     await purgeUnreachableConversation('conv-1', 'on', 50_000);
     const [sql] = sqlOf('read: batch');
-    expect(sql).toContain(
-      'SELECT CASE '
-      + 'WHEN c.user1_id IS NULL AND c.user2_id IS NULL THEN NULL '
-      + 'WHEN c.user1_id IS NOT NULL AND r1.cleared_at IS NULL THEN NULL '
-      + 'WHEN c.user2_id IS NOT NULL AND r2.cleared_at IS NULL THEN NULL '
-      + 'WHEN c.user1_id IS NULL THEN r2.cleared_at '
-      + 'WHEN c.user2_id IS NULL THEN r1.cleared_at '
-      + 'WHEN r1.cleared_at <= r2.cleared_at THEN r1.cleared_at '
-      + 'ELSE r2.cleared_at END AS purge_floor',
-    );
-    expect(sql).toContain('LEFT JOIN conversation_reads r1 ON r1.conversation_id = c.id AND r1.user_id = c.user1_id');
-    expect(sql).toContain('LEFT JOIN conversation_reads r2 ON r2.conversation_id = c.id AND r2.user_id = c.user2_id');
-    // at or below: the complement of the visibility rule's strict "above"
-    expect(sql).toContain(') f ON m.created_at <= f.purge_floor');
+    // at or below: the complement of the visibility rule's strict "above",
+    // against the purge floor of the conversation the batch reads
+    expect(sql).toContain(`WHERE m.conversation_id = ? AND m.created_at <= ${PURGE_FLOOR_SQL}? )`);
     expect(sql).not.toMatch(/\bLEAST\s*\(/i);
     expect(sql).not.toMatch(/\bMIN\s*\(/i);
     expect(sql).not.toMatch(/\bGREATEST\s*\(/i);
-    // the oldest first, locked in that order, the messages only
+  });
+
+  it('the CASE is written once in the source, and nowhere a function that skips a NULL', () => {
+    const source = readFileSync(resolve(__dirname, '../../utils/unreachableRows.ts'), 'utf8');
+    const code = source.split(/\r?\n/).filter((line) => !/^\s*(\*|\/\/|\/\*)/.test(line)).join('\n');
+    expect(code.match(/SELECT CASE/g)).toHaveLength(1);
+    expect(code.match(/WHEN r1\.cleared_at <= r2\.cleared_at THEN r1\.cleared_at/g)).toHaveLength(1);
+    expect(code).not.toMatch(/(?<!Math\.)\b(LEAST|MIN)\s*\(/i);
+  });
+
+  it('mode on: the oldest first, locked in that order, the messages only', async () => {
+    await purgeUnreachableConversation('conv-1', 'on', 50_000);
+    const [sql] = sqlOf('read: batch');
     expect(sql).toMatch(/ORDER BY m\.created_at, m\.id LIMIT \? FOR UPDATE OF m$/);
+  });
+
+  it('mode count: the same read with no row lock at all; the conversation row keeps its FOR KEY SHARE SKIP LOCKED', async () => {
+    await purgeUnreachableConversation('conv-1', 'count', 50_000);
+    const [sql] = sqlOf('read: batch');
+    expect(sql).toMatch(/ORDER BY m\.created_at, m\.id LIMIT \?$/);
+    expect(sql).not.toMatch(/\bFOR\s+(UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b/i);
+    expect(sql).toContain(`WHERE m.conversation_id = ? AND m.created_at <= ${PURGE_FLOOR_SQL}? )`);
+    expect(sqlOf('lock: conversation')).toEqual(['SELECT id FROM conversations WHERE id = ? FOR KEY SHARE SKIP LOCKED']);
+    // and nothing else of a count takes a lock
+    for (const name of ['read: attachment keys']) {
+      for (const s of sqlOf(name)) expect(s).not.toMatch(/\bFOR\s+(UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b/i);
+    }
   });
 
   it('sends no time as a parameter: every comparison is between columns', async () => {
@@ -372,7 +409,7 @@ describe('a batch: the statements in the order they RUN', () => {
   });
 });
 
-describe('mode count: the same reads under the same locks, nothing deleted', () => {
+describe('mode count: the same reads, no message row locked, nothing deleted', () => {
   it('reads batch after batch from the last row read, deletes nothing and hands no file to the store', async () => {
     h.answers.set('read: batch', [rowsOf(UNREACHABLE_BATCH), rowsOf(4, UNREACHABLE_BATCH)]);
     h.answers.set('read: attachment keys', [[{ s3Key: 'attachments/dm-conv-1/abc-one.png' }], []]);
@@ -412,7 +449,7 @@ describe('the event path: one purge per conversation, after the commit, never aw
     restoreJobStore();
   });
 
-  it('mode count, the default with nothing stored: the mode is read and not one statement runs', async () => {
+  it('mode count, the default with nothing stored: the mode is read and no statement on messages runs', async () => {
     purgeUnreachableAfterEvent(['conv-1']);
     await unreachableEventsSettled();
 
@@ -525,7 +562,10 @@ describe('the event path: one purge per conversation, after the commit, never aw
 
   it('one event deletes at most UNREACHABLE_EVENT_MAX_ROWS rows; the rest is left to the nightly pass', async () => {
     jobs.modes.set('unreachable-rows', 'on');
-    h.answers.set('read: batch', [() => rowsOf(UNREACHABLE_BATCH)]);
+    // more full batches than the cap allows, then none: without the cap the
+    // purge would take all 60
+    let served = 0;
+    h.answers.set('read: batch', [() => (served++ < 60 ? rowsOf(UNREACHABLE_BATCH) : [])]);
     h.answers.set('delete: messages', [() => rowsOf(UNREACHABLE_BATCH).map((r) => ({ id: r.id }))]);
     h.answers.set('read: attachment keys', [[]]);
 
