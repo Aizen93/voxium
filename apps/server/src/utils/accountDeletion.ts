@@ -16,6 +16,7 @@ import { emitToModerators } from './moderatorAudience';
 import { isFeatureEnabled } from './featureFlags';
 import { lockConversationsOfAccount, settleConversationsOfDeletedAccount, type DeletedAccountConversations } from './conversationLifecycle';
 import { settleReportsOfDeletedAccounts } from './reportSettlement';
+import { purgeUnreachableAfterEvent } from './unreachableRows';
 import { getIO } from '../websocket/socketServer';
 import { endDMCall } from '../websocket/dmVoiceHandler';
 import { deletedParticipantId } from './deletedParticipant';
@@ -159,6 +160,15 @@ export async function deleteUserAccount(userId: string, opts: { reason: string; 
   if (target.avatarUrl) {
     const avatar = target.avatarUrl;
     await afterCommit('the avatar cleanup (the orphan sweep will reclaim it)', () => deleteFromS3(avatar));
+  }
+
+  // A conversation kept for the other person has one live side left: what
+  // lies at or below that person's floor, when they have one, now reaches
+  // nobody, and is deleted in the background, after every notice above
+  // (utils/unreachableRows.ts; never awaited, and no statement on messages
+  // unless the job `unreachable-rows` is on)
+  if (conversations.kept.length > 0) {
+    await afterCommit('the purge of unreachable messages', () => { purgeUnreachableAfterEvent(conversations.kept); });
   }
 }
 

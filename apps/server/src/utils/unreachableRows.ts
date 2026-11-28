@@ -7,7 +7,7 @@ import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from './tra
 import { isAboveFloor, SIDE_STATE_SELECT, type ConversationSideState } from './conversationVisibility';
 import { msUntilDailySlot, withClusterLock, wasSkipped, type ClusterLockSkip } from './dailySchedule';
 import { describeCaughtError, loggableError } from './loggableError';
-import { runJob, resultOf, noteClusterLock, type JobRun, type RunMode } from './jobs';
+import { jobModeNow, runJob, resultOf, noteClusterLock, type JobRun, type RunMode } from './jobs';
 
 /**
  * The messages of a direct conversation that nobody can reach any more:
@@ -177,6 +177,20 @@ import { runJob, resultOf, noteClusterLock, type JobRun, type RunMode } from './
  * The mark-read upsert writes only a read row, without the conversation's
  * lock; we lock no read row, and a read row it inserts has no floor.
  *
+ * THE EVENT PATH (purgeUnreachableAfterEvent): the set of such rows grows only
+ * when a floor is raised (a removal with `clearHistory`) or a side becomes
+ * NULL (an account deletion, or a hygiene sweep batch, that keeps the
+ * conversation for the other person). Right after the COMMIT of each, after
+ * its notices, never inside its transaction and never awaited by its
+ * request: one event per conversation, queued on one chain per node (events
+ * of a node run one after the other; nothing is persisted: what a restart
+ * drops, the nightly pass finds). Each event first asks the mode of the job
+ * `unreachable-rows` (jobModeNow, utils/jobs.ts): only `on` purges, at most
+ * UNREACHABLE_EVENT_MAX_ROWS rows (the rest is the nightly pass's); `count`,
+ * `off` and a mode that cannot be read do nothing at all, not one statement.
+ * No run is recorded for an event; one that deleted something logs one line
+ * with counts only.
+ *
  * THE NIGHTLY PASS (runUnreachableRows: the job `unreachable-rows` of the
  * registry, utils/jobs.ts, in its mode, under its own cluster lock):
  *  A1. the conversations that may hold such rows: a keyset walk of
@@ -208,6 +222,10 @@ import { runJob, resultOf, noteClusterLock, type JobRun, type RunMode } from './
 
 /** Message rows per batch, and per transaction. */
 export const UNREACHABLE_BATCH = 1000;
+/** Rows one event deletes at most; the rest waits for the nightly pass. */
+export const UNREACHABLE_EVENT_MAX_ROWS = 50_000;
+/** Events waiting on this node's chain at most; one more is left to the nightly pass. */
+export const UNREACHABLE_EVENT_QUEUE_MAX = 10_000;
 /** Message rows the nightly pass deletes (or counts) at most. */
 export const UNREACHABLE_NIGHT_MAX_MESSAGES = 50_000;
 /** History-key backup rows the nightly pass deletes (or counts) at most. */
@@ -420,6 +438,61 @@ export async function purgeUnreachableConversation(conversationId: string, mode:
     if (mode === 'on' && batch.keys.length > 0) deleteAttachmentBlobs(batch.keys, LOG_PREFIX, 'unreachable direct messages');
     if (batch.rows < limit) return result;
     if (mode === 'count') after = batch.lastId;
+  }
+}
+
+// ─── The event path ─────────────────────────────────────────────────────────
+
+/** This node's events, one after the other: never rejects. */
+let eventChain: Promise<void> = Promise.resolve();
+let eventsWaiting = 0;
+/** One warning per stretch of a full queue. */
+let queueFullWarned = false;
+
+/**
+ * After a committed removal that cleared (and kept) a conversation, or an
+ * account deletion or hygiene sweep batch that kept conversations for the
+ * other person: queue one purge per conversation on this node's chain (see
+ * the header). Returns at once; never throws, never waits, and does nothing
+ * unless the job `unreachable-rows` is `on` when the event's turn comes.
+ */
+export function purgeUnreachableAfterEvent(conversationIds: readonly string[]): void {
+  for (const conversationId of conversationIds) {
+    if (eventsWaiting >= UNREACHABLE_EVENT_QUEUE_MAX) {
+      if (!queueFullWarned) {
+        queueFullWarned = true;
+        console.warn(`${LOG_PREFIX} ${UNREACHABLE_EVENT_QUEUE_MAX} purges are already waiting on this node; the conversations of further removals are left to the nightly pass`);
+      }
+      continue;
+    }
+    eventsWaiting++;
+    eventChain = eventChain
+      .then(() => purgeAtEvent(conversationId))
+      .catch((err: unknown) => {
+        console.error(`${LOG_PREFIX} A purge after a removal or an account deletion failed:`, describeCaughtError(err));
+      })
+      .finally(() => {
+        eventsWaiting--;
+        if (eventsWaiting === 0) queueFullWarned = false;
+      });
+  }
+}
+
+/** The events queued so far on this node, settled. For tests: nothing in the server waits on it. */
+export function unreachableEventsSettled(): Promise<void> {
+  return eventChain;
+}
+
+async function purgeAtEvent(conversationId: string): Promise<void> {
+  try {
+    // The job's mode, read now from the database: anything but `on` reads no message
+    if ((await jobModeNow('unreachable-rows')) !== 'on') return;
+    const purge = await purgeUnreachableConversation(conversationId, 'on', UNREACHABLE_EVENT_MAX_ROWS);
+    if (purge.messages > 0) {
+      console.log(`${LOG_PREFIX} Deleted ${purge.messages} message(s) nobody can reach any more, with ${purge.files} attachment file(s), after a removal or an account deletion${purge.capped ? '; the rest is left to the nightly pass' : ''}`);
+    }
+  } catch (err) {
+    console.error(`${LOG_PREFIX} The purge of messages nobody can reach failed after a removal or an account deletion; the nightly pass takes what is left:`, describeCaughtError(err));
   }
 }
 

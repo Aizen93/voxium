@@ -31,6 +31,7 @@ import {
 } from '../utils/conversationLifecycle';
 import { describeCaughtError, describeStoreError } from '../utils/loggableError';
 import { encodeDmListCursor, decodeDmListCursor } from '../utils/dmListCursor';
+import { purgeUnreachableAfterEvent } from '../utils/unreachableRows';
 
 /**
  * The early refusal of a write in a conversation whose other side's account
@@ -871,6 +872,19 @@ dmRouter.delete('/:conversationId', rateLimitInteract, async (req: Request<{ con
         io.in(rooms).socketsLeave(rooms);
       } catch (err) {
         logRemovalFanOutFailure(conversationId, 'the cluster room leave', err);
+      }
+    }
+
+    // A floor raised in a conversation that is kept: the messages at or below
+    // every live side's floor now reach nobody, and are deleted in the
+    // background, after the notices above (utils/unreachableRows.ts; never
+    // awaited, and no statement on messages unless the job `unreachable-rows`
+    // is on)
+    if (!removal.deleted && removal.clearedUntil) {
+      try {
+        purgeUnreachableAfterEvent([conversationId]);
+      } catch (err) {
+        logRemovalFanOutFailure(conversationId, 'the purge of unreachable messages', err);
       }
     }
 

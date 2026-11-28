@@ -72,10 +72,15 @@ import {
   liveSideFloors,
   reachableByNobody,
   purgeUnreachableConversation,
+  purgeUnreachableAfterEvent,
+  unreachableEventsSettled,
   UnreachableRowsGuardError,
   UNREACHABLE_BATCH,
+  UNREACHABLE_EVENT_MAX_ROWS,
+  UNREACHABLE_EVENT_QUEUE_MAX,
 } from '../../utils/unreachableRows';
 import { LOCK_WAIT_TRANSACTION_OPTIONS } from '../../utils/transactionRetry';
+import { useFakeJobStore, restoreJobStore, type FakeJobStore } from '../helpers/jobStoreFake';
 
 const FLOOR_A = new Date('2026-11-20T10:00:00.000Z');
 const FLOOR_B = new Date('2026-11-21T10:00:00.000Z');
@@ -387,5 +392,172 @@ describe('mode count: the same reads under the same locks, nothing deleted', () 
   it('the guard runs in count mode too: a count never passes a row a participant can see', async () => {
     h.answers.set('read: batch', [[{ id: 'm-visible', createdAt: ms(FLOOR_A, 1) }]]);
     await expect(purgeUnreachableConversation('conv-1', 'count', 50_000)).rejects.toBeInstanceOf(UnreachableRowsGuardError);
+  });
+});
+
+// ─── The event path ─────────────────────────────────────────────────────────
+
+describe('the event path: one purge per conversation, after the commit, never awaited', () => {
+  let jobs: FakeJobStore;
+  let log: ReturnType<typeof vi.spyOn>;
+  let error: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    jobs = useFakeJobStore();
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(async () => {
+    await unreachableEventsSettled();
+    restoreJobStore();
+  });
+
+  it('mode count, the default with nothing stored: the mode is read and not one statement runs', async () => {
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(jobs.readMode).toHaveBeenCalledWith('unreachable-rows');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(h.ran).toEqual([]);
+    expect(jobs.insertRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['off', 'count'])('mode %s stored: nothing runs', async (mode) => {
+    jobs.modes.set('unreachable-rows', mode);
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(h.ran).toEqual([]);
+  });
+
+  it('a mode that cannot be read: nothing runs, one error line, never the default', async () => {
+    jobs.readMode.mockRejectedValue(new Error('connection terminated'));
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0][0])).toContain('[Jobs] The mode of unreachable-rows could not be read');
+  });
+
+  it('mode on: the conversation is purged by the rule, and one line says so with counts only; no run is recorded', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(h.ran).toEqual(['BEGIN', 'lock: conversation', 'read: sides (typed)', 'read: batch', 'read: attachment keys', 'delete: messages', 'COMMIT']);
+    expect(deleteBlobs).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith('[Unreachable] Deleted 3 message(s) nobody can reach any more, with 1 attachment file(s), after a removal or an account deletion');
+    expect(jobs.insertRun).not.toHaveBeenCalled();
+  });
+
+  it('nothing to delete: no line', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    h.answers.set('read: batch', [[]]);
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it('returns at once: nothing, not even the mode read, has run when it returns', () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    expect(purgeUnreachableAfterEvent(['conv-1', 'conv-2'])).toBeUndefined();
+    expect(jobs.readMode).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('events of one node run one after the other', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const began: string[] = [];
+    let transactions = 0;
+    vi.mocked(prisma.$transaction).mockImplementation((async (fn: (client: unknown) => Promise<unknown>) => {
+      const n = transactions++;
+      began.push(`begin ${n}`);
+      if (n === 0) await held;
+      const result = await fn(tx);
+      began.push(`end ${n}`);
+      return result;
+    }) as never);
+
+    purgeUnreachableAfterEvent(['conv-1']);
+    purgeUnreachableAfterEvent(['conv-2']);
+    await vi.waitFor(() => expect(began).toEqual(['begin 0']));
+    // the second waits for the first, however long it takes
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(began).toEqual(['begin 0']);
+    release();
+    await unreachableEventsSettled();
+    expect(began).toEqual(['begin 0', 'end 0', 'begin 1', 'end 1']);
+    expect(tx.$queryRaw.mock.calls.map((c) => c[1])[0]).toBe('conv-1');
+  });
+
+  it('a purge that fails is logged by its description and the next event still runs', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    let calls = 0;
+    vi.mocked(prisma.$transaction).mockImplementation((async (fn: (client: unknown) => Promise<unknown>) => {
+      if (calls++ === 0) throw Object.assign(new Error('Transaction API error: Transaction already closed'), { name: 'PrismaClientKnownRequestError', code: 'P2028' });
+      return fn(tx);
+    }) as never);
+
+    purgeUnreachableAfterEvent(['conv-1', 'conv-2']);
+    await unreachableEventsSettled();
+
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe('[Unreachable] The purge of messages nobody can reach failed after a removal or an account deletion; the nightly pass takes what is left:');
+    expect(typeof error.mock.calls[0][1]).toBe('string');
+    expect(calls).toBe(2);
+    expect(h.ran).toContain('delete: messages');
+  });
+
+  it('a batch the guard refuses: one error line with counts and no id, nothing of it deleted', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    h.answers.set('read: batch', [[{ id: 'm-visible', createdAt: ms(FLOOR_A, 1) }]]);
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(h.ran).not.toContain('delete: messages');
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][1]).toBe('A batch of 1 message(s) held 1 that a participant can still see; the batch was refused and nothing of it was deleted');
+  });
+
+  it('one event deletes at most UNREACHABLE_EVENT_MAX_ROWS rows; the rest is left to the nightly pass', async () => {
+    jobs.modes.set('unreachable-rows', 'on');
+    h.answers.set('read: batch', [() => rowsOf(UNREACHABLE_BATCH)]);
+    h.answers.set('delete: messages', [() => rowsOf(UNREACHABLE_BATCH).map((r) => ({ id: r.id }))]);
+    h.answers.set('read: attachment keys', [[]]);
+
+    purgeUnreachableAfterEvent(['conv-1']);
+    await unreachableEventsSettled();
+
+    expect(UNREACHABLE_EVENT_MAX_ROWS).toBe(50_000);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(UNREACHABLE_EVENT_MAX_ROWS / UNREACHABLE_BATCH);
+    expect(log).toHaveBeenCalledWith(`[Unreachable] Deleted ${UNREACHABLE_EVENT_MAX_ROWS} message(s) nobody can reach any more, with 0 attachment file(s), after a removal or an account deletion; the rest is left to the nightly pass`);
+  });
+
+  it('a full queue leaves further conversations to the nightly pass, with one warning', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    jobs.readMode.mockImplementationOnce(async () => { await held; return 'off'; });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    purgeUnreachableAfterEvent(Array.from({ length: UNREACHABLE_EVENT_QUEUE_MAX + 3 }, (_, i) => `conv-${i}`));
+    purgeUnreachableAfterEvent(['conv-late']);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(`[Unreachable] ${UNREACHABLE_EVENT_QUEUE_MAX} purges are already waiting on this node; the conversations of further removals are left to the nightly pass`);
+    release();
+    await unreachableEventsSettled();
+    // each queued event read the mode once (off for the first, the default
+    // count for the others: nothing ran), and the ones left out never ran
+    expect(jobs.readMode).toHaveBeenCalledTimes(UNREACHABLE_EVENT_QUEUE_MAX);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+
+    // the queue drained: a new event is taken again
+    purgeUnreachableAfterEvent(['conv-after']);
+    await unreachableEventsSettled();
+    expect(jobs.readMode).toHaveBeenCalledTimes(UNREACHABLE_EVENT_QUEUE_MAX + 1);
   });
 });
