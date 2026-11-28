@@ -1,0 +1,370 @@
+import type { Prisma } from '../generated/prisma/client';
+import { prisma } from './prisma';
+import { VALID_ATTACHMENT_KEY_RE } from './s3';
+import { deleteAttachmentBlobs } from './attachmentBlobs';
+import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from './transactionRetry';
+import { isAboveFloor, SIDE_STATE_SELECT, type ConversationSideState } from './conversationVisibility';
+
+/**
+ * The messages of a direct conversation that nobody can reach any more:
+ * every row at or below the floor of EVERY live side (#47's removal with
+ * `clearHistory`, utils/conversationLifecycle.ts). Nobody can read, quote,
+ * react to, report or download such a row (utils/conversationVisibility.ts),
+ * so it is deleted, with its files. ONE implementation of that deletion, for
+ * every path that deletes such rows.
+ *
+ * THE RULE, per conversation. A live side is a side whose user id is not
+ * NULL (a NULL side is a deleted account: it reaches nothing and has no read
+ * row). Every live side must have a read row with a floor (`cleared_at` not
+ * NULL); a live side without a read row, or with one that holds no floor (a
+ * hidden mark alone included), means NOTHING of the conversation is
+ * purged. A conversation with two NULL sides is not this code's (an account
+ * deletion never leaves one). The purge floor is the SMALLER floor of the
+ * live sides, the other side's floor when one side is NULL, and a row goes
+ * when its `created_at` is at or below it: the complement of the visibility
+ * rule, a row is visible strictly above a floor (isAboveFloor). The floor is
+ * computed in SQL with an explicit CASE over the two sides, never with
+ * PostgreSQL's two functions that pick the smaller of a pair: both ignore a
+ * NULL, so one side's floor alone would purge the other person's visible
+ * history. `created_at` and `cleared_at` are both `timestamp(3)`, compared
+ * column to column inside the statement: no time travels as a parameter.
+ *
+ * THE GUARD. The rows of each batch are checked again in JavaScript, before
+ * anything is deleted, against each live side's floor as an independent read
+ * returns it (the typed client, the visibility module's own columns, matched
+ * to the sides by user id), through isAboveFloor: one row that any live side
+ * could still see refuses the batch (UnreachableRowsGuardError: the
+ * transaction rolls back, nothing of the batch is deleted, the caller logs
+ * one error line with counts and no id, and a nightly run ends as failed).
+ * The delete must then remove exactly the rows read, or the batch is refused
+ * the same way.
+ *
+ * WHAT GOES WITH A MESSAGE ROW, by the foreign keys into `messages`
+ * (schema.prisma and its migrations; there are four, and no trigger):
+ *  - its reactions (message_reactions.message_id, ON DELETE CASCADE);
+ *  - its attachment rows (message_attachments.message_id, CASCADE); their
+ *    files are read before the delete (live rows, keys of the attachment
+ *    shape only, as utils/attachmentBlobs.ts reads them) and deleted after
+ *    the commit through deleteAttachmentBlobs (in the background, a storage
+ *    failure logged; the nightly orphan sweep is the backstop);
+ *  - a reply to it loses its link (messages.reply_to_id, SET NULL): a reply
+ *    lives in the same conversation, and every person already gets that
+ *    quote as absent (quoteForViewer: the quoted row is at or below their
+ *    floor);
+ *  - a report on it loses its link (reports.message_id, SET NULL) and keeps
+ *    its copy of the reported text (`message_content`).
+ * The conversation row is never written (its `updated_at` orders both
+ * lists), nothing is announced on any socket (no client shows these rows)
+ * and no unread count moves: the connect-time count counts a row only above
+ * GREATEST(last read, floor) of its reader (dmUnreadSinceSql), and every row
+ * deleted here is at or below every reader's floor.
+ *
+ * ONE BATCH (at most UNREACHABLE_BATCH rows) is ONE transaction, under
+ * retryOnTransactionConflict and LOCK_WAIT_TRANSACTION_OPTIONS, every read
+ * made again on each attempt and only on the transaction's own client:
+ *  1. the conversation row FOR KEY SHARE SKIP LOCKED. No row back: it is gone,
+ *     or a transaction holds it FOR UPDATE (a removal, an account deletion's
+ *     settlement, the hygiene sweep's), and the conversation is left alone
+ *     now; the purge queues behind nothing there. A message write, an edit,
+ *     a reaction, a delete of one's own message, a reopen and the list-order
+ *     bump take weaker locks, which do not make it skip;
+ *  2. the sides and their read rows (the typed read the guard uses). Under
+ *     that lock they cannot change: the sides change only under FOR UPDATE
+ *     (an account deletion), and a floor is written only by a removal, which
+ *     takes the row FOR UPDATE first;
+ *  3. the batch, oldest first (`created_at`, then `id`), locked FOR UPDATE in
+ *     that order as it is read; the purge floor is computed by the CASE in
+ *     this very statement;
+ *  4. the JavaScript check (the guard above);
+ *  5. the live attachment keys of those rows;
+ *  6. with mode `on`, ONE delete of exactly those ids.
+ * The files go after the commit, only for committed batches. A conversation
+ * is purged batch after batch until a batch comes back short, the cap of the
+ * caller is reached, or the conversation is skipped. In mode `count` the same
+ * statements run, the delete and the files excepted, and the next batch
+ * starts after the last row read.
+ *
+ * LOCK ORDER. Ours: the conversation row (FOR KEY SHARE), then the batch's
+ * message rows (FOR UPDATE, oldest first), then, through the delete's own
+ * foreign-key actions at the end of its statement, the reaction and
+ * attachment rows of those messages (deleted), the replies to them (updated,
+ * reply_to_id NULL) and the reports on them (updated, message_id NULL). It
+ * takes no account row: a delete checks no key of the deleted row, and a SET
+ * NULL checks none either (the new value is NULL, the row's other keys are
+ * unchanged, and no row is written twice in the transaction: a row is
+ * deleted once, and a reply or a report has one link to unset). Against each
+ * writer of these tables (utils/conversationLifecycle.ts holds their order):
+ *  - writeConversationMessage (a send, a call notice): the conversation FOR
+ *    KEY SHARE (shared with ours), the newest message (read), then its insert,
+ *    which key-shares the author's account row and, for a reply, the quoted
+ *    message, then the read rows it unhides. Its new row is above every floor
+ *    (newMessageTime), so never ours. Its quote is refused by its own check
+ *    when it is one of ours (at or below the author's floor, which never
+ *    moves back); a quote that passed waits at the quoted row for our FOR
+ *    UPDATE and then fails on its foreign key (the route answers a missing
+ *    parent), or we wait for its commit and our SET NULL unlinks the new
+ *    reply. It holds nothing we need while it waits, so no cycle.
+ *  - changeConversationMessage (an edit, a reaction, the delete of one's own
+ *    message): the conversation FOR KEY SHARE, then the one message row (an
+ *    edit's or a delete's update or delete), a reaction's insert (key share of
+ *    the message) or its toggle-off (the reaction row). It and we meet only
+ *    on that message row, its reaction row, or a reply our SET NULL unlinks,
+ *    and it takes one of them: whichever comes second waits and holds nothing
+ *    the first needs. An edit of a VISIBLE reply to one of our rows: both
+ *    take the reply row (FOR NO KEY UPDATE, the strength of an update that
+ *    changes no key column). When the edit is first, our SET NULL waits for
+ *    its commit; when we are first, the edit waits for ours and then updates
+ *    the row as we left it: its content and edit time land, its quote reads
+ *    as absent, which is what everyone already saw of it. The delete of
+ *    one's own message unlinks the replies to it, which are newer rows: it
+ *    takes a parent before its replies, as we do.
+ *  - removeConversationForUser and the real deletion it may run: the
+ *    conversation FOR UPDATE FIRST. Held: we skip (step 1). Not yet: it waits
+ *    for our batch at its first statement, holding nothing. No cycle.
+ *  - reopenConversationForUser: the conversation FOR KEY SHARE (shared), its
+ *    sides (read), then the opener's read row, which we never lock. No cycle.
+ *  - settleConversationsOfDeletedAccount (an account deletion, and each
+ *    hygiene sweep batch): it holds the account's member, secure-channel and
+ *    E2E rows and its account row, then locks EVERY conversation row of the
+ *    account FOR UPDATE in id order, in one statement, before it touches any
+ *    message, read row or report in them. Held: we skip. Not yet: it waits at
+ *    our conversation row; what it holds by then (rows of the account, and
+ *    conversation rows earlier in id order) are rows we never take.
+ *  - settleReportsOfDeletedAccounts (flag account_deletion_keeps_reports): it
+ *    runs only after that conversations' lock, and its messages and reports
+ *    (FOR NO KEY UPDATE, FOR UPDATE, id order) are those of the account's
+ *    reports: a report on a message of a direct conversation names one of
+ *    that conversation's two people, whose deletion locks that conversation
+ *    first, so the settlement meets our rows only through a conversation it
+ *    already holds (we skip) or waits for (it holds no message or report
+ *    yet). The rule that no report row is written twice in a deletion's
+ *    transaction (on deleteAccountRows, utils/accountDeletion.ts) does not
+ *    reach this writer: it is never a statement of a deletion's transaction
+ *    (the event path runs after the commit, the nightly pass on its own), so
+ *    the report rows it unlinks are each written once in OUR transaction,
+ *    with no key check on the accounts.
+ *  - a report resolution with deleteMessage (routes/admin.ts): the two
+ *    accounts' rows, then the reported message FOR UPDATE, then the report,
+ *    then the message's delete, which reaches the replies to it (newer rows)
+ *    and the reports on it. When it holds one of our rows, our FOR UPDATE
+ *    waits there holding only the rows before it in (created_at, id) order;
+ *    the replies the resolution's cascade unlinks are newer than the message
+ *    it deletes (a reply is written after its parent: newMessageTime), so not
+ *    ours yet, and it commits; our read then passes over the deleted row.
+ *    When we hold it first, the resolution waits holding only account rows.
+ *    A cycle remains possible only on rows written before newMessageTime
+ *    existed, whose reply can be older than its parent by a node's clock: then
+ *    PostgreSQL aborts one side (whichever detects it: our read, our delete
+ *    or the resolution's delete) and both run again whole (both are under
+ *    retryOnTransactionConflict). A dismissal is one update of the report
+ *    row: it and our SET NULL queue on that row, and neither holds anything
+ *    the other needs.
+ *  - POST /reports: one insert that key-shares both accounts and the message.
+ *    It is refused first for one of our rows (at or below the reporter's
+ *    floor); one that passed waits for our FOR UPDATE and then fails on the
+ *    message key, or commits first and is unlinked by our SET NULL.
+ *  - the registration hygiene sweep: the same statements as an account
+ *    deletion, batched (account rows, then conversation rows, FOR UPDATE in id
+ *    order), so the same answer.
+ *  - another purge of the same conversation (the event path of another node,
+ *    or the nightly pass): the shared FOR KEY SHARE, then the same rows FOR
+ *    UPDATE in the same order: one waits for the other at the first row they
+ *    share, then passes over what the other deleted.
+ * The mark-read upsert writes only a read row, without the conversation's
+ * lock; we lock no read row, and a read row it inserts has no floor.
+ */
+
+/** Message rows per batch, and per transaction. */
+export const UNREACHABLE_BATCH = 1000;
+
+const LOG_PREFIX = '[Unreachable]';
+
+/**
+ * A batch, or a scope, that the guard refused: nothing of it was deleted. Its
+ * message holds counts only, never an id (a run's error is shown on the Jobs
+ * page).
+ */
+export class UnreachableRowsGuardError extends Error {
+  readonly code = 'UNREACHABLE_GUARD';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnreachableRowsGuardError';
+  }
+}
+
+/** A live side of a conversation and its floor. */
+export interface LiveSideFloor {
+  userId: string;
+  floor: Date;
+}
+
+/** The sides of a conversation and its read rows, as the guard reads them. */
+export interface ConversationSidesRead {
+  user1Id: string | null;
+  user2Id: string | null;
+  reads: ConversationSideState[];
+}
+
+/**
+ * Every live side with its floor, or null when nothing of the conversation
+ * may be purged: no live side at all, or a live side without a read row or
+ * without a floor. The JavaScript form of the rule's precondition.
+ */
+export function liveSideFloors(conversation: ConversationSidesRead): LiveSideFloor[] | null {
+  const live = [conversation.user1Id, conversation.user2Id].filter((id): id is string => id !== null);
+  if (live.length === 0) return null;
+  const floors: LiveSideFloor[] = [];
+  for (const userId of live) {
+    const floor = conversation.reads.find((r) => r.userId === userId)?.clearedAt ?? null;
+    if (floor === null) return null;
+    floors.push({ userId, floor });
+  }
+  return floors;
+}
+
+/** Whether a row written at `createdAt` is seen by none of these sides: at or below every floor (isAboveFloor, the visibility rule). */
+export function reachableByNobody(createdAt: Date, sides: readonly LiveSideFloor[]): boolean {
+  return sides.length > 0 && sides.every((side) => !isAboveFloor(createdAt, side.floor));
+}
+
+/** What one conversation's purge came to. */
+export interface ConversationPurge {
+  /** The conversation row was gone or held FOR UPDATE when a batch asked for it: left for later. */
+  skipped: boolean;
+  /** Rows deleted (mode `on`) or counted (mode `count`). */
+  messages: number;
+  /** Live attachment files of those rows, deleted after each commit (mode `on`) or counted. */
+  files: number;
+  /** Stopped at its cap with a full last batch: more rows may be left. */
+  capped: boolean;
+}
+
+type BatchOutcome =
+  | { kind: 'skipped' }
+  | { kind: 'nothing' }
+  | { kind: 'batch'; rows: number; lastId: string | null; keys: string[] };
+
+/**
+ * One batch of one conversation, in ONE transaction (see the header for the
+ * order and the reasons), run again whole after a deadlock. `after`: in mode
+ * `count`, the id of the last row the previous batch read (nothing is
+ * deleted, so the next batch starts after it); always null in mode `on`.
+ */
+function purgeBatch(conversationId: string, mode: 'on' | 'count', limit: number, after: string | null): Promise<BatchOutcome> {
+  return retryOnTransactionConflict(() => prisma.$transaction(async (tx): Promise<BatchOutcome> => {
+    // 1. the conversation row, never waited for
+    const held = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM conversations WHERE id = ${conversationId} FOR KEY SHARE SKIP LOCKED`;
+    if (held.length === 0) return { kind: 'skipped' };
+
+    // 2. the sides and their read rows, for the guard: a read of its own,
+    // through the typed client
+    const sides = await tx.conversation.findUnique({
+      where: { id: conversationId },
+      select: { user1Id: true, user2Id: true, reads: { select: SIDE_STATE_SELECT } },
+    });
+    const floors = sides ? liveSideFloors(sides) : null;
+    if (!floors) return { kind: 'nothing' };
+
+    // 3. the batch, the floor computed by the CASE, the rows locked oldest first
+    const rows = await readBatch(tx, conversationId, limit, after);
+    if (rows.length === 0) return { kind: 'nothing' };
+
+    // 4. every row again, in JavaScript, against every live side's floor
+    const visible = rows.filter((row) => !reachableByNobody(row.createdAt, floors)).length;
+    if (visible > 0) {
+      throw new UnreachableRowsGuardError(`A batch of ${rows.length} message(s) held ${visible} that a participant can still see; the batch was refused and nothing of it was deleted`);
+    }
+
+    // 5. the live files of those rows, keys of the attachment shape only
+    const ids = rows.map((row) => row.id);
+    const keys = await readLiveAttachmentKeys(tx, ids);
+
+    // 6. exactly those rows
+    if (mode === 'on') {
+      const deleted = await tx.$queryRaw<Array<{ id: string }>>`
+        DELETE FROM messages WHERE id = ANY(${ids}::text[]) AND conversation_id = ${conversationId} RETURNING id`;
+      if (deleted.length !== ids.length) {
+        throw new UnreachableRowsGuardError(`A batch of ${ids.length} message(s) deleted ${deleted.length}; the batch was refused and nothing of it was deleted`);
+      }
+    }
+    return { kind: 'batch', rows: rows.length, lastId: rows[rows.length - 1].id, keys };
+  }, LOCK_WAIT_TRANSACTION_OPTIONS), `${LOG_PREFIX} A batch of the purge of unreachable messages`);
+}
+
+/**
+ * The oldest rows of the conversation at or below the purge floor, after the
+ * row `after` when one is given, locked FOR UPDATE in the order they are
+ * read. The floor is the explicit CASE over the two sides (see the header):
+ * NULL, which selects nothing, whenever a live side has no floor or both
+ * sides are NULL; the other side's floor when one side is NULL; otherwise the
+ * smaller of the two.
+ */
+function readBatch(tx: Prisma.TransactionClient, conversationId: string, limit: number, after: string | null) {
+  return tx.$queryRaw<Array<{ id: string; createdAt: Date }>>`
+    SELECT m.id, m.created_at AS "createdAt"
+    FROM messages m
+    JOIN (
+      SELECT CASE
+        WHEN c.user1_id IS NULL AND c.user2_id IS NULL THEN NULL
+        WHEN c.user1_id IS NOT NULL AND r1.cleared_at IS NULL THEN NULL
+        WHEN c.user2_id IS NOT NULL AND r2.cleared_at IS NULL THEN NULL
+        WHEN c.user1_id IS NULL THEN r2.cleared_at
+        WHEN c.user2_id IS NULL THEN r1.cleared_at
+        WHEN r1.cleared_at <= r2.cleared_at THEN r1.cleared_at
+        ELSE r2.cleared_at
+      END AS purge_floor
+      FROM conversations c
+      LEFT JOIN conversation_reads r1 ON r1.conversation_id = c.id AND r1.user_id = c.user1_id
+      LEFT JOIN conversation_reads r2 ON r2.conversation_id = c.id AND r2.user_id = c.user2_id
+      WHERE c.id = ${conversationId}
+    ) f ON m.created_at <= f.purge_floor
+    WHERE m.conversation_id = ${conversationId}
+      AND (${after}::text IS NULL OR (m.created_at, m.id) > (SELECT a.created_at, a.id FROM messages a WHERE a.id = ${after}))
+    ORDER BY m.created_at, m.id
+    LIMIT ${limit}
+    FOR UPDATE OF m`;
+}
+
+/** The live attachment files of `messageIds`: expired rows hold no file, and only keys of the attachment shape ever reach the store. */
+async function readLiveAttachmentKeys(tx: Prisma.TransactionClient, messageIds: string[]): Promise<string[]> {
+  const rows = await tx.$queryRaw<Array<{ s3Key: string }>>`
+    SELECT s3_key AS "s3Key" FROM message_attachments
+    WHERE message_id = ANY(${messageIds}::text[]) AND expired = false`;
+  const keys: string[] = [];
+  for (const row of rows) {
+    if (VALID_ATTACHMENT_KEY_RE.test(row.s3Key)) keys.push(row.s3Key);
+    else console.warn('[Attachments] Skipping a stored attachment key of an unexpected shape');
+  }
+  return keys;
+}
+
+/**
+ * Purge (mode `on`) or count (mode `count`) the unreachable rows of ONE
+ * conversation, batch after batch, at most `maxRows`. A batch that fails
+ * (the guard included) rejects: the batches before it stay committed, their
+ * files already handed to the store.
+ */
+export async function purgeUnreachableConversation(conversationId: string, mode: 'on' | 'count', maxRows: number): Promise<ConversationPurge> {
+  const result: ConversationPurge = { skipped: false, messages: 0, files: 0, capped: false };
+  let after: string | null = null;
+  for (;;) {
+    const limit = Math.min(UNREACHABLE_BATCH, maxRows - result.messages);
+    if (limit <= 0) {
+      result.capped = true;
+      return result;
+    }
+    const batch = await purgeBatch(conversationId, mode, limit, after);
+    if (batch.kind === 'skipped') {
+      result.skipped = true;
+      return result;
+    }
+    if (batch.kind === 'nothing') return result;
+    result.messages += batch.rows;
+    result.files += batch.keys.length;
+    // After the commit, and only for a committed batch
+    if (mode === 'on' && batch.keys.length > 0) deleteAttachmentBlobs(batch.keys, LOG_PREFIX, 'unreachable direct messages');
+    if (batch.rows < limit) return result;
+    if (mode === 'count') after = batch.lastId;
+  }
+}
