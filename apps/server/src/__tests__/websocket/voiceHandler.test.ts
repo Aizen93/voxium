@@ -94,6 +94,8 @@ const mockVoiceRedis = vi.hoisted(() => ({
     sRem: vi.fn().mockReturnThis(),
     get: vi.fn().mockReturnThis(),
     hGetAll: vi.fn().mockReturnThis(),
+    // The occupancy version script, last in every occupancy write
+    eval: vi.fn().mockReturnThis(),
     exec: vi.fn().mockResolvedValue([]),
   }),
   hSet: vi.fn().mockResolvedValue(1),
@@ -192,6 +194,8 @@ vi.mock('../../utils/serverLimits', () => ({
 
 import { handleVoiceEvents, leaveCurrentVoiceChannel, clearVoiceState, reapOrphanedRemoteParticipants, dispatchVoiceEvent, handleWorkerDeath, getVoiceDiagnostics, cleanupChannelVoice, cleanupServerVoice, evictUserFromChannelVoice, getVoiceStateForServers, replayVoiceState, VOICE_SESSION_TAKEN_OVER } from '../../websocket/voiceHandler';
 import { VOICE_SPEAK_REFUSED_MESSAGE } from '@voxium/shared';
+import { MultiErrorReply, SimpleError } from 'redis';
+import { OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_WAIT_MS, occupancyVersionKey, occupancyVersionScriptArgs } from '../../utils/voiceMirror';
 import { prisma } from '../../utils/prisma';
 import { socketRateLimit } from '../../middleware/rateLimiter';
 import { isFeatureEnabled } from '../../utils/featureFlags';
@@ -229,6 +233,12 @@ function createMockIO() {
     _socketsJoin: socketsJoinFn,
     _socketsLeave: socketsLeaveFn,
   };
+}
+
+/** A departure goes out once its mirror write answered (a few microtasks with
+ *  the mocked Redis): let it out before asserting on it, or on its absence. */
+function settleDepartures(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
@@ -571,6 +581,7 @@ describe('voiceHandler — reconnect ownership (CRIT-1)', () => {
     // The old socket finally times out. Its stale disconnect must NOT remove user-A,
     // whose live session is now owned by socket-A2.
     await c1.handlers.get('disconnecting')!();
+    await settleDepartures();
     expect(io1._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-A', userId: 'user-A' });
   });
 
@@ -582,6 +593,7 @@ describe('voiceHandler — reconnect ownership (CRIT-1)', () => {
 
     io1._emit.mockClear();
     await c1.handlers.get('disconnecting')!();
+    await settleDepartures();
     expect(io1._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-B', userId: 'user-B' });
   });
 
@@ -606,6 +618,7 @@ describe('voiceHandler — reconnect ownership (CRIT-1)', () => {
     io._emit.mockClear();
     // The old socket finally disconnects — must NOT tear down the live session.
     await expect((async () => c1.handlers.get('disconnecting')!())()).resolves.not.toThrow();
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-C', userId: 'user-C' });
   });
 });
@@ -1710,9 +1723,11 @@ describe('voiceHandler — private channel broadcasts (HIGH-8)', () => {
     io._emit.mockClear();
 
     handlers.get('voice:leave')!();
+    await settleDepartures();
     expect(io.to).toHaveBeenCalledWith('channel:ch-h8-4');
     expect(io.to).not.toHaveBeenCalledWith('server:s1');
-    // A plaintext channel's session announces no epoch: the departure keeps its two fields
+    // A plaintext channel's session announces no epoch (and the mocked Redis
+    // gives no version): the departure keeps its two fields
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-h8-4', userId: 'h8-4' });
   });
 
@@ -1971,6 +1986,7 @@ describe('voiceHandler — multi-node routing (HIGH-15)', () => {
 
     expect(mockRelay.relayVoiceEvent).toHaveBeenCalledWith('peer-node', 'disconnecting', socket, []);
     expect(mockRelay.clearRemoteSession).toHaveBeenCalledWith('sock-mn-6');
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
   });
 
@@ -2074,6 +2090,7 @@ describe('voiceHandler — reapOrphanedRemoteParticipants (HIGH-15)', () => {
     // Socket is neither local (not in io.sockets.sockets) nor anywhere else
     await reapOrphanedRemoteParticipants(io as any);
 
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-1', userId: 'orph-1' });
   });
 
@@ -2087,6 +2104,7 @@ describe('voiceHandler — reapOrphanedRemoteParticipants (HIGH-15)', () => {
 
     await reapOrphanedRemoteParticipants(io as any);
 
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-2', userId: 'orph-2' });
     // Clean up for other tests
     handlers.get('voice:leave')!();
@@ -2102,6 +2120,7 @@ describe('voiceHandler — reapOrphanedRemoteParticipants (HIGH-15)', () => {
 
     await reapOrphanedRemoteParticipants(io as any);
 
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-3', userId: 'orph-3' });
     // Clean up for other tests
     socket.data.voiceChannelId = 'ch-orph-3';
@@ -2125,6 +2144,7 @@ describe('voiceHandler — reapOrphanedRemoteParticipants (HIGH-15)', () => {
     await reapOrphanedRemoteParticipants(io as any);
 
     expect(redisLiveSocketIds).toHaveBeenCalledWith(io, 1);
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-4', userId: 'orph-4' });
     expect(redisSocketExists).not.toHaveBeenCalled(); // no per-socket fallback either
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('skipping this orphan sweep'), expect.anything());
@@ -2149,6 +2169,7 @@ describe('voiceHandler — reapOrphanedRemoteParticipants (HIGH-15)', () => {
 
     expect(redisLiveSocketIds).toHaveBeenCalledTimes(1);
     expect(redisSocketExists).not.toHaveBeenCalled();
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-5', userId: 'orph-5a' });
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-orph-5', userId: 'orph-5b' });
     b.socket.data.voiceChannelId = 'ch-orph-5';
@@ -2242,6 +2263,176 @@ describe('voiceHandler — ghost guard on leave during persisted-mute read (MED-
 
     mockVoiceRedis.get.mockResolvedValue(null);
   });
+
+  /** Each user's info row names that user, so an arrival names its joiner. */
+  const userInfoById = () => vi.mocked(prisma.user.findUnique).mockImplementation(((args: { where: { id: string } }) =>
+    Promise.resolve({ id: args.where.id, username: args.where.id, displayName: args.where.id, avatarUrl: null })) as never);
+
+  /** Whether `userId` was announced as arriving, and what its socket was sent. */
+  const announcedArrival = (io: ReturnType<typeof createMockIO>, userId: string) =>
+    io._emit.mock.calls.some((c: unknown[]) => c[0] === 'voice:user_joined' && (c[1] as { user: { id: string } }).user.id === userId);
+  const sentTo = (socket: ReturnType<typeof createMockSocket>['socket']) => socket.emit.mock.calls.map((c: unknown[]) => c[0]);
+
+  it('a user leaving DURING the read of the occupants\' user info is not announced as arriving after their departure', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-1a', 'sock-gg-1a');
+    const b = createMockSocket('gg-1b', 'sock-gg-1b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-1');
+    let release!: (rows: unknown[]) => void;
+    vi.mocked(prisma.user.findMany).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
+
+    const join = b.handlers.get('voice:join')!('ch-gg-1');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    b.handlers.get('voice:leave')!();
+    release([{ id: 'gg-1a', username: 'a', displayName: 'A', avatarUrl: null }]);
+    await join;
+    await settleDepartures();
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', expect.objectContaining({ channelId: 'ch-gg-1', userId: 'gg-1b' }));
+    expect(announcedArrival(io, 'gg-1b')).toBe(false);
+    expect(sentTo(b.socket)).not.toContain('voice:transport_created');
+    // Nor the occupants' list, which that read was for
+    expect(sentTo(b.socket)).not.toContain('voice:channel_users');
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a user leaving DURING the late joiner\'s annotation hydration is not announced as arriving after their departure', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-2a', 'sock-gg-2a');
+    const b = createMockSocket('gg-2b', 'sock-gg-2b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-2');
+    a.handlers.get('voice:screen_share:start')!(vi.fn());
+    let release!: (raw: string | null) => void;
+    mockVoiceRedis.get.mockImplementation((key: string) => (key === 'voice:annotations:ch-gg-2'
+      ? new Promise<string | null>((resolve) => { release = resolve; })
+      : Promise.resolve(null)));
+
+    try {
+      const join = b.handlers.get('voice:join')!('ch-gg-2');
+      await vi.waitFor(() => expect(release).toBeDefined());
+      b.handlers.get('voice:leave')!();
+      release(JSON.stringify({ rev: 0, sharerUserId: 'gg-2a', scene: { objects: [] } }));
+      await join;
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', expect.objectContaining({ channelId: 'ch-gg-2', userId: 'gg-2b' }));
+    expect(announcedArrival(io, 'gg-2b')).toBe(false);
+    expect(sentTo(b.socket)).not.toContain('voice:transport_created');
+    // Nor the scene that read was for (the share's state went out before it)
+    expect(sentTo(b.socket)).toContain('voice:screen_share:state');
+    expect(sentTo(b.socket)).not.toContain('voice:annotation:state');
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('an occupant who leaves DURING the read of the occupants\' user info is left out of the joiner\'s list; one who stays is listed as they are', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-4a', 'sock-gg-4a');
+    const c = createMockSocket('gg-4c', 'sock-gg-4c');
+    const b = createMockSocket('gg-4b', 'sock-gg-4b');
+    for (const peer of [a, c, b]) handleVoiceEvents(io as any, peer.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-4', { selfMute: true, selfDeaf: false });
+    await c.handlers.get('voice:join')!('ch-gg-4');
+    let release!: (rows: unknown[]) => void;
+    vi.mocked(prisma.user.findMany).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
+
+    const join = b.handlers.get('voice:join')!('ch-gg-4');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    c.handlers.get('voice:leave')!();
+    release([
+      { id: 'gg-4a', username: 'a', displayName: 'A', avatarUrl: null },
+      { id: 'gg-4c', username: 'c', displayName: 'C', avatarUrl: null },
+    ]);
+    await join;
+    await settleDepartures();
+
+    const lists = b.socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:channel_users');
+    expect(lists).toHaveLength(1);
+    expect((lists[0][1] as { users: unknown[] }).users).toEqual([expect.objectContaining({ id: 'gg-4a', selfMute: true })]);
+    expect(announcedArrival(io, 'gg-4b')).toBe(true);
+    a.handlers.get('voice:leave')!();
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('the only other occupant leaving DURING that read: the joiner\'s list names nobody', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-5a', 'sock-gg-5a');
+    const b = createMockSocket('gg-5b', 'sock-gg-5b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-5');
+    let release!: (rows: unknown[]) => void;
+    vi.mocked(prisma.user.findMany).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
+
+    const join = b.handlers.get('voice:join')!('ch-gg-5');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    a.handlers.get('voice:leave')!();
+    release([{ id: 'gg-5a', username: 'a', displayName: 'A', avatarUrl: null }]);
+    await join;
+    await settleDepartures();
+
+    const lists = b.socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:channel_users');
+    expect(lists.map((call: unknown[]) => (call[1] as { users: unknown[] }).users)).toEqual([[]]);
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a join overtaken by a re-join of the same socket DURING that read sends no list of its own: the joiner gets one list and one set of transports, the new session\'s', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-6a', 'sock-gg-6a');
+    const b = createMockSocket('gg-6b', 'sock-gg-6b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-6');
+    let release!: (rows: unknown[]) => void;
+    vi.mocked(prisma.user.findMany).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
+
+    const overtaken = b.handlers.get('voice:join')!('ch-gg-6');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await b.handlers.get('voice:join')!('ch-gg-6');
+    release([{ id: 'gg-6a', username: 'a', displayName: 'A', avatarUrl: null }]);
+    await overtaken;
+    await settleDepartures();
+
+    expect(sentTo(b.socket).filter((event: unknown) => event === 'voice:channel_users')).toHaveLength(1);
+    expect(sentTo(b.socket).filter((event: unknown) => event === 'voice:transport_created')).toHaveLength(1);
+    a.handlers.get('voice:leave')!();
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a join whose session is still current after both awaits is announced, and gets its transports', async () => {
+    userInfoById();
+    const io = createMockIO();
+    const a = createMockSocket('gg-3a', 'sock-gg-3a');
+    const b = createMockSocket('gg-3b', 'sock-gg-3b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-gg-3');
+    a.handlers.get('voice:screen_share:start')!(vi.fn());
+
+    await b.handlers.get('voice:join')!('ch-gg-3');
+
+    expect(announcedArrival(io, 'gg-3b')).toBe(true);
+    expect(sentTo(b.socket)).toContain('voice:transport_created');
+    a.handlers.get('voice:leave')!();
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
 });
 
 describe('voiceHandler — worker death eviction (MED-7)', () => {
@@ -2267,6 +2458,7 @@ describe('voiceHandler — worker death eviction (MED-7)', () => {
     expect(io.to).toHaveBeenCalledWith('sock-med7');
     expect(io._emit).toHaveBeenCalledWith('voice:error', { message: expect.stringContaining('rejoin') });
     // ...and the channel sees them leave
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-med7', userId: 'med7-u' });
   });
 
@@ -2278,10 +2470,12 @@ describe('voiceHandler — worker death eviction (MED-7)', () => {
     await handlers.get('voice:join')!('ch-med7-b');
 
     handleWorkerDeath(io as any, ['ch-med7-b']);
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-med7-b', userId: 'med7-v' });
 
     io._emit.mockClear();
     handleWorkerDeath(io as any, ['ch-med7-b']);
+    await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
   });
 });
@@ -2493,6 +2687,7 @@ describe('voiceHandler — secure voice channels (spec §21)', () => {
     expect(io.to).toHaveBeenCalledWith('sock-sv-ev');
     expect(io._emit).toHaveBeenCalledWith('voice:error', { message: 'You have been disconnected from this voice channel.' });
     // The departure carries the epoch of the session that left
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'sec-ev', userId: 'sv-ev', epoch: EPOCH });
 
     // Rejoin, then delete the whole channel
@@ -2504,6 +2699,7 @@ describe('voiceHandler — secure voice channels (spec §21)', () => {
     io._emit.mockClear();
     cleanupChannelVoice(io as any, 'sec-ev2');
     expect(io._emit).toHaveBeenCalledWith('voice:error', { message: 'This voice channel no longer exists.' });
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'sec-ev2', userId: 'sv-ev2', epoch: EPOCH });
     // Idempotent on an already-empty channel
     cleanupChannelVoice(io as any, 'sec-ev2');
@@ -2986,6 +3182,7 @@ describe('voiceHandler — session takeover notice', () => {
     c1.handlers.get('voice:leave')!();
 
     expect(io._emit).not.toHaveBeenCalledWith('voice:error', expect.anything());
+    await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-L', userId: 'user-L' });
   });
 });
@@ -3205,5 +3402,450 @@ describe('voiceHandler — voice:speaking keeps the latest state over the rate l
       await vi.advanceTimersByTimeAsync(60_000);
       expect(relayed('voice:speaking')).toHaveLength(600);
     });
+  });
+});
+
+// ─── Occupancy versions (#195) ──────────────────────────────────────────────
+// Every join, leave and reap of a channel runs the version script inside the
+// MULTI that writes it, its events carry the version that MULTI answered, and
+// a snapshot reads occupants and versions in one MULTI. The mocked Redis
+// cannot run the Lua: its text is pinned by utils/voiceMirror.test.ts and
+// what it computes is exercised by scripts/test-multi-node.ts on a real Redis.
+
+/** One MULTI: its commands recorded in order, exec answered by the test
+ *  (a list of replies, an error, or a promise it settles itself). */
+function versionedMulti(answer: unknown[] | Error | Promise<unknown[]>) {
+  const commands: Array<[string, ...unknown[]]> = [];
+  const chain: Record<string, unknown> = {};
+  for (const name of ['hSet', 'set', 'sAdd', 'hDel', 'del', 'sRem', 'get', 'hGetAll', 'eval']) {
+    chain[name] = vi.fn((...args: unknown[]) => {
+      commands.push([name, ...args]);
+      return chain;
+    });
+  }
+  chain.exec = vi.fn(() => (answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer)));
+  return { chain, commands };
+}
+
+/** The MULTIs the next `multi()` calls return, in order. */
+function nextMultis(...chains: Array<{ chain: Record<string, unknown> }>) {
+  for (const { chain } of chains) mockVoiceRedis.multi.mockImplementationOnce(() => chain as never);
+}
+
+const V1 = 1_790_000_000_000_001;
+const V2 = 1_790_000_000_000_002;
+const V3 = 1_790_000_000_000_003;
+
+function joinedCalls(io: ReturnType<typeof createMockIO>) {
+  return io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_joined');
+}
+
+describe('voiceHandler — occupancy versions (#195)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('a join runs the version script LAST in the MULTI that writes the join, and voice:user_joined carries its answer', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-1', 'sock-ov-1');
+    handleVoiceEvents(io as any, socket as any);
+    const join = versionedMulti(['OK', 'OK', 'OK', 'OK', 1, V1]);
+    nextMultis(join);
+
+    await handlers.get('voice:join')!('ch-ov-1');
+
+    expect(join.commands[0]).toEqual(['hSet', 'voice:channel:users:ch-ov-1', 'ov-1', expect.any(String)]);
+    expect(join.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-1')]);
+    expect(join.chain.exec).toHaveBeenCalledTimes(1);
+    expect(joinedCalls(io)).toEqual([['voice:user_joined', expect.objectContaining({ channelId: 'ch-ov-1', occupancyVersion: V1 })]]);
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('the joiner\'s list of those already there carries the version just BELOW the join (its own arrival then still applies)', async () => {
+    const io = createMockIO();
+    const first = createMockSocket('ov-2a', 'sock-ov-2a');
+    const second = createMockSocket('ov-2b', 'sock-ov-2b');
+    handleVoiceEvents(io as any, first.socket as any);
+    handleVoiceEvents(io as any, second.socket as any);
+    nextMultis(versionedMulti([V1]), versionedMulti([V2]));
+    await first.handlers.get('voice:join')!('ch-ov-2');
+    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'ov-2a', username: 'a', displayName: 'A', avatarUrl: null }] as any);
+
+    await second.handlers.get('voice:join')!('ch-ov-2');
+
+    const list = second.socket.emit.mock.calls.find((c: unknown[]) => c[0] === 'voice:channel_users');
+    expect(list?.[1]).toMatchObject({ channelId: 'ch-ov-2', occupancyVersion: V2 - 1 });
+    expect((list?.[1] as { users: Array<{ id: string }> }).users.map((u) => u.id)).toEqual(['ov-2a']);
+    expect(joinedCalls(io).at(-1)?.[1]).toMatchObject({ channelId: 'ch-ov-2', occupancyVersion: V2 });
+    first.handlers.get('voice:leave')!();
+    second.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it("changes written between a join's write and the building of the joiner's list: the list holds them, is still labelled just below the join, and their own events are above that label", async () => {
+    const io = createMockIO();
+    const a = createMockSocket('ov-13a', 'sock-ov-13a');
+    const b = createMockSocket('ov-13b', 'sock-ov-13b');
+    const c = createMockSocket('ov-13c', 'sock-ov-13c');
+    for (const s of [a, b, c]) handleVoiceEvents(io as any, s.socket as any);
+    nextMultis(versionedMulti([V1]));
+    await a.handlers.get('voice:join')!('ch-ov-13');
+    // B's join writes at V2 and waits on its user read; meanwhile C joins
+    // (V3) and A leaves (V4), both written after B's join
+    const V4 = V3 + 1;
+    nextMultis(versionedMulti([V2]), versionedMulti([V3]), versionedMulti([V4]));
+    let release!: (row: unknown) => void;
+    vi.mocked(prisma.user.findUnique).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
+    io._emit.mockClear();
+
+    const bJoin = b.handlers.get('voice:join')!('ch-ov-13');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await c.handlers.get('voice:join')!('ch-ov-13');
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'ov-13c', username: 'c', displayName: 'C', avatarUrl: null }] as any);
+    release({ id: 'ov-13b', username: 'b', displayName: 'B', avatarUrl: null });
+    await bJoin;
+
+    const list = b.socket.emit.mock.calls.find((call: unknown[]) => call[0] === 'voice:channel_users')?.[1] as { users: Array<{ id: string }>; occupancyVersion?: number };
+    expect(list.users.map((u) => u.id)).toEqual(['ov-13c']);
+    expect(list.occupancyVersion).toBe(V2 - 1);
+    // The two changes' own events, as sent: each above the list's label, so a
+    // client applies them again on top of it, harmlessly
+    const occupancy = io._emit.mock.calls
+      .filter((call: unknown[]) => call[0] === 'voice:user_joined' || call[0] === 'voice:user_left')
+      .map((call: unknown[]) => [call[0], (call[1] as { occupancyVersion?: number }).occupancyVersion]);
+    expect(occupancy).toEqual([['voice:user_joined', V3], ['voice:user_left', V4], ['voice:user_joined', V2]]);
+    for (const [, version] of occupancy.slice(0, 2)) expect(version).toBeGreaterThan(list.occupancyVersion!);
+    b.handlers.get('voice:leave')!();
+    c.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a join whose write fails sends its events without a version, and logs the failure by its message', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const first = createMockSocket('ov-3a', 'sock-ov-3a');
+    const second = createMockSocket('ov-3b', 'sock-ov-3b');
+    handleVoiceEvents(io as any, first.socket as any);
+    handleVoiceEvents(io as any, second.socket as any);
+    await first.handlers.get('voice:join')!('ch-ov-3');
+    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'ov-3a', username: 'a', displayName: 'A', avatarUrl: null }] as any);
+    nextMultis(versionedMulti(new Error('connection lost')));
+
+    await second.handlers.get('voice:join')!('ch-ov-3');
+
+    const list = second.socket.emit.mock.calls.find((c: unknown[]) => c[0] === 'voice:channel_users');
+    expect(list?.[1]).toMatchObject({ channelId: 'ch-ov-3' });
+    expect(list?.[1]).not.toHaveProperty('occupancyVersion');
+    expect(joinedCalls(io).at(-1)?.[1]).not.toHaveProperty('occupancyVersion');
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'connection lost');
+    warn.mockRestore();
+    first.handlers.get('voice:leave')!();
+    second.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a leave runs the version script LAST in the MULTI that removes the occupant, and voice:user_left goes out once that write answered, with its version', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-4', 'sock-ov-4');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-4');
+    io._emit.mockClear();
+    let answer!: (replies: unknown[]) => void;
+    const leave = versionedMulti(new Promise<unknown[]>((resolve) => { answer = resolve; }));
+    nextMultis(leave);
+
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+
+    answer([1, 1, 1, 1, 1, 1, 1, 1, V2]);
+    await settleDepartures();
+    expect(leave.commands[0]).toEqual(['hDel', 'voice:channel:users:ch-ov-4', 'ov-4']);
+    expect(leave.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-4')]);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-4', userId: 'ov-4', occupancyVersion: V2 });
+  });
+
+  it('the leave that empties a channel deletes its state, never its version key (an empty channel filling again goes on from it)', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-5', 'sock-ov-5');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-5');
+    const leave = versionedMulti([V2]);
+    nextMultis(leave);
+
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+
+    const deleted = leave.commands.filter(([name]) => name === 'del').map(([, key]) => key);
+    expect(deleted).toEqual(expect.arrayContaining(['voice:channel:users:ch-ov-5', 'voice:channel:server:ch-ov-5', 'voice:channel:node:ch-ov-5', 'voice:screen:ch-ov-5']));
+    expect(deleted).not.toContain(occupancyVersionKey('ch-ov-5'));
+    expect(mockVoiceRedis.del).not.toHaveBeenCalledWith(occupancyVersionKey('ch-ov-5'));
+  });
+
+  it('a leave whose write does not answer goes out without a version once the bound has passed', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-6', 'sock-ov-6');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-6');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    nextMultis(versionedMulti(new Promise<unknown[]>(() => { /* Redis away: never answers */ })));
+
+    handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS - 1);
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-6', userId: 'ov-6' });
+  });
+
+  it('a leave whose write fails goes out without a version, and the failure is logged by its message', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-7', 'sock-ov-7');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-7');
+    io._emit.mockClear();
+    nextMultis(versionedMulti(new Error('EXECABORT')));
+
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-7', userId: 'ov-7' });
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'EXECABORT');
+    warn.mockRestore();
+  });
+
+  it('a forced leave by a re-join: the old session leaves with its version BEFORE the new session arrives with a higher one', async () => {
+    const io = createMockIO();
+    const first = createMockSocket('ov-8', 'sock-ov-8a');
+    const second = createMockSocket('ov-8', 'sock-ov-8b');
+    handleVoiceEvents(io as any, first.socket as any);
+    handleVoiceEvents(io as any, second.socket as any);
+    nextMultis(versionedMulti([V1]));
+    await first.handlers.get('voice:join')!('ch-ov-8');
+    io._emit.mockClear();
+    nextMultis(versionedMulti([V2]), versionedMulti([V3]));
+
+    await second.handlers.get('voice:join')!('ch-ov-8');
+
+    const occupancy = io._emit.mock.calls
+      .filter((c: unknown[]) => c[0] === 'voice:user_left' || c[0] === 'voice:user_joined')
+      .map((c: unknown[]) => [c[0], (c[1] as { occupancyVersion?: number }).occupancyVersion]);
+    expect(occupancy).toEqual([['voice:user_left', V2], ['voice:user_joined', V3]]);
+    second.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('an eviction, a deleted channel and a dead worker announce the departure with its leave version', async () => {
+    const io = createMockIO();
+    (io as any).in = vi.fn().mockReturnValue({ socketsJoin: vi.fn(), socketsLeave: vi.fn() });
+    const evicted = createMockSocket('ov-9a', 'sock-ov-9a');
+    const deleted = createMockSocket('ov-9b', 'sock-ov-9b');
+    const crashed = createMockSocket('ov-9c', 'sock-ov-9c');
+    for (const c of [evicted, deleted, crashed]) handleVoiceEvents(io as any, c.socket as any);
+    await evicted.handlers.get('voice:join')!('ch-ov-9a');
+    await deleted.handlers.get('voice:join')!('ch-ov-9b');
+    await crashed.handlers.get('voice:join')!('ch-ov-9c');
+    io._emit.mockClear();
+    nextMultis(versionedMulti([V1]), versionedMulti([V2]), versionedMulti([V3]));
+
+    evictUserFromChannelVoice(io as any, 'ch-ov-9a', 'ov-9a');
+    cleanupChannelVoice(io as any, 'ch-ov-9b');
+    handleWorkerDeath(io as any, ['ch-ov-9c']);
+    await settleDepartures();
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-9a', userId: 'ov-9a', occupancyVersion: V1 });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-9b', userId: 'ov-9b', occupancyVersion: V2 });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-9c', userId: 'ov-9c', occupancyVersion: V3 });
+  });
+
+  it('the orphan sweep announces the departure with its leave version', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-11', 'sock-ov-11');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-11');
+    io._emit.mockClear();
+    vi.mocked(redisSocketExists).mockResolvedValue(false);
+    // The sweep also ends sessions earlier tests left behind: every leave of
+    // it gets a MULTI answering V1
+    const shared = mockVoiceRedis.multi();
+    mockVoiceRedis.multi.mockImplementation(() => versionedMulti([V1]).chain as never);
+
+    try {
+      await reapOrphanedRemoteParticipants(io as any);
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.multi.mockImplementation(() => shared);
+    }
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-11', userId: 'ov-11', occupancyVersion: V1 });
+  });
+
+  it('the boot cleanup\'s reap announces each ghost with the reap\'s version (a node restart moves it on)', async () => {
+    mockVoiceRedis.sMembers.mockResolvedValueOnce(['ch-ov-boot']).mockResolvedValue([]);
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:node:ch-ov-boot' ? 'test-node-1' : null));
+    mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-b1': '{}', 'u-b2': '{}' });
+    // eslint-disable-next-line require-yield
+    mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
+    const reap = versionedMulti([1, 1, 1, 1, 1, 1, 1, 1, V2]);
+    nextMultis(reap);
+    const io = createMockIO();
+
+    await clearVoiceState(io as any);
+
+    expect(reap.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-boot')]);
+    expect(reap.commands.filter(([name]) => name === 'del').map(([, key]) => key)).not.toContain(occupancyVersionKey('ch-ov-boot'));
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b1', occupancyVersion: V2 });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b2', occupancyVersion: V2 });
+    mockVoiceRedis.get.mockResolvedValue(null);
+    mockVoiceRedis.sMembers.mockResolvedValue([]);
+  });
+
+  it('the boot cleanup: a reap whose version script alone failed announces its ghosts without a version, and the next channel is reaped', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockVoiceRedis.sMembers.mockResolvedValueOnce(['ch-ov-boot-a', 'ch-ov-boot-b']).mockResolvedValue([]);
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key.startsWith('voice:channel:node:ch-ov-boot-') ? 'test-node-1' : null));
+    mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-ba': '{}' }).mockResolvedValueOnce({ 'u-bb': '{}' });
+    // eslint-disable-next-line require-yield
+    mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
+    const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
+    nextMultis(
+      versionedMulti(new MultiErrorReply(replies, [replies.length - 1])),
+      versionedMulti([1, 1, 1, 1, 1, 1, 1, V2]),
+    );
+    const io = createMockIO();
+
+    try {
+      await clearVoiceState(io as any);
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+      mockVoiceRedis.sMembers.mockResolvedValue([]);
+    }
+
+    expect(io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left')).toEqual([
+      ['voice:user_left', { channelId: 'ch-ov-boot-a', userId: 'u-ba' }],
+      ['voice:user_left', { channelId: 'ch-ov-boot-b', userId: 'u-bb', occupancyVersion: V2 }],
+    ]);
+    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-ov-boot-a; the write stands, without a version:', 'Error');
+    warn.mockRestore();
+  });
+
+  it('a join and a leave whose version script alone failed go out without a version, and are not logged as failed writes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-12', 'sock-ov-12');
+    handleVoiceEvents(io as any, socket as any);
+    const refused = () => new MultiErrorReply([1, 'OK', 'OK', 'OK', 1, new SimpleError('OOM command not allowed')], [5]);
+    nextMultis(versionedMulti(refused()), versionedMulti(refused()));
+
+    await handlers.get('voice:join')!('ch-ov-12');
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+
+    expect(joinedCalls(io).at(-1)?.[1]).not.toHaveProperty('occupancyVersion');
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-12', userId: 'ov-12' });
+    const line = '[Voice] Occupancy version script failed for channel ch-ov-12; the write stands, without a version:';
+    expect(warn.mock.calls.filter((c) => c[0] === line)).toEqual([[line, 'Error'], [line, 'Error']]);
+    expect(warn).not.toHaveBeenCalledWith('[Redis] Voice mirror failed:', expect.anything());
+    warn.mockRestore();
+  });
+
+  it('a space\'s deletion never deletes a channel\'s version key', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-10', 'sock-ov-10');
+    io.sockets.sockets.set('sock-ov-10', socket);
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-10');
+    mockVoiceRedis.del.mockClear();
+
+    cleanupServerVoice(io as any, 's1');
+
+    expect(mockVoiceRedis.del).toHaveBeenCalledWith('voice:channel:users:ch-ov-10');
+    expect(mockVoiceRedis.del).not.toHaveBeenCalledWith(occupancyVersionKey('ch-ov-10'));
+  });
+});
+
+describe('voiceHandler — a snapshot reads occupants and versions together (#195)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(prisma.user.findMany).mockResolvedValue([
+      { id: 'u-1', username: 'one', displayName: 'One', avatarUrl: null },
+      { id: 'u-2', username: 'two', displayName: 'Two', avatarUrl: null },
+    ] as any);
+  });
+
+  /** SMEMBERS, the MULTI of servers, then the MULTI of occupants and versions. */
+  function mirrorWith(channels: Array<{ channelId: string; serverId: string; users: Record<string, string>; version: unknown }>) {
+    mockVoiceRedis.sMembers.mockResolvedValueOnce(channels.map((c) => c.channelId));
+    const servers = versionedMulti(channels.map((c) => c.serverId));
+    const occupants = versionedMulti([...channels.map((c) => c.users), ...channels.map((c) => c.version)]);
+    nextMultis(servers, occupants);
+    return { servers, occupants };
+  }
+
+  it('reads every channel\'s occupants and then every channel\'s version in ONE MULTI, after one SMEMBERS and one MULTI of servers, whatever the number of channels and spaces', async () => {
+    const channels = ['a', 'b', 'c', 'd', 'e'].map((id, i) => ({
+      channelId: `vc-${id}`, serverId: `srv-${i % 3}`, users: { 'u-1': '{}' }, version: String(V1 + i),
+    }));
+    const { servers, occupants } = mirrorWith(channels);
+
+    const states = await getVoiceStateForServers(['srv-0', 'srv-1', 'srv-2']);
+
+    expect(mockVoiceRedis.sMembers).toHaveBeenCalledTimes(1);
+    expect(mockVoiceRedis.multi).toHaveBeenCalledTimes(2);
+    expect(servers.chain.exec).toHaveBeenCalledTimes(1);
+    expect(occupants.chain.exec).toHaveBeenCalledTimes(1);
+    expect(occupants.commands).toEqual([
+      ...channels.map((c) => ['hGetAll', `voice:channel:users:${c.channelId}`]),
+      ...channels.map((c) => ['get', occupancyVersionKey(c.channelId)]),
+    ]);
+    expect(mockVoiceRedis.get).not.toHaveBeenCalled();
+    expect(states.map((s) => [s.channelId, s.occupancyVersion])).toEqual(channels.map((c, i) => [c.channelId, V1 + i]));
+  });
+
+  it.each([
+    ['absent', null],
+    ['not a number', 'abc'],
+    ['zero', '0'],
+    ['negative', '-5'],
+    ['a fraction', '1.5'],
+    ['longer than a safe integer', '90071992547409930'],
+    ['beyond the safe integers', '9007199254740993'],
+    // Number() would read these two as whole numbers: only digits are a version
+    ['in exponent form', '1e15'],
+    ['padded', ' 12'],
+  ])('a stored version %s reads as none, and the list is still read', async (_what, stored) => {
+    mirrorWith([{ channelId: 'vc', serverId: 'srv-1', users: { 'u-1': '{}' }, version: stored }]);
+
+    const [state] = await getVoiceStateForServers(['srv-1']);
+
+    expect(state.userIds).toEqual(['u-1']);
+    expect(state).not.toHaveProperty('occupancyVersion');
+  });
+
+  it('replayVoiceState sends each list with the version its occupants were read at, and a list without one has no key', async () => {
+    mirrorWith([
+      { channelId: 'vc-1', serverId: 'srv-1', users: { 'u-1': '{}' }, version: String(V2) },
+      { channelId: 'vc-2', serverId: 'srv-1', users: { 'u-2': '{}' }, version: null },
+    ]);
+    nextMultis(versionedMulti([null, null]));
+    const t = { emit: vi.fn() };
+
+    await replayVoiceState(t, ['srv-1'], new Set(['vc-1', 'vc-2']), { source: 'connect' });
+
+    const lists = t.emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:channel_users').map((c: unknown[]) => c[1]);
+    expect(lists[0]).toMatchObject({ channelId: 'vc-1', source: 'connect', occupancyVersion: V2 });
+    expect(lists[1]).toMatchObject({ channelId: 'vc-2', source: 'connect' });
+    expect(lists[1]).not.toHaveProperty('occupancyVersion');
   });
 });

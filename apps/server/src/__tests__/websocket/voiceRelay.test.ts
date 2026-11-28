@@ -7,6 +7,9 @@ const { mockRedis, mockPublish, mockSubscribe, mockIsNodeAlive, mockReapMirror }
     get: vi.fn().mockResolvedValue(null),
     set: vi.fn().mockResolvedValue('OK'),
     eval: vi.fn().mockResolvedValue(1),
+    // What the real reap reaches, for the one test that runs it
+    hGetAll: vi.fn(),
+    multi: vi.fn(),
   },
   mockPublish: vi.fn().mockResolvedValue(1),
   mockSubscribe: vi.fn().mockResolvedValue(undefined),
@@ -28,6 +31,7 @@ vi.mock('../../utils/voiceMirror', async (importOriginal) => ({
   reapVoiceChannelMirror: mockReapMirror,
 }));
 
+import { MultiErrorReply, SimpleError } from 'redis';
 import {
   initVoiceRelay, handleRelayMessage, relayVoiceEvent,
   resolveOrClaimChannelOwner, getOrCreateShim, dropShim,
@@ -151,6 +155,44 @@ describe('voiceRelay — resolveOrClaimChannelOwner', () => {
       expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-1', userId: 'u-2', epoch: 'epochAAAA0001' });
       // The VIEW_CHANNEL boundary, never the space's room
       expect(io.to.mock.calls).toEqual([['channel:ch-1'], ['channel:ch-1']]);
+      warnSpy.mockRestore();
+    });
+
+    it('each departure carries the occupancy version of the takeover\'s reap', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      deadOwnerWithCasWon();
+      const version = 1_790_000_000_000_042;
+      mockReapMirror.mockResolvedValueOnce([{ userId: 'u-1', version }, { userId: 'u-2', epoch: 'epochAAAA0001', version }]);
+
+      await resolveOrClaimChannelOwner(io as never, 'ch-1', noSessionHere);
+
+      // The reap preserves the claimed node key and, with it, gives the version
+      expect(mockReapMirror).toHaveBeenCalledWith('ch-1', { preserveNodeKey: true });
+      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-1', userId: 'u-1', occupancyVersion: version });
+      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-1', userId: 'u-2', epoch: 'epochAAAA0001', occupancyVersion: version });
+      warnSpy.mockRestore();
+    });
+
+    it('a takeover whose reap\'s version script alone failed still wins the claim and announces each departure once, without a version', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const actual = await vi.importActual<typeof import('../../utils/voiceMirror')>('../../utils/voiceMirror');
+      mockReapMirror.mockImplementationOnce(actual.reapVoiceChannelMirror);
+      deadOwnerWithCasWon();
+      mockRedis.hGetAll.mockResolvedValueOnce({ 'u-1': '{}', 'u-2': JSON.stringify({ e2eEpoch: 'epochAAAA0001' }) });
+      // The reap's MULTI (node key preserved): four deletes and an SREM, two user deletes, then the script
+      const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
+      const chain: Record<string, unknown> = {};
+      for (const name of ['del', 'sRem', 'eval']) chain[name] = vi.fn(() => chain);
+      chain.exec = vi.fn(() => Promise.reject(new MultiErrorReply(replies, [replies.length - 1])));
+      mockRedis.multi.mockReturnValueOnce(chain);
+
+      expect(await resolveOrClaimChannelOwner(io as never, 'ch-1', noSessionHere)).toBe('node-A');
+
+      expect(io._emit.mock.calls).toEqual([
+        ['voice:user_left', { channelId: 'ch-1', userId: 'u-1' }],
+        ['voice:user_left', { channelId: 'ch-1', userId: 'u-2', epoch: 'epochAAAA0001' }],
+      ]);
+      expect(warnSpy).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-1; the write stands, without a version:', 'Error');
       warnSpy.mockRestore();
     });
 

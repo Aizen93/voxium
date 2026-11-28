@@ -121,6 +121,16 @@ export const WEBHOOKS_DISABLED_MESSAGE = 'Webhooks are currently disabled';
 export const VOICE_SPEAK_REFUSED_MESSAGE = 'You do not have permission to speak in this channel';
 
 /**
+ * A well-formed voice occupancy version (`VoiceOccupancyVersioned`): a whole
+ * number above zero that a JavaScript number holds exactly. The server sends
+ * one only when Redis gave it such a number; a client reads anything else as
+ * no version at all.
+ */
+export function isVoiceOccupancyVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
  * The charset of every id a client may hand the server (cuids, role ids, user
  * ids): what `/servers/:id/members/lookup` and the directory's role filter
  * accept, and what the webhook execute route requires of a webhook id before
