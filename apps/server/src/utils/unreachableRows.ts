@@ -1,9 +1,13 @@
+import { E2E_CHANNEL_SCOPE_PREFIX, isE2EScopeStatesScope } from '@voxium/shared';
 import type { Prisma } from '../generated/prisma/client';
 import { prisma } from './prisma';
 import { VALID_ATTACHMENT_KEY_RE } from './s3';
 import { deleteAttachmentBlobs } from './attachmentBlobs';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from './transactionRetry';
 import { isAboveFloor, SIDE_STATE_SELECT, type ConversationSideState } from './conversationVisibility';
+import { msUntilDailySlot, withClusterLock, wasSkipped, type ClusterLockSkip } from './dailySchedule';
+import { describeCaughtError, loggableError } from './loggableError';
+import { runJob, resultOf, noteClusterLock, type JobRun, type RunMode } from './jobs';
 
 /**
  * The messages of a direct conversation that nobody can reach any more:
@@ -172,10 +176,60 @@ import { isAboveFloor, SIDE_STATE_SELECT, type ConversationSideState } from './c
  *    share, then passes over what the other deleted.
  * The mark-read upsert writes only a read row, without the conversation's
  * lock; we lock no read row, and a read row it inserts has no floor.
+ *
+ * THE NIGHTLY PASS (runUnreachableRows: the job `unreachable-rows` of the
+ * registry, utils/jobs.ts, in its mode, under its own cluster lock):
+ *  A1. the conversations that may hold such rows: a keyset walk of
+ *      `conversation_reads` by its primary key over the rows with a floor,
+ *      each conversation taken at the read row of its smallest user id with
+ *      a floor only (a conversation both people cleared is counted once), and
+ *      only when a message lies at or below that floor (a necessary
+ *      condition, never a decision: the purge floor is never above it). Each
+ *      is purged by the rule above, up to UNREACHABLE_NIGHT_MAX_MESSAGES rows
+ *      a night.
+ *  A2. the history-key backups (`e2e_message_key_backups`) whose scope no
+ *      longer exists: a direct conversation's id (OPAQUE_ID_RE) that names no
+ *      conversation, or `ch:` and a channel id that names no secure channel
+ *      (the scope shapes: docs/e2e-dm-spec.md §19). The upload route takes any
+ *      non-empty scope: a scope of any other shape is never touched (counted
+ *      as `otherShape`). A scope that exists, cleared or not, is never
+ *      touched either: a group session can span a floor, and the server
+ *      cannot tell which ones do. The pairs (account, scope) are walked by
+ *      keyset on the table's own index, decided a page at a time with one
+ *      statement per kind of scope, and checked AGAIN through the typed client
+ *      before anything of the page is deleted: one scope that exists refuses
+ *      the run. They are deleted per pair, in bounded statements, up to
+ *      UNREACHABLE_NIGHT_MAX_BACKUPS rows a night. A deleted conversation's or
+ *      channel's id never comes back, so these rows open nothing for anyone.
+ * In mode `count` both parts read and count exactly what they would delete,
+ * the caps included, and delete nothing. A failing step ends the run (the
+ * batches before it stay committed) and is recorded as its failure.
  */
 
 /** Message rows per batch, and per transaction. */
 export const UNREACHABLE_BATCH = 1000;
+/** Message rows the nightly pass deletes (or counts) at most. */
+export const UNREACHABLE_NIGHT_MAX_MESSAGES = 50_000;
+/** History-key backup rows the nightly pass deletes (or counts) at most. */
+export const UNREACHABLE_NIGHT_MAX_BACKUPS = 20_000;
+/** Read rows per page of the walk for candidate conversations. */
+export const UNREACHABLE_CANDIDATE_PAGE = 500;
+/** (account, scope) pairs per page of the walk of the backups. */
+export const UNREACHABLE_BACKUP_PAGE = 500;
+/** Backup rows per delete statement. */
+export const UNREACHABLE_BACKUP_DELETE_BATCH = 1000;
+
+// After the registration hygiene sweep (04:30), whose kept conversations it
+// may find, and before the object-store backstop (05:00), which reclaims a
+// file whose delete failed here
+export const UNREACHABLE_ROWS_HOUR = 4;
+export const UNREACHABLE_ROWS_MINUTE = 45;
+// Every node fires the slot; the lock is HELD for 20 hours after a run
+// (withClusterLock's holdOnSuccess), so one run a night across the cluster
+export const UNREACHABLE_ROWS_LOCK_KEY = 'lock:unreachablerows';
+export const UNREACHABLE_ROWS_LOCK_TTL_SECONDS = 20 * 60 * 60;
+// Redis unreachable at the slot: tried again soon (a peer that ran holds the lock)
+export const UNREACHABLE_ROWS_RETRY_MS = 15 * 60 * 1000;
 
 const LOG_PREFIX = '[Unreachable]';
 
@@ -366,5 +420,260 @@ export async function purgeUnreachableConversation(conversationId: string, mode:
     if (mode === 'on' && batch.keys.length > 0) deleteAttachmentBlobs(batch.keys, LOG_PREFIX, 'unreachable direct messages');
     if (batch.rows < limit) return result;
     if (mode === 'count') after = batch.lastId;
+  }
+}
+
+// ─── The nightly pass ───────────────────────────────────────────────────────
+
+/** What one nightly run did (or, in mode `count`, would do): numbers only. */
+export interface UnreachableRowsResult {
+  mode: RunMode;
+  /** Conversations with at least one row deleted (counted). */
+  conversations: number;
+  messages: number;
+  files: number;
+  /** Conversations left for later: their row was gone or held FOR UPDATE when a batch asked. */
+  skippedLocked: number;
+  /** History-key backup rows deleted (counted). */
+  backups: number;
+  /** (account, scope) pairs whose backups were deleted (counted). */
+  backupScopes: number;
+  /** Backup rows of a scope of another shape, left alone. */
+  otherShape: number;
+  /** 1 when a cap stopped the run with more rows possibly left. */
+  capped: 0 | 1;
+  /** The step that failed and ended the run, by the error's name and code only. */
+  failedStep: { name: string; code: string | null } | null;
+}
+
+let timeoutId: ReturnType<typeof setTimeout> | null = null;
+let stopped = true;
+
+export function startUnreachableRows(): void {
+  if (!stopped) return;
+  stopped = false;
+  scheduleNext(false);
+}
+
+export function stopUnreachableRows(): void {
+  stopped = true;
+  if (timeoutId) {
+    clearTimeout(timeoutId);
+    timeoutId = null;
+  }
+}
+
+function scheduleNext(afterRun: boolean): void {
+  if (stopped) return;
+  const delay = msUntilDailySlot(UNREACHABLE_ROWS_HOUR, UNREACHABLE_ROWS_MINUTE, afterRun);
+  console.log(`${LOG_PREFIX} Next nightly pass in ${Math.round(delay / 60000)} minutes`);
+  timeoutId = setTimeout(runScheduled, delay);
+  // Never hold the process open just for this timer
+  timeoutId.unref?.();
+}
+
+function scheduleRetry(): void {
+  if (stopped) return;
+  console.error(`${LOG_PREFIX} Redis unavailable at the nightly slot — retrying in ${UNREACHABLE_ROWS_RETRY_MS / 60000} minutes`);
+  timeoutId = setTimeout(runScheduled, UNREACHABLE_ROWS_RETRY_MS);
+  timeoutId.unref?.();
+}
+
+async function runScheduled(): Promise<void> {
+  if (stopped) return;
+  let retrySoon = false;
+  try {
+    // Through the job registry's wrapper: switched off, nothing runs and the
+    // next slot is taken as after a run
+    const result = resultOf(await runJob('unreachable-rows', (run) => runUnreachableRows(run)));
+    retrySoon = result !== undefined && wasSkipped(result) && result.skipped === 'unavailable';
+  } catch (err) {
+    // The pass logs its own failures; this only catches the lock plumbing
+    console.error(`${LOG_PREFIX} Nightly pass failed:`, describeCaughtError(err));
+  } finally {
+    if (retrySoon) scheduleRetry(); else scheduleNext(true);
+  }
+}
+
+/**
+ * One nightly run under the cluster lock, in the mode of `run` (the job
+ * registry's handle; without one, as a test or a script calls it, mode
+ * `count`). Resolves `{ skipped: 'locked' }` when another node holds the lock
+ * and `{ skipped: 'unavailable' }` when Redis could not be reached (fail
+ * closed; the scheduler retries soon).
+ */
+export async function runUnreachableRows(run?: JobRun): Promise<UnreachableRowsResult | ClusterLockSkip> {
+  const result = await withClusterLock(
+    { key: UNREACHABLE_ROWS_LOCK_KEY, ttlSeconds: UNREACHABLE_ROWS_LOCK_TTL_SECONDS, tag: LOG_PREFIX, holdOnSuccess: true },
+    () => sweepUnreachableRows(run),
+  );
+  noteClusterLock(run, result);
+  return result;
+}
+
+const SUMMARY_KEYS = ['conversations', 'messages', 'files', 'skippedLocked', 'backups', 'backupScopes', 'otherShape', 'capped'] as const;
+
+/** The nightly pass itself, A1 then A2 (see the header). Records its counts and a failure on `run`. */
+export async function sweepUnreachableRows(run?: JobRun): Promise<UnreachableRowsResult> {
+  const result: UnreachableRowsResult = {
+    mode: run?.mode ?? 'count',
+    conversations: 0, messages: 0, files: 0, skippedLocked: 0,
+    backups: 0, backupScopes: 0, otherShape: 0, capped: 0, failedStep: null,
+  };
+  try {
+    await sweepMessages(result);
+    await sweepBackups(result);
+  } catch (err) {
+    const { name, code } = loggableError(err);
+    result.failedStep = { name: name ?? 'Error', code: code ?? null };
+    console.error(`${LOG_PREFIX} The nightly pass stopped at a failed step; what it deleted before stays deleted, the rest waits for the next run:`, describeCaughtError(err));
+    run?.fail(err);
+  }
+  for (const key of SUMMARY_KEYS) run?.count(key, result[key]);
+  const verb = result.mode === 'on' ? 'deleted' : 'would delete (count only)';
+  console.log(
+    `${LOG_PREFIX} Nightly pass ${verb}: ${result.messages} message(s) of ${result.conversations} conversation(s) with ${result.files} file(s), `
+    + `${result.backups} history-key backup row(s) of ${result.backupScopes} scope(s); ${result.skippedLocked} conversation(s) left for later, `
+    + `${result.otherShape} backup row(s) of another scope shape left alone${result.capped ? '; stopped at a cap' : ''}`,
+  );
+  return result;
+}
+
+/** A1: the conversations that may hold unreachable rows, each purged by the rule (see the header). */
+async function sweepMessages(result: UnreachableRowsResult): Promise<void> {
+  let after = { userId: '', conversationId: '' };
+  for (;;) {
+    const page = await prisma.$queryRaw<Array<{ userId: string; conversationId: string }>>`
+      SELECT r.user_id AS "userId", r.conversation_id AS "conversationId"
+      FROM conversation_reads r
+      WHERE r.cleared_at IS NOT NULL
+        AND (r.user_id, r.conversation_id) > (${after.userId}, ${after.conversationId})
+        AND NOT EXISTS (
+          SELECT 1 FROM conversation_reads o
+          WHERE o.conversation_id = r.conversation_id AND o.cleared_at IS NOT NULL AND o.user_id < r.user_id
+        )
+        AND EXISTS (
+          SELECT 1 FROM messages m
+          WHERE m.conversation_id = r.conversation_id AND m.created_at <= r.cleared_at
+        )
+      ORDER BY r.user_id, r.conversation_id
+      LIMIT ${UNREACHABLE_CANDIDATE_PAGE}`;
+    for (const candidate of page) {
+      const left = UNREACHABLE_NIGHT_MAX_MESSAGES - result.messages;
+      if (left <= 0) {
+        result.capped = 1;
+        return;
+      }
+      const purge = await purgeUnreachableConversation(candidate.conversationId, result.mode, left);
+      if (purge.messages > 0) result.conversations++;
+      result.messages += purge.messages;
+      result.files += purge.files;
+      if (purge.skipped) result.skippedLocked++;
+      if (purge.capped) {
+        result.capped = 1;
+        return;
+      }
+    }
+    if (page.length < UNREACHABLE_CANDIDATE_PAGE) return;
+    after = page[page.length - 1];
+  }
+}
+
+interface BackupPair {
+  userId: string;
+  scope: string;
+  rows: number;
+}
+
+/** A2: the history-key backups of scopes that no longer exist (see the header). */
+async function sweepBackups(result: UnreachableRowsResult): Promise<void> {
+  let after = { userId: '', scope: '' };
+  for (;;) {
+    const page = await prisma.$queryRaw<BackupPair[]>`
+      SELECT user_id AS "userId", conversation_id AS "scope", count(*)::int AS "rows"
+      FROM e2e_message_key_backups
+      WHERE (user_id, conversation_id) > (${after.userId}, ${after.scope})
+      GROUP BY user_id, conversation_id
+      ORDER BY user_id, conversation_id
+      LIMIT ${UNREACHABLE_BACKUP_PAGE}`;
+
+    // The shape whitelist: a conversation id, or `ch:` and a channel id
+    const candidates: Array<BackupPair & { kind: 'conversation' | 'channel'; id: string }> = [];
+    for (const pair of page) {
+      if (!isE2EScopeStatesScope(pair.scope)) {
+        result.otherShape += pair.rows;
+      } else if (pair.scope.startsWith(E2E_CHANNEL_SCOPE_PREFIX)) {
+        candidates.push({ ...pair, kind: 'channel', id: pair.scope.slice(E2E_CHANNEL_SCOPE_PREFIX.length) });
+      } else {
+        candidates.push({ ...pair, kind: 'conversation', id: pair.scope });
+      }
+    }
+
+    // One statement per kind: which of them exist
+    const conversationIds = [...new Set(candidates.filter((c) => c.kind === 'conversation').map((c) => c.id))];
+    const channelIds = [...new Set(candidates.filter((c) => c.kind === 'channel').map((c) => c.id))];
+    const existingConversations = conversationIds.length === 0 ? [] : await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM conversations WHERE id = ANY(${conversationIds}::text[])`;
+    const existingChannels = channelIds.length === 0 ? [] : await prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM channels WHERE id = ANY(${channelIds}::text[]) AND secure = true`;
+    const live = {
+      conversation: new Set(existingConversations.map((r) => r.id)),
+      channel: new Set(existingChannels.map((r) => r.id)),
+    };
+    const gone = candidates.filter((c) => !live[c.kind].has(c.id));
+
+    // A second, independent read of every scope found gone, before anything
+    // of the page is deleted: one that exists refuses the run
+    if (gone.length > 0) await refuseUnlessGone(gone);
+
+    for (const pair of gone) {
+      const left = UNREACHABLE_NIGHT_MAX_BACKUPS - result.backups;
+      if (left <= 0) {
+        result.capped = 1;
+        return;
+      }
+      const taken = result.mode === 'on' ? await deleteBackupsOfPair(pair.userId, pair.scope, left) : Math.min(pair.rows, left);
+      result.backups += taken;
+      if (taken > 0) result.backupScopes++;
+      if (pair.rows > left) {
+        result.capped = 1;
+        return;
+      }
+    }
+
+    if (page.length < UNREACHABLE_BACKUP_PAGE) return;
+    after = page[page.length - 1];
+  }
+}
+
+/** The typed client's answer on the scopes found gone: none of them may exist (a conversation, or a SECURE channel). */
+async function refuseUnlessGone(gone: Array<{ kind: 'conversation' | 'channel'; id: string }>): Promise<void> {
+  const conversationIds = [...new Set(gone.filter((g) => g.kind === 'conversation').map((g) => g.id))];
+  const channelIds = [...new Set(gone.filter((g) => g.kind === 'channel').map((g) => g.id))];
+  const conversations = conversationIds.length === 0 ? [] : await prisma.conversation.findMany({ where: { id: { in: conversationIds } }, select: { id: true } });
+  const channels = channelIds.length === 0 ? [] : await prisma.channel.findMany({ where: { id: { in: channelIds }, secure: true }, select: { id: true } });
+  const existing = conversations.length + channels.length;
+  if (existing > 0) {
+    throw new UnreachableRowsGuardError(`${existing} of ${conversationIds.length + channelIds.length} history-key backup scope(s) found gone exist on a second read; the run was refused and nothing more was deleted`);
+  }
+}
+
+/** The backups of one (account, scope) pair, at most `max` rows, in statements of UNREACHABLE_BACKUP_DELETE_BATCH. */
+async function deleteBackupsOfPair(userId: string, scope: string, max: number): Promise<number> {
+  let deleted = 0;
+  for (;;) {
+    const limit = Math.min(UNREACHABLE_BACKUP_DELETE_BATCH, max - deleted);
+    if (limit <= 0) return deleted;
+    const rows = await retryOnTransactionConflict(() => prisma.$queryRaw<Array<{ id: string }>>`
+      DELETE FROM e2e_message_key_backups
+      WHERE id IN (
+        SELECT id FROM e2e_message_key_backups
+        WHERE user_id = ${userId} AND conversation_id = ${scope}
+        ORDER BY id
+        LIMIT ${limit}
+      )
+      RETURNING id`, `${LOG_PREFIX} A delete of history-key backups`);
+    deleted += rows.length;
+    if (rows.length < limit) return deleted;
   }
 }

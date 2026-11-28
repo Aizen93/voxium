@@ -70,12 +70,13 @@ afterEach(() => {
 });
 
 describe('the registry', () => {
-  it('is a closed list of the nine scheduled jobs, each named once in kebab-case', () => {
+  it('is a closed list of the ten scheduled jobs, each named once in kebab-case', () => {
     const names = JOBS.map((j) => j.name);
     expect(names).toEqual([
-      'presence-reaper', 'voice-reaper', 'attachment-cleanup', 'registration-hygiene', 'orphan-cleanup',
+      'presence-reaper', 'voice-reaper', 'attachment-cleanup', 'registration-hygiene', 'unreachable-rows', 'orphan-cleanup',
       'report-retention', 'key-share-sweep', 'session-sweep', 'discovery-cycle',
     ]);
+    expect(new Set(names).size).toBe(names.length);
     for (const name of names) expect(name).toMatch(/^[a-z]+(-[a-z]+)*$/);
     expect(jobDefinition('nope')).toBeUndefined();
     expect(jobDefinition('session-sweep')?.title).toBe('Session sweep');
@@ -94,11 +95,34 @@ describe('the registry', () => {
     }
   });
 
-  it('no job of this registry has a count mode yet, and every one starts on', () => {
+  it('only the purge of unreachable messages has a count mode, and it starts in it; every other job starts on', () => {
     for (const job of JOBS) {
-      expect(job.supportsCountOnly, job.name).toBe(false);
-      expect(job.defaultMode, job.name).toBe('on');
+      const counting = job.name === 'unreachable-rows';
+      expect(job.supportsCountOnly, job.name).toBe(counting);
+      expect(job.defaultMode, job.name).toBe(counting ? 'count' : 'on');
     }
+  });
+
+  it('the purge of unreachable messages: a daily slot of its own before the object-store backstop, its counts declared, its summary accepted', () => {
+    const job = jobDefinition('unreachable-rows')!;
+    expect(job).toMatchObject({
+      title: 'Unreachable messages',
+      schedule: { kind: 'daily', hour: 4, minute: 45 },
+      scheduleText: 'Daily at 04:45 (server time)',
+      switchable: true,
+      notSwitchableReason: null,
+      recording: 'every-run',
+    });
+    // no other job's slot, and before 05:00 (the orphan sweep reclaims a file whose delete failed)
+    const slots = JOBS.filter((j) => j.schedule.kind === 'daily' && j.name !== job.name).map((j) => j.schedule as { hour: number; minute: number });
+    expect(slots.some((s) => s.hour === 4 && s.minute === 45)).toBe(false);
+    expect(jobDefinition('orphan-cleanup')!.schedule).toEqual({ kind: 'daily', hour: 5, minute: 0 });
+    expect(job.description).toMatch(/direct conversation/);
+    expect(job.description).toMatch(/history-key backups/);
+    expect(job.description).toMatch(/Count only/);
+    const summary = { conversations: 2, messages: 1200, files: 3, skippedLocked: 1, backups: 40, backupScopes: 2, otherShape: 5, capped: 1 };
+    expect(checkJobSummary(job.counts, summary)).toEqual(summary);
+    expect(checkJobSummary(job.counts, { ...summary, conversationId: 'conv-1' })).toBe('refused');
   });
 
   it('describes every job in a few plain sentences, and declares what its summary may hold', () => {
@@ -681,10 +705,19 @@ describe('the server sets the store before any job starts', () => {
     expect(set).toBeGreaterThan(index.indexOf('await prisma.$connect();'));
     for (const start of [
       'startPresenceReaper(', 'initVoiceCluster(', 'startAttachmentCleanup();', 'startKeyShareCleanup();', 'startSessionSweep();',
-      'startRegistrationHygiene();', 'startOrphanCleanup();', 'startReportRetention();', 'startDiscoveryStats();',
+      'startRegistrationHygiene();', 'startUnreachableRows();', 'startOrphanCleanup();', 'startReportRetention();', 'startDiscoveryStats();',
     ]) {
       const at = index.indexOf(start, index.indexOf('async function main'));
       expect(at, start).toBeGreaterThan(set);
+    }
+  });
+
+  it('every daily job started at boot is stopped at shutdown', () => {
+    const index = readFileSync(resolve(__dirname, '../../index.ts'), 'utf8');
+    const shutdown = index.indexOf('const shutdown = async');
+    expect(shutdown).toBeGreaterThan(0);
+    for (const stop of ['stopAttachmentCleanup();', 'stopRegistrationHygiene();', 'stopUnreachableRows();', 'stopOrphanCleanup();', 'stopReportRetention();']) {
+      expect(index.indexOf(stop, shutdown), stop).toBeGreaterThan(shutdown);
     }
   });
 });
