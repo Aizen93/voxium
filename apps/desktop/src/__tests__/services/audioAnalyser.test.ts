@@ -104,6 +104,7 @@ import {
   getGatedStream,
   getSuppressedStream,
   getSpeakingDetectionMode,
+  getSpeakingDecider,
   applyNoiseSuppression,
   startSpeakingDetection,
   stopSpeakingDetection,
@@ -539,6 +540,69 @@ describe('audioAnalyser', () => {
       resendSpeaking();
 
       expect(sent()).toEqual([]);
+    });
+  });
+
+  describe('a pause and its end, while the page timer decides', () => {
+    const level = (value: number) => {
+      mockAnalyserNode.getFloatTimeDomainData.mockImplementation((data: Float32Array) => { data.fill(value); });
+    };
+    const sent = () => vi.mocked(getSocket()!.emit).mock.calls;
+    /** The targets the tick ramped the gain to, in order (1 is open). */
+    const ramps = () => mockGainNode.gain.linearRampToValueAtTime.mock.calls.map((call) => call[0]);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      level(0);
+    });
+
+    afterEach(() => {
+      mockAnalyserNode.getFloatTimeDomainData.mockReset();
+    });
+
+    it('a voice channel: paused, the tick does nothing while the microphone is loud; the pause over, it opens the gain and says "speaking" again', () => {
+      startSpeakingDetection(micStream(), 'server');
+      expect(getSpeakingDecider()).toBe('page-timer');
+      level(0.5);
+      vi.advanceTimersByTime(20);
+      expect(sent()).toEqual([['voice:speaking', true]]);
+
+      setSpeakingDetectionPaused(true);
+      expect(sent().at(-1)).toEqual(['voice:speaking', false]);
+      expect(mockGainNode.gain.setTargetAtTime.mock.calls.at(-1)?.[0]).toBe(0);
+      const sentPaused = sent().length;
+      const rampsPaused = ramps().length;
+      vi.advanceTimersByTime(500); // still loud: a held key under the mute
+      expect(sent()).toHaveLength(sentPaused);
+      expect(ramps()).toHaveLength(rampsPaused);
+      expect(isSpeechDetected()).toBe(false);
+
+      setSpeakingDetectionPaused(false); // what the key press does
+      vi.advanceTimersByTime(20);
+      expect(ramps().length).toBeGreaterThan(rampsPaused);
+      expect(ramps().at(-1)).toBe(1);
+      expect(sent().at(-1)).toEqual(['voice:speaking', true]);
+      expect(isSpeechDetected()).toBe(true);
+    });
+
+    it('a direct call: the pause holds back the state only; the pause over, "speaking" goes out again', () => {
+      startSpeakingDetection(micStream(), 'dm');
+      expect(getSpeakingDecider()).toBe('page-timer');
+      level(0.5);
+      vi.advanceTimersByTime(20);
+      expect(sent()).toEqual([['dm:voice:speaking', true]]);
+
+      setSpeakingDetectionPaused(true);
+      expect(sent().at(-1)).toEqual(['dm:voice:speaking', false]);
+      // A direct call's gain is never closed by a pause
+      expect(mockGainNode.gain.setTargetAtTime).not.toHaveBeenCalled();
+      const sentPaused = sent().length;
+      vi.advanceTimersByTime(500);
+      expect(sent()).toHaveLength(sentPaused);
+
+      setSpeakingDetectionPaused(false);
+      vi.advanceTimersByTime(20);
+      expect(sent().at(-1)).toEqual(['dm:voice:speaking', true]);
     });
   });
 

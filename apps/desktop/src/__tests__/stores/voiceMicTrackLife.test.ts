@@ -348,7 +348,7 @@ describe('the microphone producer never stops the pipeline\'s track', () => {
     expect(raw.enabled).toBe(false);
   });
 
-  it('server-muted at a transport restart (the raw track stays enabled): the next producer is paused, its track disabled', async () => {
+  it('server-muted at a transport restart: the raw track closes with the flag, the next producer is paused, its track disabled', async () => {
     const [raw, gated] = [fakeTrack('raw'), fakeTrack('gated')];
     inChannel(raw, gated);
     await useVoiceStore.getState().handleTransportCreated(transportCreated());
@@ -360,6 +360,9 @@ describe('the microphone producer never stops the pipeline\'s track', () => {
     expect(raw.enabled).toBe(true);
 
     (sendTransports[0] as unknown as { handler: { setConnectionState: (state: string) => void } }).handler.setConnectionState('failed');
+    // The restart closes the raw track under the mute flag, as a socket
+    // reconnect does (the person's own unmute opens it again)
+    expect(raw.enabled).toBe(false);
     await useVoiceStore.getState().handleTransportCreated(transportCreated());
 
     const [second] = micProducers();
@@ -562,6 +565,41 @@ describe('the speaking state once the microphone producer is made', () => {
       useVoiceStore.setState({ pttActive: true, selfMute: true });
       restartTransport(0);
       expect(restartJoinSelfMute()).toBe(true);
+    } finally {
+      useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    }
+  });
+
+  it('push-to-talk held under the mute flag at a transport restart: the raw track closes, as at a socket reconnect', async () => {
+    useSettingsStore.setState({ voiceMode: 'push_to_talk' });
+    try {
+      const raw = fakeTrack('raw');
+      inChannel(raw, fakeTrack('gated'));
+      await useVoiceStore.getState().handleTransportCreated(transportCreated());
+      // The key opened the microphone under the flag
+      useVoiceStore.setState({ pttActive: true, selfMute: true });
+      raw.enabled = true;
+      restartTransport(0);
+      // The new producer starts paused under the flag: a microphone left open
+      // would be detected, and shown as speaking, with nobody hearing it
+      expect(raw.enabled).toBe(false);
+      expect(restartJoinSelfMute()).toBe(true);
+    } finally {
+      useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    }
+  });
+
+  it('push-to-talk held with no mute flag at a transport restart: the raw track stays open', async () => {
+    useSettingsStore.setState({ voiceMode: 'push_to_talk' });
+    try {
+      const raw = fakeTrack('raw');
+      inChannel(raw, fakeTrack('gated'));
+      await useVoiceStore.getState().handleTransportCreated(transportCreated());
+      useVoiceStore.setState({ pttActive: true });
+      raw.enabled = true;
+      restartTransport(0);
+      expect(raw.enabled).toBe(true);
+      expect(restartJoinSelfMute()).toBe(false);
     } finally {
       useSettingsStore.setState({ voiceMode: 'voice_activity' });
     }

@@ -192,16 +192,23 @@ describe('DMCallPanel (the conversation header)', () => {
     expect(renders).toBe(2);
   });
 
-  it('push-to-talk held while muted: the ring shows the detector\'s answer, "not speaking" under a mute', () => {
+  it('push-to-talk held while muted: the ring is not hidden by the mute flag, it follows the detector', () => {
     useVoiceStore.setState({ dmCallConversationId: 'conv-1', dmCallUsers: [me, peer], selfMute: true, pttActive: true });
-    audio.paused = true; // what the mute did to the detector
+    // (That the key press ends the pause a mute put on the detector is held
+    // by voicePushToTalkRelease.test.tsx; here the detector is a stand-in)
     mount(<DMCallPanel />);
     playFrames(5, () => 0.5);
-    // Heard (push-to-talk overrides the mute) with no ring, here as on the other side
-    expect(container.querySelector('[data-testid="avatar-Me"]')!.getAttribute('data-speaking')).toBe('false');
-    // The ring is not hidden by the mute: it follows the detector once that answers again
-    audio.paused = false;
-    playFrames(5, () => 0.5);
     expect(container.querySelector('[data-testid="avatar-Me"]')!.getAttribute('data-speaking')).toBe('true');
+    // Silence under the held key: no ring
+    playFrames(5, () => 0);
+    expect(container.querySelector('[data-testid="avatar-Me"]')!.getAttribute('data-speaking')).toBe('false');
+  });
+
+  it('a detector still paused shows no ring, whatever the key and the level say', () => {
+    useVoiceStore.setState({ dmCallConversationId: 'conv-1', dmCallUsers: [me, peer], selfMute: true, pttActive: true });
+    audio.paused = true;
+    mount(<DMCallPanel />);
+    playFrames(5, () => 0.5);
+    expect(container.querySelector('[data-testid="avatar-Me"]')!.getAttribute('data-speaking')).toBe('false');
   });
 });

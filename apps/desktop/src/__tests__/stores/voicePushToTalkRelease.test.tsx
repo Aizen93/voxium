@@ -9,6 +9,9 @@ import { createRoot, type Root } from 'react-dom/client';
  * said up to the release is sent) and is immediate under the page timer. One
  * place owns the pending pause; what changes the producer cancels it or makes
  * it immediate, and a late fire pauses nothing it was not scheduled for.
+ *
+ * And the key pressed under the mute flag: it opens the microphone, so it
+ * ends the pause the mute put on speaking detection (the second block).
  */
 
 vi.mock('mediasoup-client', () => ({ Device: vi.fn() }));
@@ -303,5 +306,144 @@ describe('a push-to-talk release in a voice channel', () => {
     vi.advanceTimersByTime(1_000);
     expect(producer.pause).not.toHaveBeenCalled();
     expect(socket.emit).toHaveBeenCalledWith('dm:voice:mute', true);
+  });
+});
+
+describe('the push-to-talk key pressed under the mute flag', () => {
+  /** What speaking detection was last told: true is paused. */
+  const lastPause = () => aa.setSpeakingDetectionPaused.mock.calls.at(-1)?.[0];
+
+  it('a voice channel: the key opens the microphone and ends the pause the mute put on speaking detection', () => {
+    act(() => useVoiceStore.getState().toggleMute());
+    expect(useVoiceStore.getState().selfMute).toBe(true);
+    expect(lastPause()).toBe(true);
+
+    press();
+    expect(raw.track.enabled).toBe(true);
+    expect(producer.resume).toHaveBeenCalled();
+    expect(socket.emit).toHaveBeenLastCalledWith('voice:mute', false);
+    // A pause left in place keeps the gate closed: silence under a button that shows an open microphone
+    expect(lastPause()).toBe(false);
+    // The flag is the person\'s own: the key does not clear it
+    expect(useVoiceStore.getState().selfMute).toBe(true);
+  });
+
+  it('the release is the ordinary one: it tells speaking detection nothing more', () => {
+    act(() => useVoiceStore.getState().toggleMute());
+    press();
+    const told = aa.setSpeakingDetectionPaused.mock.calls.length;
+    const paused = producer.pause.mock.calls.length;
+
+    release();
+    expect(raw.track.enabled).toBe(false);
+    // Not at once: the look-ahead drains first, as without the flag
+    expect(producer.pause).toHaveBeenCalledTimes(paused);
+    vi.advanceTimersByTime(PTT_RELEASE_PAUSE_DELAY_MS);
+    expect(producer.pause).toHaveBeenCalledTimes(paused + 1);
+    vi.advanceTimersByTime(1_000);
+    expect(socket.emit).toHaveBeenLastCalledWith('voice:mute', true);
+    expect(aa.setSpeakingDetectionPaused).toHaveBeenCalledTimes(told);
+  });
+
+  it('a mute switched on while the key is held closes the microphone and pauses detection at once', () => {
+    press();
+    expect(lastPause()).toBe(false);
+    act(() => useVoiceStore.getState().toggleMute());
+    expect(raw.track.enabled).toBe(false);
+    expect(lastPause()).toBe(true);
+    // With the key still down, nothing reopens it by itself
+    vi.advanceTimersByTime(1_000);
+    expect(raw.track.enabled).toBe(false);
+    expect(lastPause()).toBe(true);
+    release();
+    press();
+    expect(raw.track.enabled).toBe(true);
+    expect(lastPause()).toBe(false);
+  });
+
+  it('a deafen switched on while the key is held under the mute flag closes the microphone and pauses detection too', () => {
+    act(() => useVoiceStore.getState().toggleMute());
+    press();
+    expect(raw.track.enabled).toBe(true);
+    expect(lastPause()).toBe(false);
+    const paused = producer.pause.mock.calls.length;
+
+    act(() => useVoiceStore.getState().toggleDeaf());
+    expect(useVoiceStore.getState().selfDeaf).toBe(true);
+    expect(useVoiceStore.getState().selfMute).toBe(true);
+    expect(raw.track.enabled).toBe(false);
+    expect(producer.pause).toHaveBeenCalledTimes(paused + 1);
+    expect(lastPause()).toBe(true);
+  });
+
+  it('a deafen with the key up under the mute flag has nothing to close and pauses nothing again', () => {
+    act(() => useVoiceStore.getState().toggleMute());
+    const told = aa.setSpeakingDetectionPaused.mock.calls.length;
+    act(() => useVoiceStore.getState().toggleDeaf());
+    expect(useVoiceStore.getState().selfDeaf).toBe(true);
+    expect(aa.setSpeakingDetectionPaused).toHaveBeenCalledTimes(told);
+  });
+
+  it('a deafen switched on while the key is held, with no mute flag, does the same as a mute', () => {
+    press();
+    act(() => useVoiceStore.getState().toggleDeaf());
+    expect(useVoiceStore.getState().selfMute).toBe(true);
+    expect(raw.track.enabled).toBe(false);
+    expect(lastPause()).toBe(true);
+    release();
+    press();
+    expect(lastPause()).toBe(false);
+  });
+
+  it('a direct call: a deafen switched on while the key is held under the mute flag closes the microphone there too', () => {
+    useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: 'conv-1', msProducers: new Map() });
+    act(() => useVoiceStore.getState().toggleMute());
+    press();
+    expect(raw.track.enabled).toBe(true);
+    expect(lastPause()).toBe(false);
+
+    act(() => useVoiceStore.getState().toggleDeaf());
+    expect(raw.track.enabled).toBe(false);
+    expect(lastPause()).toBe(true);
+    expect(socket.emit).toHaveBeenLastCalledWith('dm:voice:deaf', true);
+  });
+
+  it('a direct call: the key ends the pause there too', () => {
+    useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: 'conv-1', msProducers: new Map() });
+    act(() => useVoiceStore.getState().toggleMute());
+    expect(socket.emit).toHaveBeenLastCalledWith('dm:voice:mute', true);
+    expect(lastPause()).toBe(true);
+
+    press();
+    expect(raw.track.enabled).toBe(true);
+    expect(socket.emit).toHaveBeenLastCalledWith('dm:voice:mute', false);
+    expect(lastPause()).toBe(false);
+  });
+
+  it('without the flag the key press tells detection the same, and nothing was paused', () => {
+    press();
+    expect(aa.setSpeakingDetectionPaused.mock.calls).toEqual([[false]]);
+  });
+
+  it('with no call the key touches nothing', () => {
+    useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: null });
+    press();
+    expect(raw.track.enabled).toBe(false);
+    expect(aa.setSpeakingDetectionPaused).not.toHaveBeenCalled();
+    expect(socket.emit).not.toHaveBeenCalled();
+  });
+
+  it('the call ending with the key held clears the hold and stops detection; the key coming up then sends nothing', () => {
+    act(() => useVoiceStore.getState().toggleMute());
+    press();
+    expect(useVoiceStore.getState().pttActive).toBe(true);
+    act(() => useVoiceStore.getState().leaveChannel());
+    expect(useVoiceStore.getState().pttActive).toBe(false);
+    expect(aa.stopSpeakingDetection).toHaveBeenCalled();
+    // The key comes up with no call: nothing is sent or scheduled for it
+    socket.emit.mockClear();
+    release();
+    vi.advanceTimersByTime(1_000);
+    expect(socket.emit).not.toHaveBeenCalled();
   });
 });

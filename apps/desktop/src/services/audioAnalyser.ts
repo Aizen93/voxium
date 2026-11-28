@@ -351,10 +351,14 @@ export function onSpeakingChange(cb: ((speaking: boolean) => void) | null) {
  * getFloatTimeDomainData, no RMS calculation, no socket emissions. The
  * audio-thread gate is told too and goes on processing every block (it
  * still delays the audio): in a space call it closes, in a direct call it
- * goes on gating the audio (push-to-talk overrides the mute there); either
+ * goes on gating the audio; either
  * way the page takes no report from it until the pause ends, as the timer
  * makes none (the one "not speaking" the gate posts at a pause is what the
- * page has already said).
+ * page has already said). The pause ends at an unmute, and when the
+ * push-to-talk key is pressed under the mute flag (the key opens the
+ * microphone: usePushToTalk). A stop resets it, so every rebuild of the
+ * pipeline starts unpaused: the disabled microphone track is then what keeps
+ * a muted person silent.
  */
 export function setSpeakingDetectionPaused(paused: boolean) {
   detectionPaused = paused;

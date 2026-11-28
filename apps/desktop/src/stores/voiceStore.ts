@@ -1917,6 +1917,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
                 void get().joinChannel(currentChannelId, currentServerId ?? undefined, { secure: true, keepRetryCount: true });
                 return;
               }
+              // The mute flag wins at a re-join: the new producer starts
+              // paused under it, here and on the server. The raw track closes
+              // with it, as at a socket reconnect (the push-to-talk key may be
+              // holding it open under the flag), so speaking detection hears
+              // silence and no ring shows for a microphone nobody hears
+              if (get().selfMute) {
+                get().localStream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+              }
               const s = getSocket();
               if (s) {
                 s.emit('voice:join', currentChannelId, { selfMute: rejoinSelfMute(), selfDeaf: get().selfDeaf });
@@ -2424,8 +2432,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     persistVoicePrefs({ selfMute: newMute, selfDeaf: get().selfDeaf });
 
     // Muted: speaking detection says "not speaking" at once and nothing more
-    // until the unmute (a space call's gate closes); the page timer also
-    // skips its work, the audio-thread gate goes on processing
+    // until the unmute, the push-to-talk key or a rebuild of the pipeline
+    // ends the pause (a space call's gate is closed meanwhile); the page
+    // timer also skips its work, the audio-thread gate goes on processing
     setSpeakingDetectionPaused(newMute);
   },
 
@@ -2450,9 +2459,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       audio.muted = newDeaf;
     });
 
-    // Deafen implies mute — if deafening and not already muted, also mute
+    // Deafen implies mute — if deafening and not already muted, also mute.
+    // Already muted, with the push-to-talk key holding the microphone open
+    // under the flag, a deafen closes it the same way (a key press opens it
+    // again)
     const { selfMute, msProducers, localStream } = get();
-    if (newDeaf && !selfMute) {
+    if (newDeaf && (!selfMute || get().pttActive)) {
       // Pause the mic producer (screen audio unaffected)
       if (get().activeChannelId) {
         for (const producer of msProducers.values()) {

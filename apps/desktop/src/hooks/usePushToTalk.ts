@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useSettingsStore } from '../stores/settingsStore';
 import { useVoiceStore, isMicProducer, pauseMicProducersOnPushToTalkRelease, cancelPendingMicPause } from '../stores/voiceStore';
 import { getSocket } from '../services/socket';
+import { setSpeakingDetectionPaused } from '../services/audioAnalyser';
 
 function isTextInput(el: Element | null): boolean {
   if (!el) return false;
@@ -72,6 +73,14 @@ export function usePushToTalk() {
 
       // Enable raw mic tracks
       localStream.getAudioTracks().forEach((track) => { track.enabled = true; });
+
+      // The microphone is open, so speaking detection answers again. A mute or
+      // a deafen paused it, and a pause left in place while the key is held
+      // keeps a voice channel's gate closed (silence is sent under a button
+      // that shows an open microphone) and shows no ring in either kind of
+      // call. The release needs no counterpart: with the raw track disabled
+      // the detector hears silence, as after any push-to-talk release.
+      setSpeakingDetectionPaused(false);
 
       // Resume the SFU mic producer (server voice only — screen audio unaffected)
       if (activeChannelId) {
