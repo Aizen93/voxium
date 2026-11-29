@@ -1,26 +1,35 @@
 import type { Server as SocketServer } from 'socket.io';
-import { MultiErrorReply } from 'redis';
 import { E2E_CALL_EPOCH_RE, isVoiceOccupancyVersion, type ClientToServerEvents, type ServerToClientEvents } from '@voxium/shared';
 import { getRedis } from './redis';
-import { annotationKey } from './annotationState';
-import { errorLabel } from './loggableError';
+import { annotationKey, annotationSeed, ANNOTATION_STATE_TTL_SECONDS } from './annotationState';
 
+// ─── The owner fence ────────────────────────────────────────────────────────
+// A voice channel's Router lives on ONE node, the one its owner key
+// (`voice:channel:node:{id}`) names, and only that node writes the channel's
+// mirror. Every write that changes the mirror is one Lua script (below) that
+// reads the owner key and writes only while it names the writer, in the same
+// step: a node that lost the channel (a peer reaped it, or took it over,
+// while this node's heartbeat had lapsed) changes nothing of what is now
+// another node's, and the refusal tells it it lost the channel. A join may
+// claim an absent key only when its node has issued no join for the channel
+// since its local state of the channel was made (voiceHandler.ts tells the
+// two absences apart).
+//
 // ─── Occupancy version ──────────────────────────────────────────────────────
-// Every join, every leave and every reap of a channel's mirror runs
-// OCCUPANCY_VERSION_SCRIPT inside the MULTI that writes it (a space's deletion
-// clears its channels' mirrors with no version, and sends no event), and every
-// snapshot reads the version inside the MULTI that reads the occupants: a list
-// read from Redis at version S holds the changes up to S, and the list a
-// joiner gets (labelled with the join's version minus one) holds at least
-// those. Two things a list read at S can hold beyond them: a write whose
-// script alone failed, which stands without moving the version
-// (occupancyWriteReplies; its own event goes out without a version and
-// applies as one always did), and a joiner whose state update (an HSET with
-// no version) was written before their join's own MULTI, whose arrival then
-// goes out at a higher version and only refreshes the row. The events and the
-// lists carry it
-// (`occupancyVersion`), and a client judges each against the version its list
-// reflects, so a snapshot read before a join or a leave never undoes it.
+// Every join, every leave and every reap of a channel's mirror gives the
+// channel its next occupancy version in the script that writes it (a space's
+// deletion clears its channels' mirrors with no version, and sends no event),
+// and every snapshot reads the version inside the MULTI that reads the
+// occupants: a list read from Redis at version S holds the changes up to S,
+// and the list a joiner gets (labelled with the join's version minus one)
+// holds at least those. One thing a list read at S can hold beyond them: a
+// leave or a reap whose version's write was refused (a Redis over its memory
+// limit lets the script's deletes through and refuses that write; the script
+// answers 0, read as no version), which stands without moving the version;
+// its own events go out without one and apply as they always did. The events
+// and the lists carry it (`occupancyVersion`), and a client judges each
+// against the version its list reflects, so a snapshot read before a join or
+// a leave never undoes it.
 //
 // The value is Redis's own clock in microseconds (TIME), forced above the last
 // value stored for the channel. It never goes back for a channel: one clock
@@ -41,63 +50,9 @@ export function occupancyVersionKey(channelId: string): string {
  *  never used again must go by itself. */
 export const OCCUPANCY_VERSION_TTL_S = 7 * 24 * 60 * 60;
 
-/**
- * Give the channel its next occupancy version and return it, as an integer
- * reply (a Lua number: `tostring` would print a clock-sized value in
- * exponent form, so the stored text is written with `%.0f`).
- */
-export const OCCUPANCY_VERSION_SCRIPT = `local now = redis.call('TIME')
-local version = tonumber(now[1]) * 1000000 + tonumber(now[2])
-local last = tonumber(redis.call('GET', KEYS[1]))
-if last and version <= last then version = last + 1 end
-redis.call('SET', KEYS[1], string.format('%.0f', version), 'EX', ARGV[1])
-return version`;
-
-/** The arguments of OCCUPANCY_VERSION_SCRIPT for one channel. */
-export function occupancyVersionScriptArgs(channelId: string): { keys: string[]; arguments: string[] } {
-  return { keys: [occupancyVersionKey(channelId)], arguments: [String(OCCUPANCY_VERSION_TTL_S)] };
-}
-
 /** A version read back from Redis, or nothing when the reply is not one. */
 export function occupancyVersionOf(reply: unknown): number | undefined {
   return isVoiceOccupancyVersion(reply) ? reply : undefined;
-}
-
-/** The version a write's MULTI was given: its LAST reply (the script runs last). */
-function versionOfWrite(replies: unknown): number | undefined {
-  return Array.isArray(replies) && replies.length > 0 ? occupancyVersionOf(replies[replies.length - 1]) : undefined;
-}
-
-/**
- * The replies of an occupancy write's MULTI, whose last command is the version
- * script. The client rejects `exec()` with a MultiErrorReply when ANY reply is
- * an error, after Redis has applied every other command of the transaction:
- * when the ONLY error is the last reply, the write stands, so its replies are
- * returned as they are, the error still last (read as no version: dropping
- * it would make the reply before it, a count of 1, read as one), with one
- * warning by the error's name and code. Any other failure rejects as before.
- * The one reading of that error, for the join, the leave and the reap. Where
- * it happens: on a Redis over its memory limit a leave's or a reap's deletes
- * go through and the script's write is refused, so the departure is still
- * announced, without a version; a join's own writes are refused there when
- * they are queued, and its MULTI is rejected whole.
- */
-export async function occupancyWriteReplies(write: Promise<unknown>, channelId: string): Promise<unknown> {
-  try {
-    return await write;
-  } catch (err) {
-    const replies = repliesWhenOnlyTheScriptFailed(err);
-    if (!replies) throw err;
-    console.warn(`[Voice] Occupancy version script failed for channel ${channelId}; the write stands, without a version:`, errorLabel(replies[replies.length - 1]));
-    return replies;
-  }
-}
-
-/** The MULTI's replies when its last reply is its only error, else null. */
-function repliesWhenOnlyTheScriptFailed(err: unknown): unknown[] | null {
-  if (!(err instanceof MultiErrorReply)) return null;
-  const last = err.replies.length - 1;
-  return last >= 0 && err.errorIndexes.length === 1 && err.errorIndexes[0] === last ? err.replies : null;
 }
 
 /** How long an event waits for the version of its write, from the moment the
@@ -105,28 +60,35 @@ function repliesWhenOnlyTheScriptFailed(err: unknown): unknown[] | null {
  *  reconnect; the event then goes out without a version, as before. */
 export const OCCUPANCY_VERSION_WAIT_MS = 2_000;
 
+/** What an occupancy event learnt of its owner write: written (with the
+ *  version it was given, when it has one), refused by the fence (with the
+ *  owner the script found), failed (the command rejected: its outcome is
+ *  unknown), or not answered within OCCUPANCY_VERSION_WAIT_MS. */
+export type OccupancyWrite =
+  | { kind: 'written'; version?: number }
+  | { kind: 'refused'; owner: string | null }
+  | { kind: 'failed' }
+  | { kind: 'unanswered' };
+
 /**
- * The version a mirror write was given: the LAST reply of its MULTI (the
- * script runs last). Nothing when the write failed (`onError` is told), when
- * its reply is not a version, or when it has not answered within
- * OCCUPANCY_VERSION_WAIT_MS of this call. Never rejects.
+ * What an occupancy event learns of its owner write within
+ * OCCUPANCY_VERSION_WAIT_MS of this call. Never rejects: a failed write is
+ * `failed` (the caller handles the rejection on the write itself).
  */
-export function occupancyVersionWithin(
-  write: Promise<unknown>,
-  onError: (err: unknown) => void,
-): Promise<number | undefined> {
+export function occupancyVersionWithin(write: Promise<OwnerWriteOutcome>): Promise<OccupancyWrite> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), OCCUPANCY_VERSION_WAIT_MS);
+    const timer = setTimeout(() => resolve({ kind: 'unanswered' }), OCCUPANCY_VERSION_WAIT_MS);
     timer.unref?.();
     write.then(
-      (replies) => {
+      (outcome) => {
         clearTimeout(timer);
-        resolve(versionOfWrite(replies));
+        resolve(outcome.written
+          ? { kind: 'written', ...(outcome.version !== undefined && { version: outcome.version }) }
+          : { kind: 'refused', owner: outcome.owner });
       },
-      (err: unknown) => {
+      () => {
         clearTimeout(timer);
-        onError(err);
-        resolve(undefined);
+        resolve({ kind: 'failed' });
       },
     );
   });
@@ -257,6 +219,190 @@ function scriptVersion(reply: unknown, channelId: string): number | undefined {
   return occupancyVersionOf(reply);
 }
 
+// ─── The owner's own writes ─────────────────────────────────────────────────
+// Each starts with the owner check and writes nothing when the key names
+// anyone else (or no one, except for a join allowed to claim it). Their
+// first write decides what a Redis over its memory limit does with them:
+// a join's and a state update's first write is an HSET and a screen claim's
+// a SET, refused there, so the script is refused whole (an error, nothing
+// written); a leave's first write is a delete, so it goes through and still
+// gets its version.
+
+/**
+ * A join. KEYS: the owner key, the users hash, the space key, the joiner's
+ * reverse key, the active set, the version key. ARGV: this node, '1' when the
+ * join may claim an absent owner key, the user, the user's row, the space,
+ * the channel, the version expiry. Writes the row, makes the owner key this
+ * node's with no expiry (a claim's expiry ends there), the space, the reverse
+ * key and the active set, and answers `{1, version}`.
+ */
+export const JOIN_SCRIPT = `${NEXT_VERSION_LUA}
+local owner = redis.call('GET', KEYS[1])
+if owner ~= ARGV[1] and not (owner == false and ARGV[2] == '1') then return {0, owner or ''} end
+redis.call('HSET', KEYS[2], ARGV[3], ARGV[4])
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[3], ARGV[5])
+redis.call('SET', KEYS[4], ARGV[6])
+redis.call('SADD', KEYS[5], ARGV[6])
+return {1, nextVersion(KEYS[6], ARGV[7])}`;
+
+/**
+ * A leave. KEYS: the owner key, the users hash, the leaver's reverse key, the
+ * space key, the screen-share key, the annotation scene, the active set, the
+ * version key. ARGV: this node, the user, '1' when the channel is empty, the
+ * channel, the version expiry. Removes the row, and the reverse key only
+ * while it names this channel; an empty channel's state and its owner key go
+ * too (never its version key). Answers `{1, version}`, 0 for the version when
+ * its write was refused.
+ */
+export const LEAVE_SCRIPT = `${NEXT_VERSION_LUA}
+local owner = redis.call('GET', KEYS[1])
+if owner ~= ARGV[1] then return {0, owner or ''} end
+redis.call('HDEL', KEYS[2], ARGV[2])
+if redis.call('GET', KEYS[3]) == ARGV[4] then redis.call('DEL', KEYS[3]) end
+if ARGV[3] == '1' then
+  redis.call('DEL', KEYS[2], KEYS[4], KEYS[1], KEYS[5], KEYS[6])
+  redis.call('SREM', KEYS[7], ARGV[4])
+end
+local ok, version = pcall(nextVersion, KEYS[8], ARGV[5])
+return {1, ok and version or 0}`;
+
+/**
+ * A state update (mute, deafen, a server mute or deafen). KEYS: the owner
+ * key, the users hash. ARGV: this node, the user, the user's row. Writes only
+ * a row that exists (`{2}` when there is none: the join that writes it is
+ * still to run, and carries the state), and answers `{1}`.
+ */
+export const STATE_SCRIPT = `local owner = redis.call('GET', KEYS[1])
+if owner ~= ARGV[1] then return {0, owner or ''} end
+if redis.call('HEXISTS', KEYS[2], ARGV[2]) == 0 then return {2} end
+redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+return {1}`;
+
+/**
+ * A screen share's claim or its end, with the annotation scene that belongs
+ * to it. KEYS: the owner key, the screen-share key, the annotation scene.
+ * ARGV: this node, the sharer ('' ends the share), '1' to keep the scene (a
+ * same-user re-claim continues the share), the seed of a fresh empty scene,
+ * its expiry. Answers `{1}`.
+ */
+export const SCREEN_SCRIPT = `local owner = redis.call('GET', KEYS[1])
+if owner ~= ARGV[1] then return {0, owner or ''} end
+if ARGV[2] ~= '' then
+  redis.call('SET', KEYS[2], ARGV[2])
+  if ARGV[3] ~= '1' then redis.call('SET', KEYS[3], ARGV[4], 'EX', ARGV[5]) end
+else
+  redis.call('DEL', KEYS[2])
+  if ARGV[3] ~= '1' then redis.call('DEL', KEYS[3]) end
+end
+return {1}`;
+
+/** What an owner write did: written (a join's or a leave's version with it,
+ *  when it has one; a state update that found no row counts as written), or
+ *  refused by the fence, with the owner the script found (null for none). */
+export type OwnerWriteOutcome =
+  | { written: true; version?: number }
+  | { written: false; owner: string | null };
+
+/** The KEYS and ARGV of JOIN_SCRIPT, in the script's order. */
+export function joinScriptArgs(write: {
+  nodeId: string; channelId: string; serverId: string; userId: string; row: string; mayClaim: boolean;
+}): { keys: string[]; arguments: string[] } {
+  const { nodeId, channelId, serverId, userId, row, mayClaim } = write;
+  return {
+    keys: [ownerKey(channelId), `voice:channel:users:${channelId}`, `voice:channel:server:${channelId}`, `voice:user:${userId}`, 'voice:active', occupancyVersionKey(channelId)],
+    arguments: [nodeId, mayClaim ? '1' : '0', userId, row, serverId, channelId, String(OCCUPANCY_VERSION_TTL_S)],
+  };
+}
+
+/** The KEYS and ARGV of LEAVE_SCRIPT, in the script's order. */
+export function leaveScriptArgs(write: {
+  nodeId: string; channelId: string; userId: string; channelEmpty: boolean;
+}): { keys: string[]; arguments: string[] } {
+  const { nodeId, channelId, userId, channelEmpty } = write;
+  return {
+    keys: [
+      ownerKey(channelId), `voice:channel:users:${channelId}`, `voice:user:${userId}`, `voice:channel:server:${channelId}`,
+      `voice:screen:${channelId}`, annotationKey(channelId), 'voice:active', occupancyVersionKey(channelId),
+    ],
+    arguments: [nodeId, userId, channelEmpty ? '1' : '0', channelId, String(OCCUPANCY_VERSION_TTL_S)],
+  };
+}
+
+/** The KEYS and ARGV of STATE_SCRIPT, in the script's order. */
+export function stateScriptArgs(write: {
+  nodeId: string; channelId: string; userId: string; row: string;
+}): { keys: string[]; arguments: string[] } {
+  const { nodeId, channelId, userId, row } = write;
+  return { keys: [ownerKey(channelId), `voice:channel:users:${channelId}`], arguments: [nodeId, userId, row] };
+}
+
+/** The KEYS and ARGV of SCREEN_SCRIPT, in the script's order. The seed is
+ *  annotationState's own (that module is the one author of a scene). */
+export function screenScriptArgs(write: {
+  nodeId: string; channelId: string; sharerUserId: string | null; keepScene: boolean;
+}): { keys: string[]; arguments: string[] } {
+  const { nodeId, channelId, sharerUserId, keepScene } = write;
+  return {
+    keys: [ownerKey(channelId), `voice:screen:${channelId}`, annotationKey(channelId)],
+    arguments: [
+      nodeId, sharerUserId ?? '', keepScene ? '1' : '0',
+      sharerUserId ? annotationSeed(sharerUserId) : '', String(ANNOTATION_STATE_TTL_SECONDS),
+    ],
+  };
+}
+
+/** A join's or a leave's reply: `{1, version}` or a refusal. */
+function versionedWriteOutcome(reply: unknown, channelId: string, what: string): OwnerWriteOutcome {
+  const refused = refusalOwner(reply);
+  if (refused) return { written: false, owner: refused.owner };
+  if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== 1) {
+    throw new Error(`unexpected ${what} reply for channel ${channelId}`);
+  }
+  const version = scriptVersion(reply[1], channelId);
+  return version === undefined ? { written: true } : { written: true, version };
+}
+
+/** A state update's or a screen write's reply: `{1}` (`{2}` too for a state
+ *  update) or a refusal. */
+function plainWriteOutcome(reply: unknown, channelId: string, what: string, answers: readonly number[]): OwnerWriteOutcome {
+  const refused = refusalOwner(reply);
+  if (refused) return { written: false, owner: refused.owner };
+  if (!Array.isArray(reply) || reply.length !== 1 || !answers.includes(reply[0] as number)) {
+    throw new Error(`unexpected ${what} reply for channel ${channelId}`);
+  }
+  return { written: true };
+}
+
+// Each wrapper issues its script synchronously (before it returns), so what
+// its caller read of its own state just before the call is what was true
+// when the command was issued. Each rejects when the command failed: its
+// outcome is then unknown.
+
+/** Run JOIN_SCRIPT. */
+export function writeJoinMirror(write: Parameters<typeof joinScriptArgs>[0]): Promise<OwnerWriteOutcome> {
+  return getRedis().eval(JOIN_SCRIPT, joinScriptArgs(write))
+    .then((reply: unknown) => versionedWriteOutcome(reply, write.channelId, 'join'));
+}
+
+/** Run LEAVE_SCRIPT. */
+export function writeLeaveMirror(write: Parameters<typeof leaveScriptArgs>[0]): Promise<OwnerWriteOutcome> {
+  return getRedis().eval(LEAVE_SCRIPT, leaveScriptArgs(write))
+    .then((reply: unknown) => versionedWriteOutcome(reply, write.channelId, 'leave'));
+}
+
+/** Run STATE_SCRIPT. */
+export function writeStateMirror(write: Parameters<typeof stateScriptArgs>[0]): Promise<OwnerWriteOutcome> {
+  return getRedis().eval(STATE_SCRIPT, stateScriptArgs(write))
+    .then((reply: unknown) => plainWriteOutcome(reply, write.channelId, 'state', [1, 2]));
+}
+
+/** Run SCREEN_SCRIPT. */
+export function writeScreenMirror(write: Parameters<typeof screenScriptArgs>[0]): Promise<OwnerWriteOutcome> {
+  return getRedis().eval(SCREEN_SCRIPT, screenScriptArgs(write))
+    .then((reply: unknown) => plainWriteOutcome(reply, write.channelId, 'screen', [1]));
+}
+
 /** What a reap or a takeover did: the occupants it removed (each carrying
  *  the reap's version when it has one), or the owner it found instead. */
 export type ReapOutcome =
@@ -273,6 +419,7 @@ export type ReapOutcome =
  * the script declares, and again inside the script: what the script read is
  * what the caller announces. A user who joined between the two reads keeps a
  * reverse key naming the channel until their next join or leave.
+ * `beforeIssue` runs synchronously right before the script is issued.
  *
  * Leaf module: used by voiceHandler (boot cleanup), voiceCluster (dead-node
  * reaper), and voiceRelay (dead-owner takeover) without import cycles. Each
@@ -282,9 +429,11 @@ export async function reapChannelMirror(
   channelId: string,
   expectedOwner: string | null,
   newOwner: string | null = null,
+  beforeIssue?: () => void,
 ): Promise<ReapOutcome> {
   const redis = getRedis();
   const before = await redis.hGetAll(`voice:channel:users:${channelId}`);
+  beforeIssue?.();
   const reply: unknown = await redis.eval(REAP_SCRIPT, reapScriptArgs(channelId, expectedOwner, newOwner, Object.keys(before ?? {})));
   const refused = refusalOwner(reply);
   if (refused) return { reaped: false, owner: refused.owner };

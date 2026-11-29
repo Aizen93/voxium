@@ -124,11 +124,24 @@ export function dropShim(socketId: string): void {
  * departures go out ahead of the join that follows. `holdsSessionHere` names a
  * user who holds a session in the channel on THIS node already: that user has
  * not left, and nothing is announced for them.
+ *
+ * A claim that wins (an absent key, or a dead owner's) while this node still
+ * holds sessions of the channel it had mirrored proves those sessions are no
+ * longer this node's in Redis: the key can only have become another node's,
+ * or gone, through a peer's reap of this node's channel, or have gone through
+ * the expiry of this node's own claim after the channel's first join failed
+ * without landing (`mirroredChannels` in voiceHandler.ts; those sessions are
+ * then asked to join again, accepted). `priorSessionsHere`
+ * is read synchronously right before each claim is issued and answers how to
+ * end them (or nothing when there are none); that runs when the claim wins,
+ * before anything is announced, so the join that follows is the channel's
+ * only session here.
  */
 export async function resolveOrClaimChannelOwner(
   io: Pick<IO, 'to'>,
   channelId: string,
   holdsSessionHere: (userId: string) => boolean,
+  priorSessionsHere?: () => (() => void) | undefined,
 ): Promise<string> {
   const redis = getRedis();
   const key = ownerKey(channelId);
@@ -142,9 +155,13 @@ export async function resolveOrClaimChannelOwner(
     // mirror in the same step. Two nodes racing this takeover would otherwise
     // both claim and create split-brain Routers for the channel, and a join
     // of the winner could land between a claim and its reap.
-    const takeover = await reapChannelMirror(channelId, existing, NODE_ID());
+    let endPriorSessions: (() => void) | undefined;
+    const takeover = await reapChannelMirror(channelId, existing, NODE_ID(), () => {
+      endPriorSessions = priorSessionsHere?.();
+    });
     if (takeover.reaped) {
       console.warn(`[VoiceRelay] Took over channel ${channelId} from dead node ${existing}`);
+      endPriorSessions?.();
       // The claim is won whatever the announcement does
       try {
         announceReapedDepartures(io, channelId, takeover.occupants.filter(({ userId }) => !holdsSessionHere(userId)));
@@ -162,8 +179,12 @@ export async function resolveOrClaimChannelOwner(
   // validates membership/permission, so a rejected join leaves a short-lived
   // ownership tombstone; the TTL expires it and legitimate joins overwrite it
   // via mirrorVoiceJoin. Placement quirk, not a correctness issue.
+  const endPriorSessions = priorSessionsHere?.();
   const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNER_CLAIM_TTL_S });
-  if (claimed === 'OK') return NODE_ID();
+  if (claimed === 'OK') {
+    endPriorSessions?.();
+    return NODE_ID();
+  }
   // Lost the race — someone else claimed between GET and SET NX.
   return (await redis.get(key)) ?? NODE_ID();
 }

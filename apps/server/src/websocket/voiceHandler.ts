@@ -12,11 +12,12 @@ import { getEffectiveLimits } from '../utils/serverLimits';
 import { getRedis, NODE_ID, isNodeAlive, socketExistsInCluster, liveNodeCounts, liveClusterSocketIds } from '../utils/redis';
 import {
   reapDeadOwnerChannelMirror, announceReapedDepartures,
-  OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs, occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
-  occupancyWriteReplies,
+  occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
+  writeJoinMirror, writeLeaveMirror, writeStateMirror, writeScreenMirror,
+  type OwnerWriteOutcome,
 } from '../utils/voiceMirror';
 import { describeCaughtError } from '../utils/loggableError';
-import { annotationKey, deleteAnnotationState, getAnnotationState, initAnnotationState } from '../utils/annotationState';
+import { deleteAnnotationState, getAnnotationState } from '../utils/annotationState';
 import type { JobRun } from '../utils/jobs';
 import {
   getRemoteSession, setRemoteSession, clearRemoteSession,
@@ -145,50 +146,107 @@ function findUserVoiceChannel(userId: string): string | undefined {
 // voice:active                     — Set of channelIds with active voice users
 // voice:channel:version:{channelId} — String: occupancy version (utils/voiceMirror.ts;
 //                                     outlives the channel's state, never deleted here)
+//
+// Every write of a channel's mirror is an owner script (utils/voiceMirror.ts)
+// that writes only while the owner key names this node. A refusal tells this
+// node it lost the channel (abandonLostChannel), with one rule for an absent
+// key, read through `mirroredChannels`: this node's scripts run in the order
+// they are issued, its only deletes of the key are the leave that empties
+// the channel and a space's deletion (cleanupServerVoice), and each removes
+// the channel from the set before it is issued. So for a write issued while
+// the channel is in the set, an absent
+// key was deleted by a peer's reap of this node's channel, or is this node's
+// own claim that expired: a channel's first join whose script failed without
+// landing ends only that session, the set keeps the channel while its other
+// sessions stay, and when the claim's expiry (OWNER_CLAIM_TTL_S) passes
+// before another join lands (a Redis outage longer than that), the next
+// refusal or ownership check ends those sessions here and asks them to join
+// again (accepted). After a failed write of the leave that emptied the
+// channel, an absent key is that leave's own delete or a peer's reap: nobody
+// is in the channel in Redis either way, and nothing is left here to end
+// (that leave's departure follows the one rule, departAfterWrite, whatever
+// the read says).
+
+/** Channels this node has issued a join script for since their local map
+ *  (voiceChannelUsers) was made. Removed wherever that map is deleted. */
+const mirroredChannels = new Set<string>();
+
+/** What this node holds of a channel when it issues an owner write: the
+ *  channel's local map (an answer is never applied to a map made after the
+ *  write was issued) and whether the channel was mirrored. Read synchronously
+ *  right before the write is issued. */
+interface WriteIssue {
+  map: Map<string, UserMediaState> | undefined;
+  mirrored: boolean;
+}
+
+function writeIssue(channelId: string): WriteIssue {
+  return { map: voiceChannelUsers.get(channelId), mirrored: mirroredChannels.has(channelId) };
+}
 
 function mirrorFailed(err: unknown): void {
   console.warn('[Redis] Voice mirror failed:', describeCaughtError(err));
 }
 
-/** Mirror a join; resolves with the occupancy version it was given (see
- *  occupancyVersionWithin), in the same MULTI as the write. */
-function mirrorVoiceJoin(channelId: string, serverId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted = false, serverDeafened = false, e2e?: E2EAnnouncement): Promise<number | undefined> {
-  return occupancyVersionWithin(occupancyWriteReplies(getRedis().multi()
-    .hSet(`voice:channel:users:${channelId}`, userId, JSON.stringify({ selfMute, selfDeaf, serverMuted, serverDeafened, nodeId: NODE_ID(), ...e2eMirrorFields(e2e) }))
-    .set(`voice:channel:server:${channelId}`, serverId)
-    .set(`voice:channel:node:${channelId}`, NODE_ID())
-    .set(`voice:user:${userId}`, channelId)
-    .sAdd('voice:active', channelId)
-    .eval(OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs(channelId))
-    .exec(), channelId), mirrorFailed);
+/** The occupant's row in `voice:channel:users:{id}`. The E2E announcement
+ *  travels with every write of it: each write replaces the whole JSON, and
+ *  erasing it would strip the hints peers use to seal media keys (the
+ *  DM-call rebind bug class). */
+function mirrorRow(media: UserMediaState): string {
+  return JSON.stringify({
+    selfMute: media.selfMute,
+    selfDeaf: media.selfDeaf,
+    serverMuted: media.serverMuted,
+    serverDeafened: media.serverDeafened,
+    nodeId: NODE_ID(),
+    ...e2eMirrorFields(media),
+  });
 }
 
-/** Mirror a leave; resolves with the occupancy version it was given. An
- *  empty channel's state goes, its version key stays. */
-function mirrorVoiceLeave(channelId: string, userId: string, channelEmpty: boolean): Promise<number | undefined> {
-  const redis = getRedis();
-  const pipeline = redis.multi()
-    .hDel(`voice:channel:users:${channelId}`, userId)
-    .del(`voice:user:${userId}`);
-  if (channelEmpty) {
-    pipeline
-      .del(`voice:channel:users:${channelId}`)
-      .del(`voice:channel:server:${channelId}`)
-      .del(`voice:channel:node:${channelId}`)
-      .sRem('voice:active', channelId)
-      .del(`voice:screen:${channelId}`)
-      .del(annotationKey(channelId));
-  }
-  // Last, so its reply is the MULTI's last
-  pipeline.eval(OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs(channelId));
-  return occupancyVersionWithin(occupancyWriteReplies(pipeline.exec(), channelId), mirrorFailed);
+/**
+ * A refused owner write. The channel is lost when the owner key names
+ * another node, or names none while the channel was mirrored when the write
+ * was issued (a peer reaped it); its sessions here are then ended
+ * (abandonLostChannel). An absent key for a channel that was not mirrored is
+ * no loss: nothing of it was written, and the join still to run writes it.
+ */
+function onWriteRefused(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  issue: WriteIssue,
+  owner: string | null,
+): void {
+  const lost = owner !== null ? owner !== NODE_ID() : issue.mirrored;
+  if (lost) abandonLostChannel(io, channelId, { owner, map: issue.map });
 }
 
-function mirrorVoiceStateUpdate(channelId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted = false, serverDeafened = false, e2e?: E2EAnnouncement): void {
-  // The E2E announcement must travel with every rewrite — this hSet replaces
-  // the whole JSON, and erasing it would strip the hints peers use to seal
-  // media keys (the DM-call rebind bug class).
-  getRedis().hSet(`voice:channel:users:${channelId}`, userId, JSON.stringify({ selfMute, selfDeaf, serverMuted, serverDeafened, nodeId: NODE_ID(), ...e2eMirrorFields(e2e) })).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+/** Issue a join's owner script, and mark the channel mirrored. A join may
+ *  claim an absent owner key only when the channel was not mirrored yet. */
+function mirrorVoiceJoin(channelId: string, serverId: string, userId: string, media: UserMediaState, issue: WriteIssue): Promise<OwnerWriteOutcome> {
+  mirroredChannels.add(channelId);
+  return writeJoinMirror({ nodeId: NODE_ID(), channelId, serverId, userId, row: mirrorRow(media), mayClaim: !issue.mirrored });
+}
+
+/** Issue a leave's owner script. An empty channel's state goes with it, its
+ *  version key stays. */
+function mirrorVoiceLeave(channelId: string, userId: string, channelEmpty: boolean): Promise<OwnerWriteOutcome> {
+  return writeLeaveMirror({ nodeId: NODE_ID(), channelId, userId, channelEmpty });
+}
+
+/** Mirror a state update (fire-and-forget: its event goes out at once). A
+ *  refusal ends the channel here when it proves the loss; a failure is
+ *  logged. */
+function mirrorVoiceStateUpdate(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  userId: string,
+  media: UserMediaState,
+): void {
+  const issue = writeIssue(channelId);
+  writeStateMirror({ nodeId: NODE_ID(), channelId, userId, row: mirrorRow(media) }).then(
+    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, issue, outcome.owner); },
+    mirrorFailed,
+  );
 }
 
 // ─── Persistent server-mute/deafen (survives reconnect) ─────────────────────
@@ -220,26 +278,30 @@ async function getPersistedServerMuteDeaf(serverId: string, userId: string): Pro
   return { serverMuted: muted === '1', serverDeafened: deafened === '1' };
 }
 
-function mirrorScreenShare(channelId: string, userId: string | null, keepScene = false): void {
-  const redis = getRedis();
-  if (userId) {
-    redis.set(`voice:screen:${channelId}`, userId).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-  } else {
-    redis.del(`voice:screen:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-  }
-  // Fresh sharer ⇒ fresh EMPTY scene at rev 0 (a seed, not a bare delete:
-  // the share's first ops batch must find ITS OWN scene, or it takes the
-  // restart path and the resync re-sends every pre-flight draft byte —
-  // double the 2MB/min budget for image-heavy drafts). Cleared sharer ⇒ dead
-  // scene. This single choke point covers the start/stop handlers and
-  // sharer-leave — the annotation scene must never outlive (or predate) the
-  // share it belongs to. `keepScene` is the one exception: an idempotent
-  // SAME-USER re-claim (retry after a failed produce) continues the same
-  // share, and wiping there would restart the rev counter under viewers.
-  if (!keepScene) {
-    if (userId) initAnnotationState(channelId, userId);
-    else deleteAnnotationState(channelId);
-  }
+/**
+ * Mirror the channel's screen sharer, and its annotation scene, in one owner
+ * script (fire-and-forget, like the state update). Fresh sharer ⇒ fresh
+ * EMPTY scene at rev 0 (a seed, not a bare delete: the share's first ops
+ * batch must find ITS OWN scene, or it takes the restart path and the resync
+ * re-sends every pre-flight draft byte — double the 2MB/min budget for
+ * image-heavy drafts). Cleared sharer ⇒ dead scene. This single choke point
+ * covers the start/stop handlers and sharer-leave — the annotation scene must
+ * never outlive (or predate) the share it belongs to. `keepScene` is the one
+ * exception: an idempotent SAME-USER re-claim (retry after a failed produce)
+ * continues the same share, and wiping there would restart the rev counter
+ * under viewers.
+ */
+function mirrorScreenShare(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  userId: string | null,
+  keepScene = false,
+): void {
+  const issue = writeIssue(channelId);
+  writeScreenMirror({ nodeId: NODE_ID(), channelId, sharerUserId: userId, keepScene }).then(
+    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, issue, outcome.owner); },
+    mirrorFailed,
+  );
 }
 
 
@@ -554,15 +616,38 @@ export function createVoiceHandlers(
     }
 
     // Mirror to Redis for cross-node visibility; the write's occupancy version
-    // is what this join's events carry
-    const joinVersion = mirrorVoiceJoin(channelId, channel.serverId, userId, userMedia.selfMute, userMedia.selfDeaf, userMedia.serverMuted, userMedia.serverDeafened, userMedia);
+    // is what this join's events carry. A join the owner script did not
+    // answer "written" is not kept: refused, the channel is no longer this
+    // node's and every session of it here ends (each is asked to join
+    // again); failed (Redis refused the script, or the connection dropped it
+    // with its outcome unknown), THIS session ends through the ordinary leave
+    // (which removes a row that did land) and its socket is asked to join
+    // again. Either can answer after the events below went out; before, the
+    // arrival is never announced. A Redis that is merely away is neither:
+    // the command waits for the reconnect.
+    const joinIssue = writeIssue(channelId);
+    const joinWrite = mirrorVoiceJoin(channelId, channel.serverId, userId, userMedia, joinIssue);
+    joinWrite.then(
+      (outcome) => {
+        if (!outcome.written) abandonLostChannel(io, channelId, { owner: outcome.owner, map: joinIssue.map });
+      },
+      (err: unknown) => {
+        mirrorFailed(err);
+        if (!isCurrentSession(channelId, userMedia)) return;
+        leaveCurrentVoiceChannel(io, socket, userId);
+        socket.emit('voice:rejoin', { channelId });
+      },
+    );
+    const joinWritten = occupancyVersionWithin(joinWrite);
 
     // Fetch user info
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, username: true, displayName: true, avatarUrl: true },
     });
-    const occupancyVersion = await joinVersion;
+    const joined = await joinWritten;
+    if (joined.kind === 'refused' || joined.kind === 'failed') return;
+    const occupancyVersion = joined.kind === 'written' ? joined.version : undefined;
 
     // Same ghost guard after the user-info await: if the user left during it,
     // the leave already mirrored the departure — don't broadcast a join.
@@ -998,7 +1083,7 @@ export function createVoiceHandlers(
       resumeUserAudioIfAllowed(userMedia);
     }
 
-    mirrorVoiceStateUpdate(channelId, userId, userMedia.selfMute, userMedia.selfDeaf, userMedia.serverMuted, userMedia.serverDeafened, userMedia);
+    mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
   });
 
@@ -1023,7 +1108,7 @@ export function createVoiceHandlers(
       pauseUserAudio(userMedia);
     }
 
-    mirrorVoiceStateUpdate(channelId, userId, userMedia.selfMute, userMedia.selfDeaf, userMedia.serverMuted, userMedia.serverDeafened, userMedia);
+    mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
   });
 
@@ -1115,7 +1200,7 @@ export function createVoiceHandlers(
       resumeUserAudioIfAllowed(targetMedia);
     }
 
-    mirrorVoiceStateUpdate(channelId, targetId, targetMedia.selfMute, targetMedia.selfDeaf, targetMedia.serverMuted, targetMedia.serverDeafened, targetMedia);
+    mirrorVoiceStateUpdate(io, channelId, targetId, targetMedia);
     emitStateUpdate(channelId, targetId, targetMedia);
   });
 
@@ -1173,7 +1258,7 @@ export function createVoiceHandlers(
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
     }
 
-    mirrorVoiceStateUpdate(channelId, targetId, targetMedia.selfMute, targetMedia.selfDeaf, targetMedia.serverMuted, targetMedia.serverDeafened, targetMedia);
+    mirrorVoiceStateUpdate(io, channelId, targetId, targetMedia);
     emitStateUpdate(channelId, targetId, targetMedia);
   });
 
@@ -1337,7 +1422,7 @@ export function createVoiceHandlers(
 
     screenSharers.set(channelId, userId);
     // Same-user re-claim must preserve the in-progress annotation scene
-    mirrorScreenShare(channelId, userId, currentSharer === userId);
+    mirrorScreenShare(io, channelId, userId, currentSharer === userId);
     io.to(`channel:${channelId}`).emit('voice:screen_share:start', { channelId, userId });
     // The annotation wire version THIS cluster validates — the sharer's client
     // hides the v2 tools when it is missing or 1 (old server, or the
@@ -1357,7 +1442,7 @@ export function createVoiceHandlers(
     if (screenSharers.get(channelId) !== userId) return;
 
     screenSharers.delete(channelId);
-    mirrorScreenShare(channelId, null);
+    mirrorScreenShare(io, channelId, null);
 
     // Close this user's screen producers server-side (defense in depth — the
     // client also sends voice:producer:close per producer). Closing notifies
@@ -1465,11 +1550,19 @@ export function handleVoiceEvents(
     let ownerNodeId: string;
     try {
       // A takeover from a dead owner announces the departures it reaped,
-      // except for a user already holding a session in the channel here
+      // except for a user already holding a session in the channel here. A
+      // claim this node wins while it holds mirrored sessions of the channel
+      // proves those were reaped (everyone was told they left): they end here
+      // first, and the joining socket is not asked to join again.
       ownerNodeId = await resolveOrClaimChannelOwner(
         io,
         channelId,
         (uid) => voiceChannelUsers.get(channelId)?.has(uid) === true,
+        () => {
+          if (!mirroredChannels.has(channelId)) return undefined;
+          const map = voiceChannelUsers.get(channelId);
+          return () => abandonLostChannel(io, channelId, { owner: null, map, joining: { userId, socketId: socket.id } });
+        },
       );
     } catch (err) {
       console.error(`[Voice] Channel ownership resolution failed for ${channelId}:`, err);
@@ -1709,6 +1802,70 @@ function clearEvictedLocalSocket(
 ): void {
   const real = io.sockets.sockets.get(socketId);
   if (real) real.data.voiceChannelId = undefined;
+}
+
+/**
+ * End every session of a channel this node no longer owns: a peer reaped
+ * the channel (and announced each departure, with a version) or took it
+ * over while this node's heartbeat had lapsed. Writes nothing to Redis and
+ * sends nothing to `channel:{id}`: the channel's state there is no longer
+ * this node's, and its viewers were told already. For each session it closes
+ * the consumers, producers and transports, takes the socket out of the voice
+ * room, and asks it to join again (`voice:rejoin`), which goes through the
+ * owner as it is now. A LOCAL socket is reached as the Socket itself
+ * (`io.sockets.sockets`): its room leave, its channel field and the event
+ * stay on this node. A relayed participant's socket lives on its home node:
+ * it is reached through the adapter (`io.in(id).socketsLeave`, `io.to(id)`),
+ * which publishes to every node and the home node applies, the way its shim
+ * does; its shim and handler table here are dropped.
+ *
+ * `map`, when given, is the channel's local map the caller saw: a map made
+ * since (an empty leave and a new join) is left alone. `joining` names the
+ * socket whose own join proves the loss: that socket is joining already and
+ * is asked nothing, and the same user's other sockets are told their session
+ * moved, as a join of the user from another device tells them. Idempotent.
+ */
+export function abandonLostChannel(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  opts: { owner: string | null; map?: Map<string, UserMediaState>; joining?: { userId: string; socketId: string } },
+): void {
+  const users = voiceChannelUsers.get(channelId);
+  if (!users || (opts.map && users !== opts.map)) return;
+  console.warn(`[Voice] Channel ${channelId} is no longer this node's (owner: ${opts.owner ?? 'none'}): ending its ${users.size} session(s) here; each is asked to join again`);
+
+  voiceChannelUsers.delete(channelId);
+  channelServerMap.delete(channelId);
+  secureVoiceChannels.delete(channelId);
+  screenSharers.delete(channelId);
+  mirroredChannels.delete(channelId);
+
+  // Consumers first: a producer closed with no consumer left notifies nobody
+  for (const media of users.values()) {
+    for (const consumer of media.consumers.values()) consumer.close();
+  }
+  for (const [uid, media] of users) {
+    for (const producer of media.producers.values()) producer.close();
+    if (media.sendTransport && !media.sendTransport.closed) media.sendTransport.close();
+    if (media.recvTransport && !media.recvTransport.closed) media.recvTransport.close();
+
+    const joiningHere = opts.joining?.socketId === media.socketId;
+    const sameUserElsewhere = !joiningHere && opts.joining?.userId === uid;
+    const real = io.sockets.sockets.get(media.socketId);
+    if (real) {
+      real.leave(`voice:${channelId}`);
+      if (real.data.voiceChannelId === channelId) real.data.voiceChannelId = undefined;
+      if (sameUserElsewhere) real.emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
+      else if (!joiningHere) real.emit('voice:rejoin', { channelId });
+    } else {
+      io.in(media.socketId).socketsLeave(`voice:${channelId}`);
+      shimHandlerTables.delete(media.socketId);
+      dropShim(media.socketId);
+      if (sameUserElsewhere) io.to(media.socketId).emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
+      else if (!joiningHere) io.to(media.socketId).emit('voice:rejoin', { channelId });
+    }
+  }
+  releaseRouter(channelId);
 }
 
 /**
@@ -1956,11 +2113,14 @@ export function leaveCurrentVoiceChannel(
   // Captured before the empty-channel cleanup deletes the mapping — needed for
   // the VIEW re-check below.
   const serverId = channelServerMap.get(channelId);
+  // What this node held of the channel when the leave began: the leave's
+  // owner script is judged against it
+  const leaveIssue = writeIssue(channelId);
 
   // Clean up screen share if this user was sharing
   if (screenSharers.get(channelId) === userId) {
     screenSharers.delete(channelId);
-    mirrorScreenShare(channelId, null);
+    mirrorScreenShare(io, channelId, null);
     io.to(`channel:${channelId}`).emit('voice:screen_share:stop', { channelId, userId });
   }
 
@@ -1994,13 +2154,24 @@ export function leaveCurrentVoiceChannel(
       channelServerMap.delete(channelId);
       secureVoiceChannels.delete(channelId);
       screenSharers.delete(channelId);
+      // Before the leave that deletes the owner key is issued (see
+      // mirroredChannels)
+      mirroredChannels.delete(channelId);
       // Release the Router when the last user leaves
       releaseRouter(channelId);
     }
   }
 
-  // Mirror leave to Redis; the departure below carries the write's version
-  const leaveVersion = mirrorVoiceLeave(channelId, userId, channelEmpty);
+  // Mirror leave to Redis; the departure below carries the write's version.
+  // A refusal sends no departure (the reap that took the channel announced
+  // it, or nothing of this session was announced), and ends the channel's
+  // other sessions here when it proves the loss.
+  const leaveWrite = mirrorVoiceLeave(channelId, userId, channelEmpty);
+  leaveWrite.then(
+    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, leaveIssue, outcome.owner); },
+    mirrorFailed,
+  );
+  const leaveWritten = occupancyVersionWithin(leaveWrite);
 
   socket.leave(`voice:${channelId}`);
   socket.data.voiceChannelId = undefined;
@@ -2029,7 +2200,9 @@ export function leaveCurrentVoiceChannel(
   // channel's state, speaking and screen-share events go out at once and can
   // precede it (the screen-share stop above does).
   const epoch = userMedia?.e2eEpoch;
-  void leaveVersion.then((occupancyVersion) => {
+  void leaveWritten.then((left) => {
+    if (left.kind === 'refused') return;
+    const occupancyVersion = left.kind === 'written' ? left.version : undefined;
     io.to(`channel:${channelId}`).emit('voice:user_left', {
       channelId,
       userId,
@@ -2087,7 +2260,9 @@ export function cleanupServerVoice(
     screenSharers.delete(channelId);
     channelServerMap.delete(channelId);
     secureVoiceChannels.delete(channelId);
-    // Clean up Redis mirror for the entire channel
+    mirroredChannels.delete(channelId);
+    // Clean up Redis mirror for the entire channel (not fenced: the space is
+    // gone, and every node clears what it holds of it)
     const redis = getRedis();
     redis.del(`voice:channel:users:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
     redis.del(`voice:channel:server:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));

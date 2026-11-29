@@ -14,12 +14,15 @@ vi.mock('../../utils/redis', () => ({
   getRedis: vi.fn().mockReturnValue(mockRedis),
 }));
 
-import { MultiErrorReply, SimpleError } from 'redis';
 import {
-  OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_TTL_S, OCCUPANCY_VERSION_WAIT_MS,
-  occupancyVersionKey, occupancyVersionScriptArgs, occupancyVersionOf, occupancyVersionWithin, occupancyWriteReplies,
+  OCCUPANCY_VERSION_TTL_S, OCCUPANCY_VERSION_WAIT_MS,
+  occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
   reapChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures,
   NEXT_VERSION_LUA, REAP_SCRIPT, reapScriptArgs, OWNER_CLAIM_TTL_S, ownerKey,
+  JOIN_SCRIPT, LEAVE_SCRIPT, STATE_SCRIPT, SCREEN_SCRIPT,
+  joinScriptArgs, leaveScriptArgs, stateScriptArgs, screenScriptArgs,
+  writeJoinMirror, writeLeaveMirror, writeStateMirror, writeScreenMirror,
+  type OwnerWriteOutcome,
 } from '../../utils/voiceMirror';
 
 const VERSION = 1_790_000_000_123_456;
@@ -33,33 +36,12 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-// ─── The version script ─────────────────────────────────────────────────────
-// The script is Lua, run by Redis: no Redis runs under this suite, so these
-// pin its text. What it computes is exercised by scripts/test-multi-node.ts
-// against a real Redis.
+// ─── The version ────────────────────────────────────────────────────────────
 
-describe('voiceMirror — the occupancy version script', () => {
-  it('takes Redis\'s own clock in microseconds as the floor (one clock for every node, moving on after a restart)', () => {
-    expect(OCCUPANCY_VERSION_SCRIPT).toContain("redis.call('TIME')");
-    expect(OCCUPANCY_VERSION_SCRIPT).toContain('tonumber(now[1]) * 1000000 + tonumber(now[2])');
-  });
-
-  it('is forced above the last value stored for the channel, so it never repeats or goes back', () => {
-    expect(OCCUPANCY_VERSION_SCRIPT).toContain("tonumber(redis.call('GET', KEYS[1]))");
-    expect(OCCUPANCY_VERSION_SCRIPT).toContain('if last and version <= last then version = last + 1 end');
-  });
-
-  it('stores the value as whole decimal text with its expiry, and returns it as a number (never through tostring)', () => {
-    expect(OCCUPANCY_VERSION_SCRIPT).toContain("redis.call('SET', KEYS[1], string.format('%.0f', version), 'EX', ARGV[1])");
-    expect(OCCUPANCY_VERSION_SCRIPT.trim().endsWith('return version')).toBe(true);
-    expect(OCCUPANCY_VERSION_SCRIPT).not.toContain('tostring');
-    expect(OCCUPANCY_VERSION_SCRIPT).not.toContain('..');
-  });
-
-  it('runs on the channel\'s own key, with a week of expiry', () => {
+describe('voiceMirror — the occupancy version', () => {
+  it('lives on the channel\'s own key, with a week of expiry', () => {
     expect(occupancyVersionKey('ch-1')).toBe('voice:channel:version:ch-1');
     expect(OCCUPANCY_VERSION_TTL_S).toBe(604_800);
-    expect(occupancyVersionScriptArgs('ch-1')).toEqual({ keys: ['voice:channel:version:ch-1'], arguments: ['604800'] });
   });
 
   it('a clock-sized value is held exactly by a JavaScript number', () => {
@@ -81,116 +63,196 @@ describe('voiceMirror — the occupancy version script', () => {
   });
 });
 
-// ─── Waiting for a write's version ──────────────────────────────────────────
+// ─── Waiting for a write ────────────────────────────────────────────────────
 
 describe('voiceMirror — occupancyVersionWithin', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('resolves with the LAST reply of the write (the script runs last)', async () => {
-    const onError = vi.fn();
-    await expect(occupancyVersionWithin(Promise.resolve([1, 'OK', VERSION]), onError)).resolves.toBe(VERSION);
-    expect(onError).not.toHaveBeenCalled();
+  it('a written write answers its version, or none when it has none', async () => {
+    await expect(occupancyVersionWithin(Promise.resolve({ written: true, version: VERSION }))).resolves.toEqual({ kind: 'written', version: VERSION });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: true }))).resolves.toEqual({ kind: 'written' });
   });
 
-  it('resolves with nothing when the last reply is not a version, or there is none', async () => {
-    const onError = vi.fn();
-    await expect(occupancyVersionWithin(Promise.resolve([VERSION, 'OK']), onError)).resolves.toBeUndefined();
-    await expect(occupancyVersionWithin(Promise.resolve([]), onError)).resolves.toBeUndefined();
-    await expect(occupancyVersionWithin(Promise.resolve(undefined), onError)).resolves.toBeUndefined();
-    expect(onError).not.toHaveBeenCalled();
+  it('a refused write answers the owner the script found', async () => {
+    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: 'node-B' }))).resolves.toEqual({ kind: 'refused', owner: 'node-B' });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: null }))).resolves.toEqual({ kind: 'refused', owner: null });
   });
 
-  it('a failed write resolves with nothing and is told to onError; it never rejects', async () => {
-    const onError = vi.fn();
-    const failure = new Error('connection lost');
-    await expect(occupancyVersionWithin(Promise.reject(failure), onError)).resolves.toBeUndefined();
-    expect(onError).toHaveBeenCalledWith(failure);
+  it('a failed write answers failed; it never rejects', async () => {
+    await expect(occupancyVersionWithin(Promise.reject(new Error('connection lost')))).resolves.toEqual({ kind: 'failed' });
   });
 
-  it('resolves with nothing once the bound has passed since the call, and a late answer changes nothing', async () => {
+  it('answers unanswered once the bound has passed since the call, and a late answer changes nothing', async () => {
     vi.useFakeTimers();
-    let answer!: (replies: unknown[]) => void;
-    const write = new Promise<unknown[]>((resolve) => { answer = resolve; });
-    let settled: number | undefined | 'pending' = 'pending';
-    void occupancyVersionWithin(write, vi.fn()).then((v) => { settled = v; });
+    let answer!: (outcome: OwnerWriteOutcome) => void;
+    const write = new Promise<OwnerWriteOutcome>((resolve) => { answer = resolve; });
+    let settled: unknown = 'pending';
+    void occupancyVersionWithin(write).then((v) => { settled = v; });
 
     await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS - 1);
     expect(settled).toBe('pending');
     await vi.advanceTimersByTimeAsync(1);
-    expect(settled).toBeUndefined();
+    expect(settled).toEqual({ kind: 'unanswered' });
 
-    answer([VERSION]);
+    answer({ written: true, version: VERSION });
     await vi.advanceTimersByTimeAsync(0);
-    expect(settled).toBeUndefined();
-  });
-
-  it('a late failure past the bound is still told to onError', async () => {
-    vi.useFakeTimers();
-    let fail!: (err: Error) => void;
-    const write = new Promise<unknown[]>((_resolve, reject) => { fail = reject; });
-    const onError = vi.fn();
-    const result = occupancyVersionWithin(write, onError);
-    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
-    await expect(result).resolves.toBeUndefined();
-
-    fail(new Error('reconnect gave up'));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(onError).toHaveBeenCalledTimes(1);
+    expect(settled).toEqual({ kind: 'unanswered' });
   });
 });
 
-// ─── A write whose version script alone failed ──────────────────────────────
-// The client rejects exec() with a MultiErrorReply when any reply is an error
-// (@redis/client multi-command.js transformReplies), after Redis applied the
-// other commands of the transaction.
+// ─── The owner's own writes ─────────────────────────────────────────────────
+// Lua, run by Redis: these pin each script's text, its KEYS and ARGV, and the
+// reading of its replies. What the scripts do on a real Redis (each late write
+// of a node that lost the channel refused, the new owner's state untouched)
+// is exercised by scripts/test-multi-node.ts.
 
-/** The rejection of a MULTI whose replies at `errorIndexes` are errors. */
-function multiError(replies: unknown[], errorIndexes: number[]): MultiErrorReply {
-  return new MultiErrorReply(replies, errorIndexes);
+/** The highest KEYS[n] or ARGV[n] index a script names. */
+function highestIndex(script: string, name: 'KEYS' | 'ARGV'): number {
+  return Math.max(0, ...[...script.matchAll(new RegExp(`${name}\\[(\\d+)\\]`, 'g'))].map((m) => Number(m[1])));
 }
 
-const SCRIPT_REFUSED_LINE = '[Voice] Occupancy version script failed for channel ch-1; the write stands, without a version:';
+/** Where `needle` first appears in `script`; fails when it does not. */
+function at(script: string, needle: string): number {
+  const i = script.indexOf(needle);
+  expect(i, needle).toBeGreaterThanOrEqual(0);
+  return i;
+}
 
-describe('voiceMirror — occupancyWriteReplies', () => {
-  it('a clean MULTI\'s replies come back unchanged, and nothing is logged', async () => {
+/** A script without the version function it inlines first. */
+function body(script: string): string {
+  return script.startsWith(NEXT_VERSION_LUA) ? script.slice(NEXT_VERSION_LUA.length) : script;
+}
+
+describe('voiceMirror — the owner scripts', () => {
+  const OWNER_CHECK = "local owner = redis.call('GET', KEYS[1])";
+
+  it('each checks the owner key first and refuses with {0, owner} before any write', () => {
+    for (const script of [JOIN_SCRIPT, LEAVE_SCRIPT, STATE_SCRIPT, SCREEN_SCRIPT].map(body)) {
+      const check = at(script, OWNER_CHECK);
+      const refusal = at(script, "then return {0, owner or ''} end");
+      for (const write of ["'HSET'", "'HDEL'", "'SET'", "'DEL'", "'SADD'", "'SREM'"]) {
+        const i = script.indexOf(`redis.call(${write}`);
+        if (i >= 0) expect(i).toBeGreaterThan(refusal);
+      }
+      expect(refusal).toBeGreaterThan(check);
+    }
+    expect(LEAVE_SCRIPT).toContain('if owner ~= ARGV[1] then return');
+    expect(STATE_SCRIPT).toContain('if owner ~= ARGV[1] then return');
+    expect(SCREEN_SCRIPT).toContain('if owner ~= ARGV[1] then return');
+  });
+
+  it('a join takes an absent owner key only when it may claim it, writes the row FIRST (a full Redis refuses it whole), then makes the key its own with no expiry, and gives a version', () => {
+    expect(JOIN_SCRIPT).toContain("if owner ~= ARGV[1] and not (owner == false and ARGV[2] == '1') then return {0, owner or ''} end");
+    const row = at(JOIN_SCRIPT, "redis.call('HSET', KEYS[2], ARGV[3], ARGV[4])");
+    for (const write of ["redis.call('SET', KEYS[1], ARGV[1])", "redis.call('SET', KEYS[3], ARGV[5])", "redis.call('SET', KEYS[4], ARGV[6])", "redis.call('SADD', KEYS[5], ARGV[6])"]) {
+      expect(at(JOIN_SCRIPT, write)).toBeGreaterThan(row);
+    }
+    expect(body(JOIN_SCRIPT)).not.toContain("'EX'"); // the owner key has no expiry once joined
+    expect(JOIN_SCRIPT.startsWith(NEXT_VERSION_LUA)).toBe(true);
+    expect(JOIN_SCRIPT.trim().endsWith('return {1, nextVersion(KEYS[6], ARGV[7])}')).toBe(true);
+  });
+
+  it('a leave deletes first (a full Redis lets it through), removes the reverse key only while it names the channel, an empty channel\'s state and owner key, never the version key, and gives the version through pcall', () => {
+    const first = at(LEAVE_SCRIPT, "redis.call('HDEL', KEYS[2], ARGV[2])");
+    expect(LEAVE_SCRIPT.indexOf("redis.call('SET'", NEXT_VERSION_LUA.length)).toBe(-1);
+    expect(at(LEAVE_SCRIPT, "if redis.call('GET', KEYS[3]) == ARGV[4] then redis.call('DEL', KEYS[3]) end")).toBeGreaterThan(first);
+    expect(LEAVE_SCRIPT).toContain("if ARGV[3] == '1' then\n  redis.call('DEL', KEYS[2], KEYS[4], KEYS[1], KEYS[5], KEYS[6])\n  redis.call('SREM', KEYS[7], ARGV[4])\nend");
+    expect(LEAVE_SCRIPT).not.toMatch(/'DEL'[^\n]*KEYS\[8\]/);
+    expect(LEAVE_SCRIPT.startsWith(NEXT_VERSION_LUA)).toBe(true);
+    expect(LEAVE_SCRIPT.trim().endsWith('local ok, version = pcall(nextVersion, KEYS[8], ARGV[5])\nreturn {1, ok and version or 0}')).toBe(true);
+  });
+
+  it('a state update writes only a row that exists ({2} otherwise), and gives no version', () => {
+    const exists = at(STATE_SCRIPT, "if redis.call('HEXISTS', KEYS[2], ARGV[2]) == 0 then return {2} end");
+    expect(at(STATE_SCRIPT, "redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])")).toBeGreaterThan(exists);
+    expect(STATE_SCRIPT).not.toContain('nextVersion');
+  });
+
+  it('a screen claim sets the sharer and seeds a fresh scene with its expiry; an end deletes both; a same-user re-claim keeps the scene', () => {
+    expect(SCREEN_SCRIPT).toContain("if ARGV[2] ~= '' then\n  redis.call('SET', KEYS[2], ARGV[2])\n  if ARGV[3] ~= '1' then redis.call('SET', KEYS[3], ARGV[4], 'EX', ARGV[5]) end\nelse\n  redis.call('DEL', KEYS[2])\n  if ARGV[3] ~= '1' then redis.call('DEL', KEYS[3]) end\nend");
+    expect(SCREEN_SCRIPT).not.toContain('nextVersion');
+  });
+
+  it('each wrapper declares every key its script touches, in the script\'s order, and passes every argument it reads', () => {
+    const join = joinScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: true });
+    expect(join).toEqual({
+      keys: ['voice:channel:node:ch-1', 'voice:channel:users:ch-1', 'voice:channel:server:ch-1', 'voice:user:u-1', 'voice:active', 'voice:channel:version:ch-1'],
+      arguments: ['node-A', '1', 'u-1', '{}', 's-1', 'ch-1', '604800'],
+    });
+    expect(joinScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: false }).arguments[1]).toBe('0');
+    const leave = leaveScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', channelEmpty: true });
+    expect(leave).toEqual({
+      keys: [
+        'voice:channel:node:ch-1', 'voice:channel:users:ch-1', 'voice:user:u-1', 'voice:channel:server:ch-1',
+        'voice:screen:ch-1', 'voice:annotations:ch-1', 'voice:active', 'voice:channel:version:ch-1',
+      ],
+      arguments: ['node-A', 'u-1', '1', 'ch-1', '604800'],
+    });
+    const state = stateScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', row: '{"selfMute":true}' });
+    expect(state).toEqual({ keys: ['voice:channel:node:ch-1', 'voice:channel:users:ch-1'], arguments: ['node-A', 'u-1', '{"selfMute":true}'] });
+    const claim = screenScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: 'u-1', keepScene: false });
+    expect(claim).toEqual({
+      keys: ['voice:channel:node:ch-1', 'voice:screen:ch-1', 'voice:annotations:ch-1'],
+      // The seed is the literal every stored scene is, `rev` first
+      arguments: ['node-A', 'u-1', '0', '{"rev":0,"sharerUserId":"u-1","scene":{"objects":[]}}', '14400'],
+    });
+    expect(screenScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: null, keepScene: false }).arguments.slice(0, 4)).toEqual(['node-A', '', '0', '']);
+    expect(screenScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: 'u-1', keepScene: true }).arguments[2]).toBe('1');
+
+    for (const [script, args] of [[JOIN_SCRIPT, join], [LEAVE_SCRIPT, leave], [STATE_SCRIPT, state], [SCREEN_SCRIPT, claim]] as const) {
+      expect(highestIndex(script, 'KEYS')).toBe(args.keys.length);
+      expect(highestIndex(script, 'ARGV')).toBe(args.arguments.length);
+    }
+  });
+});
+
+describe('voiceMirror — the owner write wrappers', () => {
+  it('issue their script before they return, and read a written reply', async () => {
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION]);
+    const join = writeJoinMirror({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: false });
+    expect(mockRedis.eval).toHaveBeenCalledWith(JOIN_SCRIPT, joinScriptArgs({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: false }));
+    await expect(join).resolves.toEqual({ written: true, version: VERSION });
+
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION]);
+    await expect(writeLeaveMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', channelEmpty: false })).resolves.toEqual({ written: true, version: VERSION });
+    mockRedis.eval.mockResolvedValueOnce([1]).mockResolvedValueOnce([2]);
+    await expect(writeStateMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', row: '{}' })).resolves.toEqual({ written: true });
+    await expect(writeStateMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', row: '{}' })).resolves.toEqual({ written: true });
+    mockRedis.eval.mockResolvedValueOnce([1]);
+    await expect(writeScreenMirror({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: 'u-1', keepScene: false })).resolves.toEqual({ written: true });
+    expect(mockRedis.eval.mock.calls.map((call: unknown[]) => call[0])).toEqual([JOIN_SCRIPT, LEAVE_SCRIPT, STATE_SCRIPT, STATE_SCRIPT, SCREEN_SCRIPT]);
+  });
+
+  it('read a refusal as the owner the script found, none for an absent key', async () => {
+    mockRedis.eval.mockResolvedValue([0, 'node-B']);
+    for (const write of [
+      writeJoinMirror({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: true }),
+      writeLeaveMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', channelEmpty: true }),
+      writeStateMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', row: '{}' }),
+      writeScreenMirror({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: null, keepScene: false }),
+    ]) {
+      await expect(write).resolves.toEqual({ written: false, owner: 'node-B' });
+    }
+    mockRedis.eval.mockResolvedValue([0, '']);
+    await expect(writeStateMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', row: '{}' })).resolves.toEqual({ written: false, owner: null });
+    mockRedis.eval.mockReset();
+  });
+
+  it('a version of 0 (its write refused) is no version, with one warning', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    await expect(occupancyWriteReplies(Promise.resolve([1, 'OK', VERSION]), 'ch-1')).resolves.toEqual([1, 'OK', VERSION]);
-    expect(warn).not.toHaveBeenCalled();
+    mockRedis.eval.mockResolvedValueOnce([1, 0]);
+    await expect(writeLeaveMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', channelEmpty: true })).resolves.toEqual({ written: true });
+    expect(warn.mock.calls).toEqual([['[Voice] Occupancy version not written for channel ch-1; the write stands, without a version']]);
     warn.mockRestore();
   });
 
-  it('the script\'s reply alone in error: the replies come back as they are, the error still last (read as no version), with one warning by name and code', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const refused = new SimpleError('OOM command not allowed when used memory > \'maxmemory\'.');
-    const replies = [1, 1, refused];
-
-    const answered = await occupancyWriteReplies(Promise.reject(multiError(replies, [2])), 'ch-1');
-
-    expect(answered).toEqual(replies);
-    expect((answered as unknown[]).at(-1)).toBe(refused);
-    // Dropping the error would leave a count of 1 last, which reads as a version
-    expect(occupancyVersionOf((answered as unknown[]).at(-1))).toBeUndefined();
-    // A reply error carries no name or code of its own: the label is the bare class
-    expect(warn.mock.calls).toEqual([[SCRIPT_REFUSED_LINE, 'Error']]);
-    warn.mockRestore();
-  });
-
-  it.each([
-    ['another command', [1]],
-    ['another command and the script', [1, 2]],
-  ])('an error at %s rejects as before', async (_what, errorIndexes) => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const failure = multiError([1, new SimpleError('WRONGTYPE'), new SimpleError('OOM')], errorIndexes);
-    await expect(occupancyWriteReplies(Promise.reject(failure), 'ch-1')).rejects.toBe(failure);
-    expect(warn).not.toHaveBeenCalled();
-    warn.mockRestore();
-  });
-
-  it('any other failure rejects as before (an aborted transaction, a lost connection)', async () => {
-    const aborted = new SimpleError('EXECABORT Transaction discarded because of previous errors.');
-    await expect(occupancyWriteReplies(Promise.reject(aborted), 'ch-1')).rejects.toBe(aborted);
-    const lost = new Error('connection lost');
-    await expect(occupancyWriteReplies(Promise.reject(lost), 'ch-1')).rejects.toBe(lost);
+  it('reject a failing command, and a reply of another shape', async () => {
+    mockRedis.eval.mockRejectedValueOnce(new Error('OOM command not allowed'));
+    await expect(writeJoinMirror({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: true })).rejects.toThrow('OOM command not allowed');
+    mockRedis.eval.mockResolvedValueOnce('OK').mockResolvedValueOnce([2]).mockResolvedValueOnce([1, VERSION, []]);
+    await expect(writeLeaveMirror({ nodeId: 'node-A', channelId: 'ch-1', userId: 'u-1', channelEmpty: true })).rejects.toThrow('unexpected leave reply for channel ch-1');
+    await expect(writeScreenMirror({ nodeId: 'node-A', channelId: 'ch-1', sharerUserId: null, keepScene: false })).rejects.toThrow('unexpected screen reply for channel ch-1');
+    await expect(writeJoinMirror({ nodeId: 'node-A', channelId: 'ch-1', serverId: 's-1', userId: 'u-1', row: '{}', mayClaim: true })).rejects.toThrow('unexpected join reply for channel ch-1');
   });
 });
 
@@ -199,11 +261,6 @@ describe('voiceMirror — occupancyWriteReplies', () => {
 // of its owner key. The mocked Redis cannot run Lua: the script's text is
 // pinned here, what it does on a real Redis is exercised by
 // scripts/test-multi-node.ts.
-
-/** The highest KEYS[n] or ARGV[n] index a script names. */
-function highestIndex(script: string, name: 'KEYS' | 'ARGV'): number {
-  return Math.max(0, ...[...script.matchAll(new RegExp(`${name}\\[(\\d+)\\]`, 'g'))].map((m) => Number(m[1])));
-}
 
 describe('voiceMirror — the version rule every owner script inlines', () => {
   it('takes Redis\'s own clock in microseconds, forced above the last value stored for the channel', () => {
