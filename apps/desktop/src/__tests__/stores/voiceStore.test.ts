@@ -188,6 +188,8 @@ vi.mock('../../stores/settingsStore', async () => {
 
 import { useVoiceStore, isMicProducer, registerShareMaskHooks } from '../../stores/voiceStore';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { toast } from '../../stores/toastStore';
+import i18n from '../../i18n';
 import { getSocket, onSocketReconnect } from '../../services/socket';
 import type { VoiceUser } from '@voxium/shared';
 
@@ -1237,6 +1239,142 @@ describe('voiceStore', () => {
       expect(mockPc.close).toHaveBeenCalled(); // old DTLS session is dead
       expect(cc.beginCallSignaling).toHaveBeenCalledWith('conv-1', { userId: 'peer-x', deviceId: 'device-peerx002' });
       expect(useVoiceStore.getState().dmCallUsers).toHaveLength(1); // no duplicate entry
+    });
+
+    describe('a direct call whose peer connection fails', () => {
+      const toldCount = () => toastError.mock.calls.length;
+      const failPeer = async (opts: { connectedFirst?: boolean } = {}) => {
+        useVoiceStore.getState().createDMPeer('peer-x', true);
+        await flushAsync();
+        const pc = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+        const handler = pc.onconnectionstatechange;
+        if (opts.connectedFirst) {
+          pc.connectionState = 'connected';
+          handler?.();
+        }
+        pc.connectionState = 'failed';
+        handler?.();
+        return { pc, handler };
+      };
+      const toldKeys = () => toastError.mock.calls.map((c: unknown[]) => c[0] as string);
+      const FAILED = () => i18n.t('e2e.callConnectFailed');
+      const LOST = () => i18n.t('e2e.callConnectionLost');
+      let toastError: ReturnType<typeof vi.spyOn>;
+      let consoleError: ReturnType<typeof vi.spyOn>;
+
+      beforeEach(() => {
+        useVoiceStore.getState().setLocalUserId('me');
+        useVoiceStore.setState({ dmCallConversationId: 'conv-1', dmCallPeerDevice: PEER });
+        toastError = vi.spyOn(toast, 'error').mockImplementation(() => undefined as never);
+        consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      });
+      afterEach(() => {
+        toastError.mockRestore();
+        consoleError.mockRestore();
+      });
+
+      it('says once that the call could not connect, and still destroys the peer and logs', async () => {
+        const { pc } = await failPeer();
+
+        expect(toldKeys()).toEqual([FAILED()]);
+        expect(FAILED()).not.toBe('e2e.callConnectFailed'); // a real sentence, not the raw key
+        expect(LOST()).not.toBe('e2e.callConnectionLost');
+        expect(FAILED()).not.toBe(LOST());
+        expect(pc.close).toHaveBeenCalled();
+        expect(useVoiceStore.getState().peers.size).toBe(0);
+        expect(consoleError.mock.calls.flat().map(String).join('\n')).toMatch(
+          /\[DMVoice\] Connection failed permanently with peer-x/
+        );
+      });
+
+      it('says nothing more when the peer is made again and fails again in the same call', async () => {
+        await failPeer();
+        await failPeer();
+
+        expect(toldCount()).toBe(1);
+        expect(useVoiceStore.getState().peers.size).toBe(0); // the second one was destroyed too
+      });
+
+      it('says it again for a new call', async () => {
+        await failPeer();
+        useVoiceStore.getState().leaveDMCall();
+        useVoiceStore.setState({ dmCallConversationId: 'conv-1', dmCallPeerDevice: PEER });
+        await failPeer();
+
+        expect(toldCount()).toBe(2);
+      });
+
+      it('says the connection was lost, not that it could not connect, for a peer that had connected', async () => {
+        await failPeer({ connectedFirst: true });
+
+        expect(toldKeys()).toEqual([LOST()]);
+        expect(useVoiceStore.getState().peers.size).toBe(0);
+      });
+
+      it('says each sentence at most once in a call', async () => {
+        await failPeer({ connectedFirst: true });
+        await failPeer({ connectedFirst: true });
+        await failPeer();
+        await failPeer();
+
+        expect(toldKeys()).toEqual([LOST(), FAILED()]);
+      });
+
+      it('says one of each when the first peer never connected and the peer made again connects and drops', async () => {
+        await failPeer();
+        await failPeer({ connectedFirst: true });
+
+        expect(toldKeys()).toEqual([FAILED(), LOST()]);
+      });
+
+      it('starts fresh in a new call, for both sentences', async () => {
+        await failPeer();
+        await failPeer({ connectedFirst: true });
+        useVoiceStore.getState().leaveDMCall();
+        useVoiceStore.setState({ dmCallConversationId: 'conv-1', dmCallPeerDevice: PEER });
+        await failPeer({ connectedFirst: true });
+        await failPeer();
+
+        expect(toldKeys()).toEqual([FAILED(), LOST(), LOST(), FAILED()]);
+      });
+
+      it('says nothing for a call that is ending', async () => {
+        useVoiceStore.getState().createDMPeer('peer-x', true);
+        await flushAsync();
+        const pc = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+        const handler = pc.onconnectionstatechange;
+        useVoiceStore.getState().leaveDMCall();
+        pc.connectionState = 'failed';
+        handler?.(); // a late event of a connection the end already closed
+
+        expect(toldCount()).toBe(0);
+      });
+
+      it('says nothing when no direct call is up (a space voice session)', async () => {
+        useVoiceStore.getState().createDMPeer('peer-x', true);
+        await flushAsync();
+        const pc = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+        useVoiceStore.setState({ dmCallConversationId: null, activeChannelId: 'ch-ok' });
+        pc.connectionState = 'failed';
+        pc.onconnectionstatechange?.();
+
+        expect(toldCount()).toBe(0);
+        expect(useVoiceStore.getState().peers.size).toBe(0); // the teardown is unchanged
+      });
+
+      it('says nothing for a peer that was already replaced', async () => {
+        useVoiceStore.getState().createDMPeer('peer-x', true);
+        await flushAsync();
+        const old = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+        const staleHandler = old.onconnectionstatechange;
+        useVoiceStore.setState({
+          peers: new Map([['peer-x', { pc: { close: vi.fn() } as unknown as RTCPeerConnection, makingOffer: false, pendingCandidates: [] }]]),
+        });
+        old.connectionState = 'failed';
+        staleHandler?.();
+
+        expect(toldCount()).toBe(0);
+      });
     });
 
     it('drops signals from anyone who is not the pinned call peer', async () => {

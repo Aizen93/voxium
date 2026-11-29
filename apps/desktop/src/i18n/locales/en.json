@@ -1799,7 +1799,9 @@
     "callAbortPeerMustUpdate": "Call ended: {{name}}'s app can't make secure calls. Ask them to update Voxium.",
     "callAbortPeerNotE2E": "Call ended: {{name}} hasn't set up encryption yet, so a secure call can't be established.",
     "callAbortSignalingFailed": "Call ended: secure call setup failed. Try again.",
-    "callNotReady": "Can't start a secure call yet — encryption is still setting up on this device. Try again in a moment."
+    "callNotReady": "Can't start a secure call yet — encryption is still setting up on this device. Try again in a moment.",
+    "callConnectFailed": "The call could not connect: the two devices could not set up a direct connection.",
+    "callConnectionLost": "The call lost its connection. End the call and start it again."
   },
   "people": {
     "title": "People",
