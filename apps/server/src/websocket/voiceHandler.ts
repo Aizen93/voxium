@@ -638,7 +638,7 @@ export function createVoiceHandlers(
         socket.emit('voice:rejoin', { channelId });
       },
     );
-    const joinWritten = occupancyVersionWithin(joinWrite);
+    const joinWritten = occupancyVersionWithin(joinWrite, { channelId, readOwnerOnFailure: false });
 
     // Fetch user info
     const user = await prisma.user.findUnique({
@@ -646,7 +646,7 @@ export function createVoiceHandlers(
       select: { id: true, username: true, displayName: true, avatarUrl: true },
     });
     const joined = await joinWritten;
-    if (joined.kind === 'refused' || joined.kind === 'failed') return;
+    if (joined.kind !== 'written' && joined.kind !== 'unanswered') return;
     const occupancyVersion = joined.kind === 'written' ? joined.version : undefined;
 
     // Same ghost guard after the user-info await: if the user left during it,
@@ -2205,7 +2205,7 @@ export function leaveCurrentVoiceChannel(
     (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, leaveIssue, outcome.owner); },
     mirrorFailed,
   );
-  const leaveWritten = occupancyVersionWithin(leaveWrite);
+  const leaveWritten = occupancyVersionWithin(leaveWrite, { channelId, readOwnerOnFailure: true });
 
   socket.leave(`voice:${channelId}`);
   socket.data.voiceChannelId = undefined;
@@ -2229,13 +2229,33 @@ export function leaveCurrentVoiceChannel(
   // a client already holding a newer session of this participant ignores it.
   // It goes out once the write answered, with its occupancy version, or
   // without one at the latest OCCUPANCY_VERSION_WAIT_MS after the write was
-  // issued. Only the channel's later OCCUPANCY events wait behind it (their
+  // issued while no peer can have seen this node dead (otherwise it waits for
+  // the write: occupancyVersionWithin). Only the channel's later OCCUPANCY
+  // events wait behind it (their
   // writes are issued after this one, and each waits for its own); the
   // channel's state, speaking and screen-share events go out at once and can
   // precede it (the screen-share stop above does).
   const epoch = userMedia?.e2eEpoch;
   void leaveWritten.then((left) => {
-    if (left.kind === 'refused') return;
+    // A failed leave whose owner key, read after it, no longer names this
+    // node is the loss itself: no departure, the channel's other sessions here
+    // end. One whose key could not be read sends nothing either. The leave
+    // that EMPTIED the channel is the exception for an absent key: its own
+    // script deletes the key, so an absent key is what that leave leaves
+    // behind when it landed and only its reply was lost, and its departure
+    // goes out, without a version (a key naming another node is still the
+    // loss: no departure, and nothing to end, the channel's map being gone).
+    // Known limit: when that leave landed, its reply was lost, and a join
+    // through ANOTHER node claimed the then unowned channel before this read,
+    // the read names that node and the departure is dropped although no reap
+    // ever announced it: the row stays on viewers until that user's next
+    // event or their next snapshot. Sending it there without a version could
+    // remove the row of that user when they are already back in the channel
+    // through that node (an unversioned departure applies whatever a client
+    // holds).
+    const ownDelete = left.kind === 'notOwned' && left.owner === null && channelEmpty;
+    if (left.kind === 'notOwned' && !ownDelete) onWriteRefused(io, channelId, leaveIssue, left.owner);
+    if (left.kind === 'refused' || (left.kind === 'notOwned' && !ownDelete) || left.kind === 'unconfirmed') return;
     const occupancyVersion = left.kind === 'written' ? left.version : undefined;
     io.to(`channel:${channelId}`).emit('voice:user_left', {
       channelId,

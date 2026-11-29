@@ -1,7 +1,8 @@
 import type { Server as SocketServer } from 'socket.io';
 import { E2E_CALL_EPOCH_RE, isVoiceOccupancyVersion, type ClientToServerEvents, type ServerToClientEvents } from '@voxium/shared';
-import { getRedis } from './redis';
+import { getRedis, heartbeatProvablyFresh, NODE_ID } from './redis';
 import { annotationKey, annotationSeed, ANNOTATION_STATE_TTL_SECONDS } from './annotationState';
+import { describeCaughtError } from './loggableError';
 
 // ─── The owner fence ────────────────────────────────────────────────────────
 // A voice channel's Router lives on ONE node, the one its owner key
@@ -56,39 +57,82 @@ export function occupancyVersionOf(reply: unknown): number | undefined {
 }
 
 /** How long an event waits for the version of its write, from the moment the
- *  write was issued. A command issued while Redis is away waits for the
- *  reconnect; the event then goes out without a version, as before. */
+ *  write was issued, before it may go out without one. A command issued while
+ *  Redis is away waits for the reconnect. */
 export const OCCUPANCY_VERSION_WAIT_MS = 2_000;
 
 /** What an occupancy event learnt of its owner write: written (with the
  *  version it was given, when it has one), refused by the fence (with the
- *  owner the script found), failed (the command rejected: its outcome is
- *  unknown), or not answered within OCCUPANCY_VERSION_WAIT_MS. */
+ *  owner the script found), failed (the command rejected, its outcome
+ *  unknown: the event may go out without a version), failed and then not
+ *  owned (the owner key read after the failure names another node, or none,
+ *  with that owner), failed and unconfirmed (that read failed too), or not
+ *  answered within OCCUPANCY_VERSION_WAIT_MS (the event may go out without a
+ *  version). */
 export type OccupancyWrite =
   | { kind: 'written'; version?: number }
   | { kind: 'refused'; owner: string | null }
   | { kind: 'failed' }
+  | { kind: 'notOwned'; owner: string | null }
+  | { kind: 'unconfirmed' }
   | { kind: 'unanswered' };
 
 /**
- * What an occupancy event learns of its owner write within
- * OCCUPANCY_VERSION_WAIT_MS of this call. Never rejects: a failed write is
- * `failed` (the caller handles the rejection on the write itself).
+ * What an occupancy event learns of its owner write. Never rejects (the
+ * caller handles a rejection on the write itself).
+ *
+ * An event goes out without a version only while this node's liveness key
+ * provably lives (heartbeatProvablyFresh, which counts only refreshes
+ * answered promptly, so a node back from an outage reads fresh again only
+ * at its first prompt refresh): an event without a version applies whatever
+ * a client holds, and one sent after this node's channel was reaped or taken
+ * over would undo what another node holds. Whether an event goes out after
+ * a refusal or a failure is the caller's rule (for a departure,
+ * departAfterWrite in voiceHandler.ts); this says what the write did. So:
+ * - written within OCCUPANCY_VERSION_WAIT_MS: its version; refused: `refused`;
+ * - not answered by then: `unanswered` (out without a version) while the
+ *   heartbeat is fresh, as before; otherwise the event waits for its write,
+ *   which answers one round trip after the connection is back (a command
+ *   issued while Redis is away waits for the reconnect) or rejects when the
+ *   client gives it up. No timer drops it: until then nothing reaches the
+ *   other nodes anyway, the adapter publishing through Redis too;
+ * - failed: `failed` (out without a version) while the heartbeat is fresh,
+ *   or when `readOwnerOnFailure` is false (a join, whose failure ends its
+ *   session whatever the key says); otherwise one read of the owner key
+ *   decides, waiting the same way: `failed` when it names this node,
+ *   `notOwned` when it does not, `unconfirmed` when the read fails too.
  */
-export function occupancyVersionWithin(write: Promise<OwnerWriteOutcome>): Promise<OccupancyWrite> {
+export function occupancyVersionWithin(
+  write: Promise<OwnerWriteOutcome>,
+  gate: { channelId: string; readOwnerOnFailure: boolean },
+): Promise<OccupancyWrite> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ kind: 'unanswered' }), OCCUPANCY_VERSION_WAIT_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (answer: OccupancyWrite): void => {
+      if (timer) clearTimeout(timer);
+      resolve(answer);
+    };
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (heartbeatProvablyFresh()) resolve({ kind: 'unanswered' });
+    }, OCCUPANCY_VERSION_WAIT_MS);
     timer.unref?.();
     write.then(
-      (outcome) => {
-        clearTimeout(timer);
-        resolve(outcome.written
-          ? { kind: 'written', ...(outcome.version !== undefined && { version: outcome.version }) }
-          : { kind: 'refused', owner: outcome.owner });
-      },
+      (outcome) => settle(outcome.written
+        ? { kind: 'written', ...(outcome.version !== undefined && { version: outcome.version }) }
+        : { kind: 'refused', owner: outcome.owner }),
       () => {
-        clearTimeout(timer);
-        resolve({ kind: 'failed' });
+        if (!gate.readOwnerOnFailure || heartbeatProvablyFresh()) {
+          settle({ kind: 'failed' });
+          return;
+        }
+        getRedis().get(ownerKey(gate.channelId)).then(
+          (owner) => settle(owner === NODE_ID() ? { kind: 'failed' } : { kind: 'notOwned', owner }),
+          (err: unknown) => {
+            console.warn(`[Voice] Owner of channel ${gate.channelId} unreadable after a failed write:`, describeCaughtError(err));
+            settle({ kind: 'unconfirmed' });
+          },
+        );
       },
     );
   });

@@ -2,16 +2,20 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Hoisted mocks ──────────────────────────────────────────────────────────
 
-const { mockRedis } = vi.hoisted(() => ({
+const { mockRedis, mockFresh } = vi.hoisted(() => ({
   mockRedis: {
     hGetAll: vi.fn(),
     eval: vi.fn(),
+    get: vi.fn(),
     multi: vi.fn(),
   },
+  mockFresh: vi.fn(),
 }));
 
 vi.mock('../../utils/redis', () => ({
   getRedis: vi.fn().mockReturnValue(mockRedis),
+  heartbeatProvablyFresh: mockFresh,
+  NODE_ID: () => 'node-A',
 }));
 
 import {
@@ -34,6 +38,7 @@ function createMockIO() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockFresh.mockReturnValue(true);
 });
 
 // ─── The version ────────────────────────────────────────────────────────────
@@ -65,29 +70,33 @@ describe('voiceMirror — the occupancy version', () => {
 
 // ─── Waiting for a write ────────────────────────────────────────────────────
 
+const LEAVE_GATE = { channelId: 'ch-1', readOwnerOnFailure: true };
+const JOIN_GATE = { channelId: 'ch-1', readOwnerOnFailure: false };
+
 describe('voiceMirror — occupancyVersionWithin', () => {
   afterEach(() => vi.useRealTimers());
 
   it('a written write answers its version, or none when it has none', async () => {
-    await expect(occupancyVersionWithin(Promise.resolve({ written: true, version: VERSION }))).resolves.toEqual({ kind: 'written', version: VERSION });
-    await expect(occupancyVersionWithin(Promise.resolve({ written: true }))).resolves.toEqual({ kind: 'written' });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: true, version: VERSION }), LEAVE_GATE)).resolves.toEqual({ kind: 'written', version: VERSION });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: true }), LEAVE_GATE)).resolves.toEqual({ kind: 'written' });
   });
 
   it('a refused write answers the owner the script found', async () => {
-    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: 'node-B' }))).resolves.toEqual({ kind: 'refused', owner: 'node-B' });
-    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: null }))).resolves.toEqual({ kind: 'refused', owner: null });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: 'node-B' }), LEAVE_GATE)).resolves.toEqual({ kind: 'refused', owner: 'node-B' });
+    await expect(occupancyVersionWithin(Promise.resolve({ written: false, owner: null }), LEAVE_GATE)).resolves.toEqual({ kind: 'refused', owner: null });
   });
 
   it('a failed write answers failed; it never rejects', async () => {
-    await expect(occupancyVersionWithin(Promise.reject(new Error('connection lost')))).resolves.toEqual({ kind: 'failed' });
+    await expect(occupancyVersionWithin(Promise.reject(new Error('connection lost')), LEAVE_GATE)).resolves.toEqual({ kind: 'failed' });
+    expect(mockRedis.get).not.toHaveBeenCalled(); // a fresh heartbeat needs no read
   });
 
-  it('answers unanswered once the bound has passed since the call, and a late answer changes nothing', async () => {
+  it('answers unanswered once the bound has passed since the call while the heartbeat is fresh, and a late answer changes nothing', async () => {
     vi.useFakeTimers();
     let answer!: (outcome: OwnerWriteOutcome) => void;
     const write = new Promise<OwnerWriteOutcome>((resolve) => { answer = resolve; });
     let settled: unknown = 'pending';
-    void occupancyVersionWithin(write).then((v) => { settled = v; });
+    void occupancyVersionWithin(write, LEAVE_GATE).then((v) => { settled = v; });
 
     await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS - 1);
     expect(settled).toBe('pending');
@@ -97,6 +106,74 @@ describe('voiceMirror — occupancyVersionWithin', () => {
     answer({ written: true, version: VERSION });
     await vi.advanceTimersByTimeAsync(0);
     expect(settled).toEqual({ kind: 'unanswered' });
+  });
+});
+
+describe('voiceMirror — occupancyVersionWithin while no peer can be sure this node is alive', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockFresh.mockReturnValue(false);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  /** A write the test answers, and what the event learnt so far. */
+  function heldWrite(gate = LEAVE_GATE) {
+    let answer!: (outcome: OwnerWriteOutcome) => void;
+    let fail!: (err: Error) => void;
+    const write = new Promise<OwnerWriteOutcome>((resolve, reject) => { answer = resolve; fail = reject; });
+    const learnt: { value: unknown } = { value: 'pending' };
+    void occupancyVersionWithin(write, gate).then((v) => { learnt.value = v; });
+    return { answer, fail, learnt };
+  }
+
+  it('the event waits past the bound for its write, with no timer of its own, and goes out with its version once written', async () => {
+    const held = heldWrite();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 60);
+    expect(held.learnt.value).toBe('pending');
+    held.answer({ written: true, version: VERSION });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.learnt.value).toEqual({ kind: 'written', version: VERSION });
+  });
+
+  it('a write the fence refused while it was held sends no event', async () => {
+    const held = heldWrite();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    held.answer({ written: false, owner: 'node-B' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.learnt.value).toEqual({ kind: 'refused', owner: 'node-B' });
+  });
+
+  it.each([
+    ['this node', 'node-A', { kind: 'failed' }],
+    ['another node', 'node-B', { kind: 'notOwned', owner: 'node-B' }],
+    ['no node', null, { kind: 'notOwned', owner: null }],
+  ])('a failed write is followed by ONE read of the owner key: naming %s, it answers %o', async (_what, owner, expected) => {
+    mockRedis.get.mockResolvedValueOnce(owner);
+    const held = heldWrite();
+    held.fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockRedis.get).toHaveBeenCalledTimes(1);
+    expect(mockRedis.get).toHaveBeenCalledWith('voice:channel:node:ch-1');
+    expect(held.learnt.value).toEqual(expected);
+  });
+
+  it('a failed write whose owner key cannot be read either answers unconfirmed, with one warning by the error\'s message', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockRedis.get.mockRejectedValueOnce(new Error('connection lost'));
+    const held = heldWrite();
+    held.fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.learnt.value).toEqual({ kind: 'unconfirmed' });
+    expect(warn).toHaveBeenCalledWith('[Voice] Owner of channel ch-1 unreadable after a failed write:', 'connection lost');
+    warn.mockRestore();
+  });
+
+  it('a join\'s failure reads nothing: it ends its session whatever the key says', async () => {
+    const held = heldWrite(JOIN_GATE);
+    held.fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(held.learnt.value).toEqual({ kind: 'failed' });
+    expect(mockRedis.get).not.toHaveBeenCalled();
   });
 });
 

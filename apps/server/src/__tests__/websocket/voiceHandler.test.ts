@@ -120,6 +120,9 @@ vi.mock('../../utils/redis', () => ({
   // Mirrors the real contract: null when the io has no adapter snapshot
   // (the test io has no of()), a Set when it does, a throw when it is partial
   liveClusterSocketIds: vi.fn().mockResolvedValue(null),
+  // No peer can have seen this node dead: occupancy events may go out without
+  // a version after the bound, as before (the gate's own tests turn it off)
+  heartbeatProvablyFresh: vi.fn().mockReturnValue(true),
 }));
 
 // Mock the relay layer — routing decisions are tested here; the relay transport
@@ -1075,7 +1078,7 @@ describe('voiceHandler — server-muted blocks self-unmute (voice:mute)', () => 
 
 import { hasChannelPermission } from '../../utils/permissionCalculator';
 import { createWebRtcTransport } from '../../mediasoup/mediasoupManager';
-import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds } from '../../utils/redis';
+import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds, heartbeatProvablyFresh as redisHeartbeatFresh } from '../../utils/redis';
 
 /** All transports created since the last vi.clearAllMocks(), in creation order:
  *  [A.send, A.recv, B.send, B.recv, ...] per join. */
@@ -4442,5 +4445,173 @@ describe('voiceHandler — checkChannelOwnership', () => {
     const fresh = await import('../../websocket/voiceHandler');
     await fresh.checkChannelOwnership(createMockIO() as any);
     expect(mockVoiceRedis.mGet).not.toHaveBeenCalled();
+  });
+});
+
+// ─── The unversioned fallback, gated on the heartbeat ───────────────────────
+// An occupancy event goes out without a version only while no peer can have
+// seen this node dead; otherwise it waits for its write.
+
+describe('voiceHandler — occupancy events while no peer can be sure this node is alive', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+  afterEach(() => {
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    vi.useRealTimers();
+  });
+
+  /** A local socket joined to `channelId` while the heartbeat is fresh. */
+  async function joined(io: ReturnType<typeof createMockIO>, userId: string, channelId: string) {
+    const s = createMockSocket(userId, `sock-${userId}`);
+    io.sockets.sockets.set(s.socket.id, s.socket);
+    handleVoiceEvents(io as any, s.socket as any);
+    await s.handlers.get('voice:join')!(channelId);
+    return s;
+  }
+
+  it('a departure whose write has not answered at the bound waits for it, and goes out with its version', async () => {
+    const io = createMockIO();
+    const s = await joined(io, 'gate-1', 'ch-gate-1');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    s.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 30);
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+
+    answer([1, V2]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-gate-1', userId: 'gate-1', occupancyVersion: V2 });
+  });
+
+  it('the same departure goes out without a version at the bound while the heartbeat is fresh (as before)', async () => {
+    const io = createMockIO();
+    const s = await joined(io, 'gate-2', 'ch-gate-2');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    queueScript(LEAVE_SCRIPT, new Promise(() => { /* never answers */ }));
+
+    s.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-gate-2', userId: 'gate-2' });
+  });
+
+  it('a departure whose write the fence refuses while it waits is never sent, and the channel\'s other sessions end here', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = await joined(io, 'gate-3a', 'ch-gate-3');
+    const b = await joined(io, 'gate-3b', 'ch-gate-3');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    a.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 5);
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    expect(b.socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-gate-3' });
+    warn.mockRestore();
+  });
+
+  it.each([
+    ['names this node: the departure goes out without a version', 'test-node-1', true, false],
+    ['names another node: no departure, and the channel\'s other sessions end here', 'node-B', false, true],
+    // The leave does not empty the channel: its script never deletes the key
+    ['names none: no departure, and the channel\'s other sessions end here', null, false, true],
+  ])('a departure whose write failed reads the owner key once; the key %s', async (_what, owner, sent, ended) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = await joined(io, `gate-4a-${owner}`, `ch-gate-4-${owner}`);
+    const b = await joined(io, `gate-4b-${owner}`, `ch-gate-4-${owner}`);
+    io._emit.mockClear();
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    queueScript(LEAVE_SCRIPT, new Error('connection lost'));
+    mockVoiceRedis.get.mockClear();
+    mockVoiceRedis.get.mockImplementation((key: string) => Promise.resolve(key === `voice:channel:node:ch-gate-4-${owner}` ? owner : null));
+
+    try {
+      a.handlers.get('voice:leave')!();
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(mockVoiceRedis.get.mock.calls.filter((c: unknown[]) => c[0] === `voice:channel:node:ch-gate-4-${owner}`)).toHaveLength(1);
+    const departures = io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left');
+    expect(departures).toEqual(sent ? [['voice:user_left', { channelId: `ch-gate-4-${owner}`, userId: `gate-4a-${owner}` }]] : []);
+    expect(b.socket.emit.mock.calls.some((c: unknown[]) => c[0] === 'voice:rejoin')).toBe(ended);
+    if (!ended) {
+      b.handlers.get('voice:leave')!();
+      await settleDepartures();
+    }
+    warn.mockRestore();
+  });
+
+  // The sole occupant leaves; the leave lands, but its reply is lost (the
+  // connection reset), while the heartbeat cannot be proved fresh
+  it.each([
+    ['absent, which the leave itself made: its departure goes out without a version', null, true],
+    ['names another node: the loss, no departure, and nothing is left here to end', 'node-B', false],
+  ])('the leave that empties the channel, whose write failed: the owner key read after it is %s', async (_what, owner, sent) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const channelId = `ch-gate-6-${owner}`;
+    const a = await joined(io, `gate-6-${owner}`, channelId);
+    io._emit.mockClear();
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    queueScript(LEAVE_SCRIPT, new Error('connection reset'));
+    mockVoiceRedis.get.mockClear();
+    mockVoiceRedis.get.mockImplementation((key: string) => Promise.resolve(key === `voice:channel:node:${channelId}` ? owner : null));
+
+    try {
+      a.handlers.get('voice:leave')!();
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(scriptCalls(LEAVE_SCRIPT).at(-1)!.arguments[2]).toBe('1'); // it emptied the channel
+    expect(mockVoiceRedis.get.mock.calls.filter((c: unknown[]) => c[0] === `voice:channel:node:${channelId}`)).toHaveLength(1);
+    const departures = io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left');
+    expect(departures).toEqual(sent ? [['voice:user_left', { channelId, userId: `gate-6-${owner}` }]] : []);
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'connection reset');
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining(`[Voice] Channel ${channelId} is no longer this node's`));
+    warn.mockRestore();
+  });
+
+  it('a join whose write has not answered at the bound waits for it: its list, arrival and transports go out once it is written, with its version', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('gate-5', 'sock-gate-5');
+    handleVoiceEvents(io as any, socket as any);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(JOIN_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    const joining = handlers.get('voice:join')!('ch-gate-5');
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 10);
+    expect(joinedCalls(io)).toEqual([]);
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:transport_created', expect.anything());
+
+    answer([1, V3]);
+    await joining;
+    expect(joinedCalls(io)).toEqual([['voice:user_joined', expect.objectContaining({ channelId: 'ch-gate-5', occupancyVersion: V3 })]]);
+    expect(socket.emit).toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(0);
   });
 });
