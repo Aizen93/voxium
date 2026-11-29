@@ -1,5 +1,5 @@
 import type { Server as SocketServer, Socket } from 'socket.io';
-import { type ServerToClientEvents, type ClientToServerEvents } from '@voxium/shared';
+import { type ServerToClientEvents, type ClientToServerEvents, type VoiceUser } from '@voxium/shared';
 import type { WebRtcTransport, Producer, Consumer, DtlsParameters, RtpParameters, RtpCapabilities } from 'mediasoup/types';
 import { prisma } from '../utils/prisma';
 import { leaveCurrentDMVoiceChannel } from './dmVoiceHandler';
@@ -220,6 +220,23 @@ function onWriteRefused(
   if (lost) abandonLostChannel(io, channelId, { owner, map: issue.map });
 }
 
+/** Handle an owner write's answer: `onRefused` for a refusal, `onFailed`
+ *  for a rejection, `onWritten` (when given) for a write. A handler that
+ *  throws is logged, never left unhandled. */
+function onOwnerWriteAnswer(
+  write: Promise<OwnerWriteOutcome>,
+  onRefused: (owner: string | null) => void,
+  onFailed: (err: unknown) => void = mirrorFailed,
+  onWritten?: () => void,
+): void {
+  write
+    .then((outcome) => {
+      if (!outcome.written) onRefused(outcome.owner);
+      else onWritten?.();
+    }, onFailed)
+    .catch((err: unknown) => console.warn('[Voice] Handling a voice mirror answer failed:', describeCaughtError(err)));
+}
+
 /** Issue a join's owner script, and mark the channel mirrored. A join may
  *  claim an absent owner key only when the channel was not mirrored yet. */
 function mirrorVoiceJoin(channelId: string, serverId: string, userId: string, media: UserMediaState, issue: WriteIssue): Promise<OwnerWriteOutcome> {
@@ -243,9 +260,9 @@ function mirrorVoiceStateUpdate(
   media: UserMediaState,
 ): void {
   const issue = writeIssue(channelId);
-  writeStateMirror({ nodeId: NODE_ID(), channelId, userId, row: mirrorRow(media) }).then(
-    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, issue, outcome.owner); },
-    mirrorFailed,
+  onOwnerWriteAnswer(
+    writeStateMirror({ nodeId: NODE_ID(), channelId, userId, row: mirrorRow(media) }),
+    (owner) => onWriteRefused(io, channelId, issue, owner),
   );
 }
 
@@ -298,9 +315,9 @@ function mirrorScreenShare(
   keepScene = false,
 ): void {
   const issue = writeIssue(channelId);
-  writeScreenMirror({ nodeId: NODE_ID(), channelId, sharerUserId: userId, keepScene }).then(
-    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, issue, outcome.owner); },
-    mirrorFailed,
+  onOwnerWriteAnswer(
+    writeScreenMirror({ nodeId: NODE_ID(), channelId, sharerUserId: userId, keepScene }),
+    (owner) => onWriteRefused(io, channelId, issue, owner),
   );
 }
 
@@ -625,17 +642,36 @@ export function createVoiceHandlers(
     // again. Either can answer after the events below went out; before, the
     // arrival is never announced. A Redis that is merely away is neither:
     // the command waits for the reconnect.
+    //
+    // The joining socket is in the map the refusal ends (it was added above,
+    // before the write was issued), so it is asked to join again with the
+    // others, whether its handler stopped below before sending its transports
+    // (a client still joining acts on that) or went on. A refusal is this
+    // session's write refused under the one rule for departures
+    // (departAfterWrite): it announces the session's departure when its
+    // arrival went out before this write was confirmed (unconfirmedArrivals,
+    // cleared when the write answers written), and then ends the channel here
+    // (nothing more when an earlier check or refusal ended it already). A
+    // failure undoes the session through the ordinary leave, whose answer
+    // follows the same rule.
     const joinIssue = writeIssue(channelId);
     const joinWrite = mirrorVoiceJoin(channelId, channel.serverId, userId, userMedia, joinIssue);
-    joinWrite.then(
-      (outcome) => {
-        if (!outcome.written) abandonLostChannel(io, channelId, { owner: outcome.owner, map: joinIssue.map });
+    let joinConfirmed = false;
+    onOwnerWriteAnswer(
+      joinWrite,
+      (owner) => {
+        departAfterWrite(io, channelId, userId, userMedia, { refused: true });
+        abandonLostChannel(io, channelId, { owner, map: joinIssue.map });
       },
       (err: unknown) => {
         mirrorFailed(err);
         if (!isCurrentSession(channelId, userMedia)) return;
         leaveCurrentVoiceChannel(io, socket, userId);
-        socket.emit('voice:rejoin', { channelId });
+        socket.emit('voice:rejoin', { channelId, transportId: sendTransport.id });
+      },
+      () => {
+        joinConfirmed = true;
+        unconfirmedArrivals.delete(userMedia);
       },
     );
     const joinWritten = occupancyVersionWithin(joinWrite, { channelId, readOwnerOnFailure: false });
@@ -743,6 +779,9 @@ export function createVoiceHandlers(
         user: voiceUser,
         ...(occupancyVersion !== undefined && { occupancyVersion }),
       });
+      // Out before its write was confirmed (without a version): no reap can
+      // find its row until the write answers written
+      if (!joinConfirmed) unconfirmedArrivals.add(userMedia);
 
       // If server-muted/deafened (persisted), notify the joining user so their UI updates
       if (userMedia.serverMuted || userMedia.serverDeafened) {
@@ -1806,13 +1845,22 @@ function clearEvictedLocalSocket(
 
 /**
  * End every session of a channel this node no longer owns: a peer reaped
- * the channel (and announced each departure, with a version) or took it
- * over while this node's heartbeat had lapsed. Writes nothing to Redis and
- * sends nothing to `channel:{id}`: the channel's state there is no longer
- * this node's, and its viewers were told already. For each session it closes
- * the consumers, producers and transports, takes the socket out of the voice
- * room, and asks it to join again (`voice:rejoin`), which goes through the
- * owner as it is now. A LOCAL socket is reached as the Socket itself
+ * the channel or took it over while this node's heartbeat had lapsed, and
+ * announced each row it found (each departure with a version) to the nodes
+ * subscribed then. Writes nothing to Redis and announces no departure: the
+ * channel's state there is no longer this node's. A session no reap can
+ * have announced (its arrival went out before its join was confirmed
+ * written) is announced by its own write's answer under the one rule for
+ * departures (departAfterWrite): its join's refusal, or its leave's. What
+ * the reap could not reach is this node's own viewers
+ * when its subscriber was down: once the sessions have ended, those sockets
+ * (this node's of `channel:{id}`, and no other node's) get the channel's
+ * occupancy as Redis holds it now, read once, as a snapshot
+ * (replayLostChannelToLocalViewers; the space id is the one the channel's
+ * local map held, read before it is deleted). For each session it closes
+ * the consumers, producers and transports, takes the socket out of the
+ * voice room, and asks it to join again (`voice:rejoin`), which goes through
+ * the owner as it is now. A LOCAL socket is reached as the Socket itself
  * (`io.sockets.sockets`): its room leave, its channel field and the event
  * stay on this node. A relayed participant's socket lives on its home node:
  * it is reached through the adapter (`io.in(id).socketsLeave`, `io.to(id)`),
@@ -1834,38 +1882,60 @@ export function abandonLostChannel(
   if (!users || (opts.map && users !== opts.map)) return;
   console.warn(`[Voice] Channel ${channelId} is no longer this node's (owner: ${opts.owner ?? 'none'}): ending its ${users.size} session(s) here; each is asked to join again`);
 
+  // For the replay to this node's viewers, read before the maps go
+  const serverId = channelServerMap.get(channelId);
   voiceChannelUsers.delete(channelId);
   channelServerMap.delete(channelId);
   secureVoiceChannels.delete(channelId);
   screenSharers.delete(channelId);
   mirroredChannels.delete(channelId);
 
+  // Each step on its own: one that throws is logged, and every other
+  // session still ends and hears it
+  const step = (what: string, run: () => void): void => {
+    try {
+      run();
+    } catch (err) {
+      console.warn(`[Voice] Ending lost channel ${channelId}: ${what} failed:`, describeCaughtError(err));
+    }
+  };
   // Consumers first: a producer closed with no consumer left notifies nobody
-  for (const media of users.values()) {
-    for (const consumer of media.consumers.values()) consumer.close();
+  for (const [uid, media] of users) {
+    step(`closing the consumers of ${uid}`, () => {
+      for (const consumer of media.consumers.values()) consumer.close();
+    });
   }
   for (const [uid, media] of users) {
-    for (const producer of media.producers.values()) producer.close();
-    if (media.sendTransport && !media.sendTransport.closed) media.sendTransport.close();
-    if (media.recvTransport && !media.recvTransport.closed) media.recvTransport.close();
-
-    const joiningHere = opts.joining?.socketId === media.socketId;
-    const sameUserElsewhere = !joiningHere && opts.joining?.userId === uid;
-    const real = io.sockets.sockets.get(media.socketId);
-    if (real) {
-      real.leave(`voice:${channelId}`);
-      if (real.data.voiceChannelId === channelId) real.data.voiceChannelId = undefined;
-      if (sameUserElsewhere) real.emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
-      else if (!joiningHere) real.emit('voice:rejoin', { channelId });
-    } else {
-      io.in(media.socketId).socketsLeave(`voice:${channelId}`);
-      shimHandlerTables.delete(media.socketId);
-      dropShim(media.socketId);
-      if (sameUserElsewhere) io.to(media.socketId).emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
-      else if (!joiningHere) io.to(media.socketId).emit('voice:rejoin', { channelId });
-    }
+    step(`closing the media of ${uid}`, () => {
+      for (const producer of media.producers.values()) producer.close();
+      if (media.sendTransport && !media.sendTransport.closed) media.sendTransport.close();
+      if (media.recvTransport && !media.recvTransport.closed) media.recvTransport.close();
+    });
+    step(`releasing the socket of ${uid}`, () => {
+      const joiningHere = opts.joining?.socketId === media.socketId;
+      const sameUserElsewhere = !joiningHere && opts.joining?.userId === uid;
+      // Names the session that ended, by its send transport
+      const rejoin = { channelId, ...(media.sendTransport && { transportId: media.sendTransport.id }) };
+      const real = io.sockets.sockets.get(media.socketId);
+      if (real) {
+        real.leave(`voice:${channelId}`);
+        if (real.data.voiceChannelId === channelId) real.data.voiceChannelId = undefined;
+        if (sameUserElsewhere) real.emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
+        else if (!joiningHere) real.emit('voice:rejoin', rejoin);
+      } else {
+        shimHandlerTables.delete(media.socketId);
+        dropShim(media.socketId);
+        io.in(media.socketId).socketsLeave(`voice:${channelId}`);
+        if (sameUserElsewhere) io.to(media.socketId).emit('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId });
+        else if (!joiningHere) io.to(media.socketId).emit('voice:rejoin', rejoin);
+      }
+    });
   }
-  releaseRouter(channelId);
+  step('releasing the Router', () => releaseRouter(channelId));
+  // Every channel map entry is made with its space (voice:join); one without
+  // it cannot be replayed (the payload names the space)
+  if (serverId) replayLostChannelToLocalViewers(io, channelId, serverId);
+  else console.warn(`[Voice] Lost channel ${channelId} had no space recorded here; nothing replayed to this node's viewers`);
 }
 
 let ownershipCheckInFlight = false;
@@ -1884,8 +1954,13 @@ let ownershipCheckInFlight = false;
 export async function checkChannelOwnership(
   io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
 ): Promise<void> {
-  if (ownershipCheckInFlight || voiceChannelUsers.size === 0) return;
-  const channels = [...voiceChannelUsers.keys()].map((channelId) => ({ channelId, issue: writeIssue(channelId) }));
+  if (ownershipCheckInFlight) return;
+  // Only channels that hold a session (a join that failed at its Router or
+  // its transports leaves an empty map behind)
+  const channels = [...voiceChannelUsers]
+    .filter(([, users]) => users.size > 0)
+    .map(([channelId]) => ({ channelId, issue: writeIssue(channelId) }));
+  if (channels.length === 0) return;
   ownershipCheckInFlight = true;
   let owners: Array<string | null>;
   try {
@@ -2197,14 +2272,11 @@ export function leaveCurrentVoiceChannel(
   }
 
   // Mirror leave to Redis; the departure below carries the write's version.
-  // A refusal sends no departure (the reap that took the channel announced
-  // it, or nothing of this session was announced), and ends the channel's
-  // other sessions here when it proves the loss.
+  // A refusal sends the departure only under the one rule (departAfterWrite:
+  // for a session no reap can have seen), and ends the channel's other
+  // sessions here when it proves the loss.
   const leaveWrite = mirrorVoiceLeave(channelId, userId, channelEmpty);
-  leaveWrite.then(
-    (outcome) => { if (!outcome.written) onWriteRefused(io, channelId, leaveIssue, outcome.owner); },
-    mirrorFailed,
-  );
+  onOwnerWriteAnswer(leaveWrite, (owner) => onWriteRefused(io, channelId, leaveIssue, owner));
   const leaveWritten = occupancyVersionWithin(leaveWrite, { channelId, readOwnerOnFailure: true });
 
   socket.leave(`voice:${channelId}`);
@@ -2229,41 +2301,100 @@ export function leaveCurrentVoiceChannel(
   // a client already holding a newer session of this participant ignores it.
   // It goes out once the write answered, with its occupancy version, or
   // without one at the latest OCCUPANCY_VERSION_WAIT_MS after the write was
-  // issued while no peer can have seen this node dead (otherwise it waits for
-  // the write: occupancyVersionWithin). Only the channel's later OCCUPANCY
-  // events wait behind it (their
-  // writes are issued after this one, and each waits for its own); the
-  // channel's state, speaking and screen-share events go out at once and can
-  // precede it (the screen-share stop above does).
-  const epoch = userMedia?.e2eEpoch;
+  // issued while this node's heartbeat is provably fresh (otherwise it waits
+  // for the write: occupancyVersionWithin). Only the channel's later
+  // OCCUPANCY events wait behind it (their writes are issued after this one,
+  // and each waits for its own); the channel's state, speaking and
+  // screen-share events go out at once and can precede it (the screen-share
+  // stop above does). Whether it goes out at all is the one rule
+  // (departAfterWrite), and it goes out once (announceDeparture).
   void leaveWritten.then((left) => {
-    // A failed leave whose owner key, read after it, no longer names this
-    // node is the loss itself: no departure, the channel's other sessions here
-    // end. One whose key could not be read sends nothing either. The leave
-    // that EMPTIED the channel is the exception for an absent key: its own
-    // script deletes the key, so an absent key is what that leave leaves
-    // behind when it landed and only its reply was lost, and its departure
-    // goes out, without a version (a key naming another node is still the
-    // loss: no departure, and nothing to end, the channel's map being gone).
-    // Known limit: when that leave landed, its reply was lost, and a join
-    // through ANOTHER node claimed the then unowned channel before this read,
-    // the read names that node and the departure is dropped although no reap
-    // ever announced it: the row stays on viewers until that user's next
-    // event or their next snapshot. Sending it there without a version could
-    // remove the row of that user when they are already back in the channel
-    // through that node (an unversioned departure applies whatever a client
-    // holds).
-    const ownDelete = left.kind === 'notOwned' && left.owner === null && channelEmpty;
-    if (left.kind === 'notOwned' && !ownDelete) onWriteRefused(io, channelId, leaveIssue, left.owner);
-    if (left.kind === 'refused' || (left.kind === 'notOwned' && !ownDelete) || left.kind === 'unconfirmed') return;
-    const occupancyVersion = left.kind === 'written' ? left.version : undefined;
-    io.to(`channel:${channelId}`).emit('voice:user_left', {
-      channelId,
-      userId,
-      ...(epoch && { epoch }),
-      ...(occupancyVersion !== undefined && { occupancyVersion }),
-    });
+    // A failed leave whose owner key, read after it, names another node, or
+    // none while the channel was mirrored, is the loss: the channel's other
+    // sessions here end. The leave that emptied the channel ends nothing
+    // there (its map is gone: an absent key is that leave's own delete or a
+    // peer's reap, and nobody is in the channel in Redis either way).
+    if (left.kind === 'notOwned') onWriteRefused(io, channelId, leaveIssue, left.owner);
+    departAfterWrite(io, channelId, userId, userMedia, left.kind === 'refused'
+      ? { refused: true }
+      : { refused: false, ...(left.kind === 'written' && left.version !== undefined && { version: left.version }) });
   }).catch((err: unknown) => console.warn(`[Voice] Announcing the departure of ${userId} from ${channelId} failed:`, describeCaughtError(err)));
+}
+
+/** Sessions whose arrival this node announced before their join's write was
+ *  confirmed (out without a version), and whose join has not been confirmed
+ *  written since: no reap can have found their row. Set as the arrival goes
+ *  out, cleared when the join's write answers written (voice:join). */
+const unconfirmedArrivals = new WeakSet<UserMediaState>();
+
+/**
+ * THE RULE FOR A SESSION'S DEPARTURE: it goes out unless a reap certainly
+ * announced it. A reap certainly announced it only when BOTH hold: the
+ * session's write was REFUSED by the fence (the script ran and wrote
+ * nothing: definite), AND the session's join had been confirmed written
+ * (its row was in Redis for the reap to find). In every other outcome it
+ * goes out, once, with the version its write gave, without one otherwise:
+ * - written: with its version;
+ * - unanswered at the bound, or failed, while the heartbeat is fresh; failed
+ *   whatever the owner key read after it says, or with that read failed too:
+ *   without a version (a failed write's outcome is unknown: when it landed
+ *   and the channel then changed hands, no reap ever saw that row);
+ * - refused, for a session in unconfirmedArrivals: without a version;
+ * - refused, for a session whose join was confirmed written: none.
+ * A refused join is its session's write refused (voice:join applies this
+ * rule to it before the channel ends here); the end of a lost channel
+ * itself announces nothing (abandonLostChannel). Not covered: a session in
+ * unconfirmedArrivals whose channel an earlier check or refusal ended here,
+ * and whose join then FAILS rather than being refused: its undo leave does
+ * not run (the session ended already), so no answer of it reaches this rule.
+ *
+ * What it costs: a departure without a version applies whatever a client
+ * holds, so it removes the row of that same user when they are already back
+ * in the channel through another node (a plaintext channel only: a secure
+ * one is protected by the epoch the departure carries); the other choice
+ * leaves on every viewer a row nobody will ever remove. A duplicate of a
+ * reap's departure is harmless for the same reason.
+ */
+function departAfterWrite(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  userId: string,
+  media: UserMediaState | undefined,
+  write: { refused: true } | { refused: false; version?: number },
+): void {
+  if (write.refused && !(media && unconfirmedArrivals.has(media))) return;
+  announceDeparture(io, channelId, userId, media, write.refused ? undefined : write.version);
+}
+
+/** Sessions whose departure this node has announced: each goes out once,
+ *  whichever comes first, its leave's answer or its join's refusal (both
+ *  owe it for a session in unconfirmedArrivals). */
+const departuresAnnounced = new WeakSet<UserMediaState>();
+
+/**
+ * Announce one session's departure to the channel's visibility room (every
+ * node), with the E2E epoch it announced when it announced one and the
+ * occupancy version when there is one; at most once per session (a leave
+ * that names no session of this node announces as before).
+ */
+function announceDeparture(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  userId: string,
+  media: UserMediaState | undefined,
+  occupancyVersion?: number,
+): void {
+  if (media) {
+    if (departuresAnnounced.has(media)) return;
+    departuresAnnounced.add(media);
+  }
+  const epoch = media?.e2eEpoch;
+  io.to(`channel:${channelId}`).emit('voice:user_left', {
+    channelId,
+    userId,
+    ...(epoch && { epoch }),
+    ...(occupancyVersion !== undefined && { occupancyVersion }),
+  });
 }
 
 /**
@@ -2473,9 +2604,22 @@ export async function getVoiceStateForServers(serverIds: string[]): Promise<Voic
   });
   if (matching.length === 0) return [];
 
-  // Every channel's occupants, then every channel's version, in one
-  // transaction: a list holds what its version says (utils/voiceMirror.ts)
-  const usersPipeline = redis.multi();
+  return readVoiceChannelSnapshots(matching);
+}
+
+/**
+ * Read the occupancy of the given channels: ONE MULTI with every channel's
+ * occupants and then every channel's version, in one transaction (a list
+ * holds what its version says: utils/voiceMirror.ts), and each channel's
+ * rows built from it. A channel whose occupants do not read back as a hash is
+ * left out; one with no occupant left (none stored, or none parsable) only
+ * unless `keepEmpty`.
+ */
+async function readVoiceChannelSnapshots(
+  matching: ReadonlyArray<{ channelId: string; serverId: string }>,
+  opts: { keepEmpty?: boolean } = {},
+): Promise<VoiceChannelSnapshot[]> {
+  const usersPipeline = getRedis().multi();
   for (const { channelId } of matching) {
     usersPipeline.hGetAll(`voice:channel:users:${channelId}`);
   }
@@ -2530,7 +2674,7 @@ export async function getVoiceStateForServers(serverIds: string[]): Promise<Voic
     // userIds must come from the states we could actually parse — a skipped
     // entry would otherwise be replayed with no state at all.
     const userIds = [...userStates.keys()];
-    if (userIds.length === 0) continue;
+    if (userIds.length === 0 && !opts.keepEmpty) continue;
     result.push({
       channelId: matching[i].channelId,
       serverId: matching[i].serverId,
@@ -2591,49 +2735,16 @@ export async function replayVoiceState(
 
   // Single user-info query across all visible voice channels, and ONE Redis
   // round trip for every channel's sharer (this runs on the connect hot path)
-  const allVoiceUserIds = [...new Set(voiceStates.flatMap((v) => v.userIds))];
   const sharePipeline = getRedis().multi();
   for (const { channelId } of voiceStates) sharePipeline.get(`voice:screen:${channelId}`);
-  const [userInfos, sharersRaw] = await Promise.all([
-    prisma.user.findMany({
-      where: { id: { in: allVoiceUserIds } },
-      select: { id: true, username: true, displayName: true, avatarUrl: true },
-    }),
+  const [userLists, sharersRaw] = await Promise.all([
+    voiceUserListsOf(voiceStates),
     sharePipeline.exec(),
   ]);
-  const userInfoById = new Map(userInfos.map((u) => [u.id, u]));
 
-  for (const [i, { channelId, serverId, userIds, userStates, occupancyVersion }] of voiceStates.entries()) {
-    const voiceUsers = userIds
-      .map((uid) => userInfoById.get(uid))
-      .filter((u): u is NonNullable<typeof u> => !!u)
-      .map((u) => {
-        const state = userStates.get(u.id);
-        return {
-          ...u,
-          selfMute: state?.selfMute ?? false,
-          selfDeaf: state?.selfDeaf ?? false,
-          serverMuted: state?.serverMuted ?? false,
-          serverDeafened: state?.serverDeafened ?? false,
-          speaking: false,
-          // Same conditional-spread shape the voice:join replay uses —
-          // this list has to be indistinguishable from that one, because
-          // a secure-voice client feeds BOTH to onParticipantJoined and
-          // an entry missing these is excluded from keying for the rest
-          // of the call (spec §21).
-          ...(state?.e2eDeviceId && { deviceId: state.e2eDeviceId }),
-          ...(state?.e2eEpoch && { epoch: state.e2eEpoch }),
-        };
-      });
-    // The version the occupants were read at: a join or a leave this list
-    // predates carries a higher one, and the client keeps it over the list
-    target.emit('voice:channel_users', {
-      channelId,
-      serverId,
-      users: voiceUsers,
-      ...(opts.source && { source: opts.source }),
-      ...(occupancyVersion !== undefined && { occupancyVersion }),
-    });
+  for (const [i, snapshot] of voiceStates.entries()) {
+    const { channelId } = snapshot;
+    target.emit('voice:channel_users', channelUsersPayload(snapshot, userLists[i], opts.source));
 
     // Send screen share state if someone is sharing in this channel (the
     // pipeline's reply type is opaque; a sharer is a non-empty user id)
@@ -2642,4 +2753,85 @@ export async function replayVoiceState(
       target.emit('voice:screen_share:state', { channelId, sharingUserId });
     }
   }
+}
+
+/**
+ * The users of each snapshot as voice:channel_users carries them, from ONE
+ * user-info query for all of them (none when no snapshot names anyone). A
+ * user whose account row is gone is left out.
+ */
+async function voiceUserListsOf(voiceStates: readonly VoiceChannelSnapshot[]): Promise<VoiceUser[][]> {
+  const allVoiceUserIds = [...new Set(voiceStates.flatMap((v) => v.userIds))];
+  const userInfos = allVoiceUserIds.length === 0 ? [] : await prisma.user.findMany({
+    where: { id: { in: allVoiceUserIds } },
+    select: { id: true, username: true, displayName: true, avatarUrl: true },
+  });
+  const userInfoById = new Map(userInfos.map((u) => [u.id, u]));
+  return voiceStates.map(({ userIds, userStates }) => userIds
+    .map((uid) => userInfoById.get(uid))
+    .filter((u): u is NonNullable<typeof u> => !!u)
+    .map((u) => {
+      const state = userStates.get(u.id);
+      return {
+        ...u,
+        selfMute: state?.selfMute ?? false,
+        selfDeaf: state?.selfDeaf ?? false,
+        serverMuted: state?.serverMuted ?? false,
+        serverDeafened: state?.serverDeafened ?? false,
+        speaking: false,
+        // Same conditional-spread shape the voice:join replay uses —
+        // this list has to be indistinguishable from that one, because
+        // a secure-voice client feeds BOTH to onParticipantJoined and
+        // an entry missing these is excluded from keying for the rest
+        // of the call (spec §21).
+        ...(state?.e2eDeviceId && { deviceId: state.e2eDeviceId }),
+        ...(state?.e2eEpoch && { epoch: state.e2eEpoch }),
+      };
+    }));
+}
+
+/** One snapshot as voice:channel_users: with the version its occupants were
+ *  read at (a join or a leave this list predates carries a higher one, and
+ *  the client keeps it over the list), and `source` when given. */
+function channelUsersPayload(
+  snapshot: VoiceChannelSnapshot,
+  users: VoiceUser[],
+  source?: 'connect',
+): Parameters<ServerToClientEvents['voice:channel_users']>[0] {
+  return {
+    channelId: snapshot.channelId,
+    serverId: snapshot.serverId,
+    users,
+    ...(source && { source }),
+    ...(snapshot.occupancyVersion !== undefined && { occupancyVersion: snapshot.occupancyVersion }),
+  };
+}
+
+/**
+ * After this node ended its sessions of a lost channel (abandonLostChannel):
+ * send the channel's occupancy as Redis holds it now to THIS node's sockets
+ * of `channel:{id}` only (`io.local`), as a snapshot (`source: 'connect'`,
+ * with the version read). The departures of the reap that took the channel
+ * were published through Redis, and pub/sub keeps nothing for a subscriber
+ * that is away: this node's own viewers may have missed them, and this node
+ * announces no departure a reap could see. A client merges a versioned list
+ * with the newer events it holds, and ignores a connect snapshot for the
+ * channel it is in itself (the evicted members, joining again, do). A
+ * channel with nobody left is sent as an empty list with its version.
+ * Nothing is sent to other nodes' sockets: a viewer there missed the reap's
+ * departures only if its own node was cut off from Redis too. A READ only
+ * (one MULTI, then one user-info query): it writes nothing and announces no
+ * departure. Best effort: a failure is logged and sends nothing.
+ */
+function replayLostChannelToLocalViewers(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+  channelId: string,
+  serverId: string,
+): void {
+  void (async () => {
+    const [snapshot] = await readVoiceChannelSnapshots([{ channelId, serverId }], { keepEmpty: true });
+    if (!snapshot) return;
+    const [users] = await voiceUserListsOf([snapshot]);
+    io.local.to(`channel:${channelId}`).emit('voice:channel_users', channelUsersPayload(snapshot, users, 'connect'));
+  })().catch((err: unknown) => console.warn(`[Voice] Replaying lost channel ${channelId} to this node's viewers failed; nothing sent:`, describeCaughtError(err)));
 }

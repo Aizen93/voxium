@@ -3,6 +3,7 @@ import type { ClientToServerEvents, ServerToClientEvents } from '@voxium/shared'
 import { getRedis, getRedisPubSub, getRedisConfigSub, NODE_ID, isNodeAlive } from '../utils/redis';
 import { reapChannelMirror, announceReapedDepartures, ownerKey, OWNER_CLAIM_TTL_S } from '../utils/voiceMirror';
 import type { VoiceSocket } from './voiceHandler';
+import { describeCaughtError } from '../utils/loggableError';
 
 type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
@@ -161,7 +162,7 @@ export async function resolveOrClaimChannelOwner(
     });
     if (takeover.reaped) {
       console.warn(`[VoiceRelay] Took over channel ${channelId} from dead node ${existing}`);
-      endPriorSessions?.();
+      endPriorSessionsSafely(channelId, endPriorSessions);
       // The claim is won whatever the announcement does
       try {
         announceReapedDepartures(io, channelId, takeover.occupants.filter(({ userId }) => !holdsSessionHere(userId)));
@@ -182,11 +183,21 @@ export async function resolveOrClaimChannelOwner(
   const endPriorSessions = priorSessionsHere?.();
   const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNER_CLAIM_TTL_S });
   if (claimed === 'OK') {
-    endPriorSessions?.();
+    endPriorSessionsSafely(channelId, endPriorSessions);
     return NODE_ID();
   }
   // Lost the race — someone else claimed between GET and SET NX.
   return (await redis.get(key)) ?? NODE_ID();
+}
+
+/** End this node's earlier sessions of a channel it just claimed: the claim
+ *  is won whatever that does (a failure is logged by its message). */
+function endPriorSessionsSafely(channelId: string, end: (() => void) | undefined): void {
+  try {
+    end?.();
+  } catch (err) {
+    console.warn(`[VoiceRelay] Ending this node's earlier sessions of channel ${channelId} failed:`, describeCaughtError(err));
+  }
 }
 
 // ─── Relay transport ─────────────────────────────────────────────────────────

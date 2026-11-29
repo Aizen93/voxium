@@ -193,6 +193,27 @@ describe('voiceRelay — resolveOrClaimChannelOwner', () => {
       expect(end).not.toHaveBeenCalled();
     });
 
+    it('a claim is won whatever ending the earlier sessions does: a throw is logged by its message, and a takeover still announces', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const failing = () => () => { throw new Error('adapter closed'); };
+      mockRedis.get.mockResolvedValueOnce(null);
+      mockRedis.set.mockResolvedValueOnce('OK');
+      expect(await resolveOrClaimChannelOwner(io as never, 'ch-1', noSessionHere, failing)).toBe('node-A');
+
+      mockRedis.get.mockResolvedValueOnce('node-B');
+      mockIsNodeAlive.mockResolvedValueOnce(false);
+      mockReapMirror.mockImplementationOnce(async (_ch: string, _expected: string, _owner: string, beforeIssue?: () => void) => {
+        beforeIssue?.();
+        return { reaped: true, occupants: [{ userId: 'u-1' }] };
+      });
+      expect(await resolveOrClaimChannelOwner(io as never, 'ch-1', noSessionHere, failing)).toBe('node-A');
+      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-1', userId: 'u-1' });
+
+      const line = '[VoiceRelay] Ending this node\'s earlier sessions of channel ch-1 failed:';
+      expect(warnSpy.mock.calls.filter((c) => c[0] === line)).toEqual([[line, 'adapter closed'], [line, 'adapter closed']]);
+      warnSpy.mockRestore();
+    });
+
     it('this node owning the channel, or a live peer, claims nothing and reads nothing', async () => {
       const prior = vi.fn();
       mockRedis.get.mockResolvedValueOnce('node-A');

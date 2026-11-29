@@ -434,6 +434,18 @@ describe('voiceMirror — reapChannelMirror', () => {
     expect(outcome).toEqual({ reaped: true, occupants: [{ userId: 'u-1', version: VERSION }, { userId: 'u-late', version: VERSION }] });
   });
 
+  it('runs `beforeIssue` once, after the users are read and right before the script is issued', async () => {
+    const order: string[] = [];
+    mockRedis.hGetAll.mockImplementationOnce(async () => { order.push('hGetAll'); return {}; });
+    mockRedis.eval.mockImplementationOnce(async () => { order.push('eval'); return [1, VERSION, []]; });
+    const beforeIssue = vi.fn(() => { order.push('beforeIssue'); });
+
+    await reapChannelMirror('ch-1', 'gone-node', 'node-A', beforeIssue);
+
+    expect(beforeIssue).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['hGetAll', 'beforeIssue', 'eval']);
+  });
+
   it('a takeover names the new owner', async () => {
     mockRedis.hGetAll.mockResolvedValue({});
     mockRedis.eval.mockResolvedValueOnce([1, VERSION, []]);
