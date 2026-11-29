@@ -1846,7 +1846,9 @@
     "callAbortPeerMustUpdate": "Chamada encerrada: o aplicativo de {{name}} não consegue fazer chamadas seguras. Peça para atualizar o Voxium.",
     "callAbortPeerNotE2E": "Chamada encerrada: {{name}} ainda não configurou a criptografia, então não é possível estabelecer uma chamada segura.",
     "callAbortSignalingFailed": "Chamada encerrada: falha ao estabelecer a chamada segura. Tente novamente.",
-    "callNotReady": "Ainda não é possível iniciar uma chamada segura — a criptografia ainda está sendo configurada neste dispositivo. Tente novamente em instantes."
+    "callNotReady": "Ainda não é possível iniciar uma chamada segura — a criptografia ainda está sendo configurada neste dispositivo. Tente novamente em instantes.",
+    "callConnectFailed": "Não foi possível estabelecer a chamada: os dois dispositivos não conseguiram estabelecer uma conexão direta.",
+    "callConnectionLost": "A chamada perdeu a conexão. Encerre a chamada e inicie-a novamente."
   },
   "people": {
     "title": "Pessoas",
