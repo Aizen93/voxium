@@ -21,7 +21,15 @@
  *    again past the heartbeat TTL and confirmed, and the member on node-2
  *    receives the channel granted in that window (skip with
  *    SKIP_STALE_HEARTBEAT_TEST=1 — it waits out the 30s heartbeat TTL)
- * 9. Owner-node crash: dead owner's channel taken over by the surviving node
+ * 9. A lapsed owner: node-1 stopped (SIGSTOP) with its heartbeat gone; node-2
+ *    takes its voice channel over through a join, and node-1, continued, has
+ *    its late writes refused (a member's leave received while stopped among
+ *    them: every viewer hears that member leave once, the channel's version
+ *    stays node-2's), announces nothing and asks its sessions to join again,
+ *    which they do through node-2; a viewer on node-1 shows exactly the
+ *    people in the call (Linux only: elsewhere it is skipped, with one line
+ *    saying why)
+ * 10. Owner-node crash: dead owner's channel taken over by the surviving node
  *    (skip with SKIP_CRASH_TEST=1 — it waits out the 30s heartbeat TTL)
  *
  * Usage:
@@ -53,6 +61,9 @@ import path from 'path';
 import { createClient as createRedisClient } from 'redis';
 import { Device } from 'mediasoup-client';
 import { Chrome111 } from 'mediasoup-client/handlers/Chrome111';
+// The desktop client's own occupancy rule, to read a viewer's list as the app does
+import { admitOccupancyEvent, forgetOccupancyVersions, mergeOccupancySnapshot, occupancyVersionOrNone } from '../apps/desktop/src/stores/voiceOccupancy';
+import type { VoiceUser } from '../packages/shared/src/types';
 import type {
   RtpCapabilities,
   IceParameters,
@@ -290,6 +301,8 @@ function cleanup(): Promise<void> {
       } catch (err) {
         console.warn('Test space cleanup failed:', errorText(err));
       }
+      // A stopped node-1 keeps a SIGTERM pending: it is continued first
+      continueNode1();
       const running = [node1, node2];
       node1 = null;
       node2 = null;
@@ -633,7 +646,8 @@ class VoiceClient {
     this.socket = await connectSocket(this.ws, this.token);
     for (const name of [
       'voice:user_joined', 'voice:user_left', 'voice:state_update', 'voice:speaking',
-      'voice:screen_share:start', 'voice:screen_share:stop', 'voice:error',
+      'voice:screen_share:start', 'voice:screen_share:stop', 'voice:error', 'voice:rejoin',
+      'voice:channel_users',
     ]) {
       this.socket.on(name, (data: any) => this.events.push({ name, data }));
     }
@@ -754,6 +768,28 @@ class VoiceClient {
         resolve(resp ?? { ok: false, error: 'empty ack' });
       });
     });
+  }
+
+  /** Join again on the same socket, as the app does on voice:rejoin: the old
+   *  media goes, a new join, new transports, a new producer. */
+  async rejoin(channelId: string): Promise<void> {
+    this.stopMedia();
+    this.framesFrom.clear();
+    this.socket.off('voice:new_consumer');
+    await this.join(channelId);
+    await this.setupMedia();
+    await this.produceAudio();
+  }
+
+  private stopMedia(): void {
+    if (this.audioInterval) clearInterval(this.audioInterval);
+    this.audioInterval = null;
+    for (const sink of this.sinks) { try { sink.stop(); } catch { /* */ } }
+    this.sinks = [];
+    try { this.sendTransport?.close(); } catch { /* */ }
+    try { this.recvTransport?.close(); } catch { /* */ }
+    this.sendTransport = null;
+    this.recvTransport = null;
   }
 
   close(leave = true): void {
@@ -896,6 +932,237 @@ async function testServerVoiceCrossNode(redis: any, token1: string, token2: stri
   } finally {
     alice.close(false);
     bob.close(false);
+    await sleep(500);
+  }
+}
+
+/** Why the lapsed-owner scenario cannot run here, or null when it can: it
+ *  stops node-1 with SIGSTOP, which only POSIX has; Linux is where it is run. */
+const LAPSE_TEST_SKIP_REASON = process.platform === 'linux'
+  ? null
+  : `it stops node-1 with SIGSTOP and SIGCONT, which ${process.platform} does not deliver`;
+
+/** Set while node-1 is stopped (SIGSTOP), so every exit path continues it
+ *  before it is killed: a stopped process keeps a SIGTERM pending. */
+let node1Stopped = false;
+
+function continueNode1(): void {
+  if (!node1Stopped) return;
+  node1Stopped = false;
+  if (!isRunning(node1) || !node1.pid) return;
+  try {
+    process.kill(node1.pid, 'SIGCONT');
+  } catch (err) {
+    console.warn('Could not continue node-1:', errorText(err));
+  }
+}
+
+/**
+ * The list a desktop client shows for `channelId` once it has applied, in
+ * the order they came, the arrivals, departures and lists `client`'s socket
+ * received, for a client that is not in the call itself: the client's own
+ * version rule (apps/desktop/src/stores/voiceOccupancy.ts) decides each
+ * versioned one, an unversioned one applies as it comes. User ids, sorted.
+ */
+function viewerListOf(client: VoiceClient, channelId: string): string[] {
+  forgetOccupancyVersions([channelId]);
+  let shown = new Map<string, VoiceUser>();
+  for (const { name, data } of client.events) {
+    if (data?.channelId !== channelId) continue;
+    const version = occupancyVersionOrNone(data.occupancyVersion);
+    if (name === 'voice:channel_users') {
+      const listed: VoiceUser[] = data.users ?? [];
+      const merged = version === undefined ? listed : mergeOccupancySnapshot(channelId, [...shown.values()], listed, version);
+      if (merged) shown = new Map(merged.map((user) => [user.id, user]));
+    } else if (name === 'voice:user_joined' && typeof data.user?.id === 'string') {
+      if (version === undefined || admitOccupancyEvent(channelId, data.user.id, version)) shown.set(data.user.id, data.user);
+    } else if (name === 'voice:user_left' && typeof data.userId === 'string') {
+      if (version === undefined || admitOccupancyEvent(channelId, data.userId, version)) shown.delete(data.userId);
+    }
+  }
+  return [...shown.keys()].sort();
+}
+
+/**
+ * The owner of a voice channel is alive but cut off (stopped), its heartbeat
+ * gone: node-2 takes the channel over through a join and announces the
+ * departures, and node-1, once it runs again, has its late writes refused
+ * (a member's leave it received while stopped among them), announces
+ * nothing, and asks each of its sessions to join again, which they do
+ * through node-2.
+ */
+async function testLapsedOwnerYieldsChannel(redis: any, token1: string, token2: string, token3: string, token4: string, serverId: string) {
+  console.log('\n── Test: A lapsed owner yields its voice channel (node-1 stopped) ──');
+
+  const channelId = await findOrCreateVoiceChannel(API1, token1, serverId);
+  const ownerKey = `voice:channel:node:${channelId}`;
+  const usersKey = `voice:channel:users:${channelId}`;
+  const versionKey = `voice:channel:version:${channelId}`;
+  for (const token of [token3, token4]) {
+    const invite = await axios.post(`${API1}/invites/servers/${serverId}`, {}, auth(token1));
+    await axios.post(`${API2}/invites/${invite.data.data.code}/join`, {}, auth(token));
+  }
+
+  const alice = new VoiceClient('alice@node1', WS1, token1, API1);
+  const bob = new VoiceClient('bob@node2', WS2, token2, API2);
+  const carol = new VoiceClient('carol@node2', WS2, token3, API2);
+  // A fourth member in the call through node-1, who leaves while node-1 is
+  // stopped; and a socket of the same account on node-1 that only watches
+  // the channel (never in the call)
+  const dave = new VoiceClient('dave@node1', WS1, token4, API1);
+  const viewer = new VoiceClient('viewer@node1', WS1, token4, API1);
+  await alice.connect();
+  await bob.connect();
+  await carol.connect();
+  await dave.connect();
+  await viewer.connect();
+  try {
+    await alice.join(channelId);
+    await alice.setupMedia();
+    await alice.produceAudio();
+    await bob.join(channelId);
+    await bob.setupMedia();
+    await bob.produceAudio();
+    await dave.join(channelId);
+    await sleep(3000);
+    assert((await redis.get(ownerKey)) === 'node-1', 'LAPSE: node-1 owns the channel, bob relayed from node-2');
+    assert((bob.framesFrom.get(alice.userId) ?? 0) > 0 && (alice.framesFrom.get(bob.userId) ?? 0) > 0,
+      'LAPSE: audio flows both ways through node-1 before the lapse');
+    const preLapse = Number(await redis.get(versionKey));
+
+    const marks = { alice: alice.events.length, bob: bob.events.length, carol: carol.events.length, viewer: viewer.events.length };
+    const node1Mark = (nodeOutput['node-1'] ?? '').length;
+    const node2Mark = (nodeOutput['node-2'] ?? '').length;
+
+    // node-1 stops: alive, but it reaches nothing, and its heartbeat goes
+    // (deleted here rather than waited out). Its clients' sockets stay open:
+    // the whole stop is far below the ping limit.
+    console.log('    Stopping node-1 (SIGSTOP)...');
+    process.kill(node1!.pid!, 'SIGSTOP');
+    node1Stopped = true;
+    try {
+      await redis.del('node:alive:node-1');
+      // Late writes: bob's mute is relayed to node-1, and dave's leave is
+      // sent to it; it receives both once it runs again
+      bob.socket.emit('voice:mute', true);
+      dave.socket.emit('voice:leave');
+      await sleep(500);
+      // carol joins through node-2, which takes the channel over
+      await carol.join(channelId);
+    } finally {
+      continueNode1();
+    }
+    console.log('    node-1 continued (SIGCONT)');
+
+    // The takeover (or node-2's reaper, when its tick came first)
+    const out2 = (nodeOutput['node-2'] ?? '').slice(node2Mark);
+    assert(out2.includes(`Took over channel ${channelId} from dead node node-1`) || out2.includes(`Reaped voice channel ${channelId} owned by dead node node-1`),
+      'LAPSE: node-2 reaped the stopped owner\'s channel');
+    assert(portsInRange(candidatePorts(carol.transportInfo!.sendTransport), NODE2_PORTS),
+      'LAPSE: the new joiner\'s transports live on node-2');
+
+    // node-1 learns it lost the channel: each of its sessions is asked to join again
+    const aliceAsked = await alice.waitFor('voice:rejoin', (d) => d?.channelId === channelId, 15000);
+    const bobAsked = await bob.waitFor('voice:rejoin', (d) => d?.channelId === channelId, 15000);
+    assert(aliceAsked && bobAsked, 'LAPSE: node-1 asks each of its sessions (local and relayed) to join again', `alice=${aliceAsked} bob=${bobAsked}`);
+    const out1 = (nodeOutput['node-1'] ?? '').slice(node1Mark);
+    assert(out1.includes(`[Voice] Channel ${channelId} is no longer this node's`),
+      'LAPSE: node-1 logs the channel it lost');
+    // Let anything node-1 could still send arrive before counting
+    await sleep(3000);
+
+    // What the late leave shows. If the fence were missing, node-1's leave
+    // script would run on node-2's state: dave's row is gone already (the
+    // reap took it), but the script would still give the channel a new
+    // version and node-1 would announce dave's departure with it, so each
+    // viewer would hear dave leave TWICE and Redis would hold node-1's
+    // version, above node-2's last; and nothing would tell node-1 at once
+    // that it lost the channel (its ownership check does, within 5 s). The
+    // first assertion below checks the late leave did run through node-1's
+    // leave path (an ownership check that ended the channel first would make
+    // the leave a no-op, and this scenario would then test nothing of it).
+    // What this scenario CANNOT show: a stopped process keeps its
+    // connections, so Redis delivers to node-1 everything published while it
+    // was stopped. The node-1 viewer's list is therefore right with or
+    // without node-1's replay of the lost channel (the reap's departures
+    // reach node-1's sockets anyway), and the lost-reply cases (a leave
+    // whose reply is lost, a refresh that waited out an outage) never occur
+    // here; the unit suites hold those.
+    assert(out1.includes(`[Voice] Removing user ${dave.userId} from channel ${channelId}`),
+      'LAPSE: node-1 ran dave\'s late leave through its leave path');
+    const departuresSeenBy = (c: VoiceClient, mark: number) => c.events.slice(mark)
+      .filter((e) => e.name === 'voice:user_left' && e.data?.channelId === channelId);
+    const carolSaw = departuresSeenBy(carol, marks.carol);
+    for (const [who, id] of [['alice', alice.userId], ['bob', bob.userId]] as const) {
+      const of = carolSaw.filter((e) => e.data.userId === id);
+      assert(of.length === 1 && Number.isSafeInteger(of[0].data.occupancyVersion) && of[0].data.occupancyVersion > preLapse,
+        `LAPSE: a viewer hears ${who} leave exactly once, with a version above every one node-1 gave`, JSON.stringify(of.map((e) => e.data)));
+    }
+    const reapVersion: number | undefined = carolSaw[0]?.data?.occupancyVersion;
+    for (const [who, c, mark] of [['carol@node2', carol, marks.carol], ['bob@node2', bob, marks.bob], ['alice@node1', alice, marks.alice], ['viewer@node1', viewer, marks.viewer]] as const) {
+      const of = departuresSeenBy(c, mark).filter((e) => e.data.userId === dave.userId);
+      assert(of.length === 1 && of[0].data.occupancyVersion === reapVersion,
+        `LAPSE: ${who} hears dave leave exactly once, with the reap's version (the late leave announces nothing)`, JSON.stringify(of.map((e) => e.data)));
+    }
+    for (const [who, c, mark] of [['alice', alice, marks.alice], ['bob', bob, marks.bob]] as const) {
+      assert(c.events.slice(mark).every((e) => e.name !== 'voice:error'),
+        `LAPSE: node-1 sends ${who} no error`, JSON.stringify(c.events.slice(mark).filter((e) => e.name === 'voice:error')));
+    }
+
+    // Redis holds node-2's rows only (this holds with or without the fence:
+    // the reap took every row node-1 could still touch)
+    assert((await redis.get(ownerKey)) === 'node-2', 'LAPSE: node-2 owns the channel', `owner=${await redis.get(ownerKey)}`);
+    const users = Object.keys(await redis.hGetAll(usersKey));
+    assert(users.length === 1 && users[0] === carol.userId, 'LAPSE: the channel\'s users in Redis are node-2\'s only', `users=${users.join(',')}`);
+    // The channel's version is the one node-2's last write gave (carol's join)
+    const carolJoined = carol.events.slice(marks.carol)
+      .find((e) => e.name === 'voice:user_joined' && e.data?.channelId === channelId && e.data?.user?.id === carol.userId);
+    const versionNow = Number(await redis.get(versionKey));
+    assert(Number.isSafeInteger(carolJoined?.data?.occupancyVersion) && versionNow === carolJoined!.data.occupancyVersion,
+      'LAPSE: the channel\'s version in Redis is node-2\'s, not a later one of node-1', `redis=${versionNow} carol's join=${carolJoined?.data?.occupancyVersion}`);
+    // node-1's viewer shows exactly the people in the call
+    const shownAfterLoss = viewerListOf(viewer, channelId);
+    assert(JSON.stringify(shownAfterLoss) === JSON.stringify([...users].sort()),
+      'LAPSE: node-1\'s viewer shows exactly the people in the call once node-1 lost the channel', `shown=${shownAfterLoss.join(',')} call=${users.join(',')}`);
+    let heartbeatBack = false;
+    for (let i = 0; i < 30 && !heartbeatBack; i++) {
+      heartbeatBack = (await redis.get('node:alive:node-1')) !== null;
+      if (!heartbeatBack) await sleep(500);
+    }
+    assert(heartbeatBack, 'LAPSE: node-1\'s heartbeat is back');
+
+    // Everybody joins again, through node-2
+    await alice.rejoin(channelId);
+    await bob.rejoin(channelId);
+    await carol.setupMedia();
+    await carol.produceAudio();
+    assert(portsInRange(candidatePorts(alice.transportInfo!.sendTransport), NODE2_PORTS)
+      && portsInRange(candidatePorts(bob.transportInfo!.sendTransport), NODE2_PORTS),
+      'LAPSE: the sessions that joined again have their transports on node-2');
+    await sleep(3000);
+    const flows = [[alice, bob], [alice, carol], [bob, alice], [bob, carol], [carol, alice], [carol, bob]]
+      .map(([to, from]) => `${to.label}<-${from.label}:${to.framesFrom.get(from.userId) ?? 0}`);
+    assert(flows.every((f) => Number(f.split(':')[1]) > 0), 'LAPSE: audio flows among all three through node-2', flows.join(' '));
+    const arrivals = carol.events.slice(marks.carol)
+      .filter((e) => e.name === 'voice:user_joined' && e.data?.channelId === channelId && [alice.userId, bob.userId].includes(e.data?.user?.id));
+    assert(arrivals.length === 2 && reapVersion !== undefined && arrivals.every((e) => e.data.occupancyVersion > reapVersion),
+      'LAPSE: their arrivals carry versions above the reap\'s', `reap=${reapVersion} arrivals=${arrivals.map((e) => e.data.occupancyVersion).join(',')}`);
+    // The reap's three (alice, bob, dave)
+    assert(departuresSeenBy(carol, marks.carol).length === 3, 'LAPSE: joining again announces no further departure');
+    const inCall = Object.keys(await redis.hGetAll(usersKey)).sort();
+    const shownAtEnd = viewerListOf(viewer, channelId);
+    assert(JSON.stringify(inCall) === JSON.stringify([alice.userId, bob.userId, carol.userId].sort())
+      && JSON.stringify(shownAtEnd) === JSON.stringify(inCall),
+      'LAPSE: node-1\'s viewer shows exactly the people in the call once they joined again', `shown=${shownAtEnd.join(',')} call=${inCall.join(',')}`);
+  } finally {
+    continueNode1();
+    alice.close();
+    bob.close();
+    carol.close();
+    dave.close();
+    viewer.close(false);
+    // The channel empties, its owner key with it, before the next test
+    for (let i = 0; i < 20 && (await redis.get(ownerKey)) !== null; i++) await sleep(500);
     await sleep(500);
   }
 }
@@ -1382,9 +1649,16 @@ async function main() {
   // Step 3: Register/login test users
   let user1Token: string;
   let user2Token: string;
+  // A third and a fourth member, for the lapsed-owner scenario only
+  let user3Token: string | null = null;
+  let user4Token: string | null = null;
   try {
     user1Token = await registerUser(API1, 'multinode_test1');
     user2Token = await registerUser(API2, 'multinode_test2');
+    if (!LAPSE_TEST_SKIP_REASON) {
+      user3Token = await registerUser(API2, 'multinode_test3');
+      user4Token = await registerUser(API1, 'multinode_test4');
+    }
     console.log('Test users ready\n');
   } catch (err: any) {
     console.error('Failed to create test users:', err.response?.data || err.message);
@@ -1461,6 +1735,17 @@ async function main() {
         await testVisibilityFollowUpAfterStaleHeartbeat(redis, user1Token, user2Token, serverId);
       } catch (err: any) {
         assert(false, 'Visibility follow-up after a stale heartbeat test', errorText(err));
+      }
+    }
+
+    if (LAPSE_TEST_SKIP_REASON || !user3Token || !user4Token) {
+      console.log(`\n── Skipping the lapsed-owner test: ${LAPSE_TEST_SKIP_REASON ?? 'its third and fourth users could not be made'} ──`);
+    } else {
+      try {
+        await testLapsedOwnerYieldsChannel(redis, user1Token, user2Token, user3Token, user4Token, serverId);
+      } catch (err: any) {
+        continueNode1();
+        assert(false, 'Lapsed owner test', errorText(err));
       }
     }
 
