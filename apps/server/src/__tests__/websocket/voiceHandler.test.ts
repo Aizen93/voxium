@@ -195,7 +195,7 @@ vi.mock('../../utils/serverLimits', () => ({
 import { handleVoiceEvents, leaveCurrentVoiceChannel, clearVoiceState, reapOrphanedRemoteParticipants, dispatchVoiceEvent, handleWorkerDeath, getVoiceDiagnostics, cleanupChannelVoice, cleanupServerVoice, evictUserFromChannelVoice, getVoiceStateForServers, replayVoiceState, VOICE_SESSION_TAKEN_OVER } from '../../websocket/voiceHandler';
 import { VOICE_SPEAK_REFUSED_MESSAGE } from '@voxium/shared';
 import { MultiErrorReply, SimpleError } from 'redis';
-import { OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_WAIT_MS, occupancyVersionKey, occupancyVersionScriptArgs } from '../../utils/voiceMirror';
+import { OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_WAIT_MS, occupancyVersionKey, occupancyVersionScriptArgs, REAP_SCRIPT, reapScriptArgs } from '../../utils/voiceMirror';
 import { prisma } from '../../utils/prisma';
 import { socketRateLimit } from '../../middleware/rateLimiter';
 import { isFeatureEnabled } from '../../utils/featureFlags';
@@ -646,20 +646,47 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:users:ch-own' ? { 'u-1': '{}' } : {}));
 
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-1', '{}']]);
+
     await clearVoiceState();
 
-    const chain = mockVoiceRedis.multi();
-    // Own channel reaped, including the participant's reverse-lookup key
-    expect(chain.del).toHaveBeenCalledWith('voice:channel:users:ch-own');
-    expect(chain.del).toHaveBeenCalledWith('voice:screen:ch-own');
-    expect(chain.del).toHaveBeenCalledWith('voice:user:u-1');
-    expect(chain.sRem).toHaveBeenCalledWith('voice:active', 'ch-own');
+    // Own channel reaped in one script, compared on THIS node's id, with the
+    // participant's reverse-lookup key declared
+    expect(mockVoiceRedis.eval).toHaveBeenCalledTimes(1);
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-own', 'test-node-1', null, ['u-1']));
     // Live peer's channel untouched
-    expect(chain.del).not.toHaveBeenCalledWith('voice:channel:users:ch-peer');
-    expect(chain.sRem).not.toHaveBeenCalledWith('voice:active', 'ch-peer');
+    const touched = mockVoiceRedis.eval.mock.calls.flatMap((call: unknown[]) => (call[1] as { keys: string[] }).keys);
+    expect(touched).not.toContain('voice:channel:users:ch-peer');
     // Persistent moderation keys never deleted
-    const allDeleted = [...chain.del.mock.calls, ...mockVoiceRedis.del.mock.calls].flat();
+    const allDeleted = [...touched, ...mockVoiceRedis.del.mock.calls.flat()];
     expect(allDeleted.some((k) => String(k).includes('voice:server_muted') || String(k).includes('voice:server_deafened'))).toBe(false);
+  });
+
+  it('an own channel is reaped only while its owner key still names this node: a key written meanwhile keeps the channel, and nothing is announced', async () => {
+    mockVoiceRedis.sMembers.mockResolvedValue(['ch-own']);
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:node:ch-own' ? 'test-node-1' : null));
+    mockVoiceRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
+    mockVoiceRedis.eval.mockResolvedValueOnce([0, 'peer-node']);
+
+    const io = createMockIO();
+    await clearVoiceState(io as any);
+
+    expect(mockVoiceRedis.eval.mock.calls[0][1].arguments[0]).toBe('test-node-1');
+    expect(io._emit).not.toHaveBeenCalled();
+  });
+
+  it('an orphaned owner key of this node is reaped compared on this node\'s id', async () => {
+    mockVoiceRedis.scanIterator.mockImplementation(async function* (opts: { MATCH?: string }) {
+      if (opts?.MATCH === 'voice:channel:node:*') yield ['voice:channel:node:ch-orphan'];
+    });
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:node:ch-orphan' ? 'test-node-1' : null));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, []]);
+
+    await clearVoiceState();
+
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-orphan', 'test-node-1', null, []));
   });
 
   it('reaps channels owned by DEAD nodes and emits voice:user_left for each ghost', async () => {
@@ -669,14 +696,14 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     vi.mocked(redisIsNodeAlive).mockResolvedValue(false);
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:users:ch-dead' ? { 'u-9': '{}' } : {}));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-9', '{}']]);
 
     const io = createMockIO();
     await clearVoiceState(io as any);
 
-    const chain = mockVoiceRedis.multi();
-    expect(chain.del).toHaveBeenCalledWith('voice:channel:users:ch-dead');
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-dead', 'gone-node', null, ['u-9']));
     expect(io.to).toHaveBeenCalledWith('channel:ch-dead');
-    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-9' });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-9', occupancyVersion: V2 });
   });
 
   it('the departure of a reaped ghost carries the epoch its mirror entry holds, and none when the entry holds no well-formed one', async () => {
@@ -684,26 +711,26 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     mockVoiceRedis.get.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:node:ch-dead-e2e' ? 'gone-node' : null));
     vi.mocked(redisIsNodeAlive).mockResolvedValue(false);
+    const entries = {
+      'u-e1': JSON.stringify({ selfMute: false, selfDeaf: false, e2eDeviceId: 'device-aaaa1111', e2eEpoch: 'epochAAAA0001' }),
+      'u-e2': JSON.stringify({ selfMute: false, selfDeaf: false, e2eEpoch: 'no' }),
+      'u-e3': 'not json',
+      'u-e4': 'null',
+    };
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
-      Promise.resolve(key === 'voice:channel:users:ch-dead-e2e'
-        ? {
-          'u-e1': JSON.stringify({ selfMute: false, selfDeaf: false, e2eDeviceId: 'device-aaaa1111', e2eEpoch: 'epochAAAA0001' }),
-          'u-e2': JSON.stringify({ selfMute: false, selfDeaf: false, e2eEpoch: 'no' }),
-          'u-e3': 'not json',
-          'u-e4': 'null',
-        }
-        : {}));
+      Promise.resolve(key === 'voice:channel:users:ch-dead-e2e' ? entries : {}));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, Object.entries(entries).flat()]);
 
     const io = createMockIO();
     await clearVoiceState(io as any);
 
-    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId: 'u-e1', epoch: 'epochAAAA0001' });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId: 'u-e1', epoch: 'epochAAAA0001', occupancyVersion: V2 });
     for (const userId of ['u-e2', 'u-e3', 'u-e4']) {
-      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId });
+      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId, occupancyVersion: V2 });
     }
-    // Every entry is reaped, whatever it holds
-    const chain = mockVoiceRedis.multi();
-    for (const userId of ['u-e1', 'u-e2', 'u-e3', 'u-e4']) expect(chain.del).toHaveBeenCalledWith(`voice:user:${userId}`);
+    // Every entry's reverse key is declared, whatever the entry holds
+    const keys = (mockVoiceRedis.eval.mock.calls[0][1] as { keys: string[] }).keys;
+    for (const userId of ['u-e1', 'u-e2', 'u-e3', 'u-e4']) expect(keys).toContain(`voice:user:${userId}`);
   });
 
   it('reaps orphaned voice:user keys pointing at channels no longer active', async () => {
@@ -737,6 +764,7 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
   it('is a no-op when there is nothing stale', async () => {
     await clearVoiceState();
     expect(mockVoiceRedis.del).not.toHaveBeenCalled();
+    expect(mockVoiceRedis.eval).not.toHaveBeenCalled();
     const chain = mockVoiceRedis.multi();
     expect(chain.exec).not.toHaveBeenCalled();
   });
@@ -3696,21 +3724,19 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-b1': '{}', 'u-b2': '{}' });
     // eslint-disable-next-line require-yield
     mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
-    const reap = versionedMulti([1, 1, 1, 1, 1, 1, 1, 1, V2]);
-    nextMultis(reap);
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-b1', '{}', 'u-b2', '{}']]);
     const io = createMockIO();
 
     await clearVoiceState(io as any);
 
-    expect(reap.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-boot')]);
-    expect(reap.commands.filter(([name]) => name === 'del').map(([, key]) => key)).not.toContain(occupancyVersionKey('ch-ov-boot'));
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-ov-boot', 'test-node-1', null, ['u-b1', 'u-b2']));
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b1', occupancyVersion: V2 });
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b2', occupancyVersion: V2 });
     mockVoiceRedis.get.mockResolvedValue(null);
     mockVoiceRedis.sMembers.mockResolvedValue([]);
   });
 
-  it('the boot cleanup: a reap whose version script alone failed announces its ghosts without a version, and the next channel is reaped', async () => {
+  it('the boot cleanup: a reap whose version was not written announces its ghosts without a version, and the next channel is reaped', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     mockVoiceRedis.sMembers.mockResolvedValueOnce(['ch-ov-boot-a', 'ch-ov-boot-b']).mockResolvedValue([]);
     mockVoiceRedis.get.mockImplementation((key: string) =>
@@ -3718,11 +3744,9 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-ba': '{}' }).mockResolvedValueOnce({ 'u-bb': '{}' });
     // eslint-disable-next-line require-yield
     mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
-    const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
-    nextMultis(
-      versionedMulti(new MultiErrorReply(replies, [replies.length - 1])),
-      versionedMulti([1, 1, 1, 1, 1, 1, 1, V2]),
-    );
+    mockVoiceRedis.eval
+      .mockResolvedValueOnce([1, 0, ['u-ba', '{}']])
+      .mockResolvedValueOnce([1, V2, ['u-bb', '{}']]);
     const io = createMockIO();
 
     try {
@@ -3736,7 +3760,7 @@ describe('voiceHandler — occupancy versions (#195)', () => {
       ['voice:user_left', { channelId: 'ch-ov-boot-a', userId: 'u-ba' }],
       ['voice:user_left', { channelId: 'ch-ov-boot-b', userId: 'u-bb', occupancyVersion: V2 }],
     ]);
-    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-ov-boot-a; the write stands, without a version:', 'Error');
+    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version not written for channel ch-ov-boot-a; the write stands, without a version');
     warn.mockRestore();
   });
 

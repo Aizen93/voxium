@@ -2,21 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Hoisted mocks ──────────────────────────────────────────────────────────
 
-/** One MULTI as the reap builds it: every command recorded in order, exec
- *  answering with the replies a test gives it. */
-function recordingMulti(replies: unknown[] | Error) {
-  const commands: Array<[string, ...unknown[]]> = [];
-  const chain: Record<string, unknown> = {};
-  for (const name of ['del', 'sRem', 'eval']) {
-    chain[name] = vi.fn((...args: unknown[]) => {
-      commands.push([name, ...args]);
-      return chain;
-    });
-  }
-  chain.exec = vi.fn(() => (replies instanceof Error ? Promise.reject(replies) : Promise.resolve(replies)));
-  return { chain, commands };
-}
-
 const { mockRedis } = vi.hoisted(() => ({
   mockRedis: {
     hGetAll: vi.fn(),
@@ -33,7 +18,8 @@ import { MultiErrorReply, SimpleError } from 'redis';
 import {
   OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_TTL_S, OCCUPANCY_VERSION_WAIT_MS,
   occupancyVersionKey, occupancyVersionScriptArgs, occupancyVersionOf, occupancyVersionWithin, occupancyWriteReplies,
-  reapVoiceChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures,
+  reapChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures,
+  NEXT_VERSION_LUA, REAP_SCRIPT, reapScriptArgs, OWNER_CLAIM_TTL_S, ownerKey,
 } from '../../utils/voiceMirror';
 
 const VERSION = 1_790_000_000_123_456;
@@ -208,97 +194,155 @@ describe('voiceMirror — occupancyWriteReplies', () => {
   });
 });
 
-// ─── Reaps ──────────────────────────────────────────────────────────────────
+// ─── Reaps and takeovers ────────────────────────────────────────────────────
+// One script reaps a channel, or takes it over, in the same step as the check
+// of its owner key. The mocked Redis cannot run Lua: the script's text is
+// pinned here, what it does on a real Redis is exercised by
+// scripts/test-multi-node.ts.
 
-describe('voiceMirror — a reap gives the channel its next version', () => {
-  it('runs the script LAST in the MULTI that deletes the state, and each occupant carries the version', async () => {
-    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}', 'u-2': JSON.stringify({ e2eEpoch: 'epochAAAA0001' }) });
-    const { chain, commands } = recordingMulti([1, 1, 1, 1, 1, 1, 1, 1, VERSION]);
-    mockRedis.multi.mockReturnValueOnce(chain);
+/** The highest KEYS[n] or ARGV[n] index a script names. */
+function highestIndex(script: string, name: 'KEYS' | 'ARGV'): number {
+  return Math.max(0, ...[...script.matchAll(new RegExp(`${name}\\[(\\d+)\\]`, 'g'))].map((m) => Number(m[1])));
+}
 
-    const occupants = await reapVoiceChannelMirror('ch-1');
-
-    expect(mockRedis.multi).toHaveBeenCalledTimes(1);
-    expect(chain.exec).toHaveBeenCalledTimes(1);
-    expect(commands[commands.length - 1]).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-1')]);
-    expect(commands.filter(([name]) => name === 'eval')).toHaveLength(1);
-    expect(occupants).toEqual([
-      { userId: 'u-1', version: VERSION },
-      { userId: 'u-2', epoch: 'epochAAAA0001', version: VERSION },
-    ]);
+describe('voiceMirror — the version rule every owner script inlines', () => {
+  it('takes Redis\'s own clock in microseconds, forced above the last value stored for the channel', () => {
+    expect(NEXT_VERSION_LUA).toContain("redis.call('TIME')");
+    expect(NEXT_VERSION_LUA).toContain('tonumber(now[1]) * 1000000 + tonumber(now[2])');
+    expect(NEXT_VERSION_LUA).toContain("tonumber(redis.call('GET', key))");
+    expect(NEXT_VERSION_LUA).toContain('if last and version <= last then version = last + 1 end');
   });
 
-  it('never deletes the version key, with or without the node key', async () => {
-    for (const opts of [undefined, { preserveNodeKey: true }]) {
-      mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
-      const { chain, commands } = recordingMulti([VERSION]);
-      mockRedis.multi.mockReturnValueOnce(chain);
+  it('stores whole decimal text with its expiry and returns a number (never through tostring)', () => {
+    expect(NEXT_VERSION_LUA).toContain("redis.call('SET', key, string.format('%.0f', version), 'EX', ttl)");
+    expect(NEXT_VERSION_LUA).toContain('return version');
+    expect(NEXT_VERSION_LUA).not.toContain('tostring');
+  });
+});
 
-      await reapVoiceChannelMirror('ch-1', opts);
-
-      const deleted = commands.filter(([name]) => name === 'del').map(([, key]) => key);
-      expect(deleted).toContain('voice:channel:users:ch-1');
-      expect(deleted).not.toContain(occupancyVersionKey('ch-1'));
+describe('voiceMirror — the reap script', () => {
+  it('checks the owner key before any write, an absent key reading as the empty string', () => {
+    const check = "local owner = redis.call('GET', KEYS[1])\nif (owner or '') ~= ARGV[1] then return {0, owner or ''} end";
+    expect(REAP_SCRIPT).toContain(check);
+    const at = REAP_SCRIPT.indexOf(check);
+    for (const write of ["redis.call('DEL'", "redis.call('SREM'", "redis.call('SET', KEYS[1]", 'pcall(nextVersion']) {
+      expect(REAP_SCRIPT.indexOf(write)).toBeGreaterThan(at);
     }
   });
 
-  it('occupants carry no version when the reply is not one', async () => {
-    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
-    const { chain } = recordingMulti([1, 'not a version']);
-    mockRedis.multi.mockReturnValueOnce(chain);
-
-    expect(await reapVoiceChannelMirror('ch-1')).toEqual([{ userId: 'u-1' }]);
+  it('reads the users hash inside the script and answers it with the version', () => {
+    expect(REAP_SCRIPT).toContain("local users = redis.call('HGETALL', KEYS[2])");
+    expect(REAP_SCRIPT.trim().endsWith('return {1, ok and version or 0, users}')).toBe(true);
   });
 
-  it('a failing reap still rejects, as before', async () => {
-    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
-    const { chain } = recordingMulti(new Error('EXECABORT'));
-    mockRedis.multi.mockReturnValueOnce(chain);
-
-    await expect(reapVoiceChannelMirror('ch-1')).rejects.toThrow('EXECABORT');
+  it('deletes the channel\'s state, and a reverse key only while it still names the channel', () => {
+    expect(REAP_SCRIPT).toContain("redis.call('DEL', KEYS[2], KEYS[3], KEYS[4], KEYS[5])");
+    expect(REAP_SCRIPT).toContain("redis.call('SREM', KEYS[6], ARGV[4])");
+    expect(REAP_SCRIPT).toContain("for i = 8, #KEYS do\n  if redis.call('GET', KEYS[i]) == ARGV[4] then redis.call('DEL', KEYS[i]) end\nend");
   });
 
-  it('a reap whose version script alone failed returns its occupants without a version, and each departure is announced once', async () => {
+  it('hands the owner key to the new owner with the claim expiry, or deletes it, and never the version key', () => {
+    expect(REAP_SCRIPT).toContain("if ARGV[2] ~= '' then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) else redis.call('DEL', KEYS[1]) end");
+    expect(REAP_SCRIPT).not.toMatch(/'DEL'[^\n]*KEYS\[7\]/);
+  });
+
+  it('gives the version through pcall, with the rule inlined (0 when its write is refused)', () => {
+    expect(REAP_SCRIPT.startsWith(NEXT_VERSION_LUA)).toBe(true);
+    expect(REAP_SCRIPT).toContain('local ok, version = pcall(nextVersion, KEYS[7], ARGV[5])');
+  });
+
+  it('the wrapper declares every key the script touches, in the script\'s order', () => {
+    const args = reapScriptArgs('ch-1', 'node-x', 'node-y', ['u-1', 'u-2']);
+    expect(args).toEqual({
+      keys: [
+        'voice:channel:node:ch-1', 'voice:channel:users:ch-1', 'voice:channel:server:ch-1', 'voice:screen:ch-1',
+        'voice:annotations:ch-1', 'voice:active', 'voice:channel:version:ch-1', 'voice:user:u-1', 'voice:user:u-2',
+      ],
+      arguments: ['node-x', 'node-y', '90', 'ch-1', '604800'],
+    });
+    expect(highestIndex(REAP_SCRIPT, 'ARGV')).toBe(args.arguments.length);
+    // KEYS[1..7] are named; the reverse keys from 8 on are read through #KEYS
+    expect(highestIndex(REAP_SCRIPT, 'KEYS')).toBe(7);
+    expect(reapScriptArgs('ch-1', null, null, []).arguments.slice(0, 2)).toEqual(['', '']);
+    expect(OWNER_CLAIM_TTL_S).toBe(90);
+    expect(ownerKey('ch-1')).toBe('voice:channel:node:ch-1');
+  });
+});
+
+describe('voiceMirror — reapChannelMirror', () => {
+  it('reads the users first for their reverse keys, runs ONE script, and each occupant the script read carries its version', async () => {
+    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}', 'u-2': '{}' });
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION, ['u-1', '{}', 'u-2', JSON.stringify({ e2eEpoch: 'epochAAAA0001' })]]);
+
+    const outcome = await reapChannelMirror('ch-1', 'gone-node');
+
+    expect(mockRedis.hGetAll).toHaveBeenCalledWith('voice:channel:users:ch-1');
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+    expect(mockRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-1', 'gone-node', null, ['u-1', 'u-2']));
+    expect(mockRedis.multi).not.toHaveBeenCalled();
+    expect(outcome).toEqual({
+      reaped: true,
+      occupants: [
+        { userId: 'u-1', version: VERSION },
+        { userId: 'u-2', epoch: 'epochAAAA0001', version: VERSION },
+      ],
+    });
+  });
+
+  it('what gets announced is what the script read, not the read before it', async () => {
+    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION, ['u-1', '{}', 'u-late', '{}']]);
+
+    const outcome = await reapChannelMirror('ch-1', null);
+
+    // u-late's reverse key was not read before the call, so not declared
+    expect(mockRedis.eval.mock.calls[0][1].keys).not.toContain('voice:user:u-late');
+    expect(outcome).toEqual({ reaped: true, occupants: [{ userId: 'u-1', version: VERSION }, { userId: 'u-late', version: VERSION }] });
+  });
+
+  it('a takeover names the new owner', async () => {
+    mockRedis.hGetAll.mockResolvedValue({});
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION, []]);
+    await reapChannelMirror('ch-1', 'gone-node', 'node-A');
+    expect(mockRedis.eval.mock.calls[0][1].arguments.slice(0, 3)).toEqual(['gone-node', 'node-A', '90']);
+  });
+
+  it('a refusal answers the owner the script found, none for an absent key', async () => {
+    mockRedis.hGetAll.mockResolvedValue({});
+    mockRedis.eval.mockResolvedValueOnce([0, 'node-B']).mockResolvedValueOnce([0, '']);
+    expect(await reapChannelMirror('ch-1', 'gone-node')).toEqual({ reaped: false, owner: 'node-B' });
+    expect(await reapChannelMirror('ch-1', 'gone-node')).toEqual({ reaped: false, owner: null });
+  });
+
+  it('a version of 0 (its write refused) leaves the occupants without one, with one warning', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}', 'u-2': JSON.stringify({ e2eEpoch: 'epochAAAA0001' }) });
-    // Five deletes and an SREM of the channel, two user deletes: counts of 1 before the script
-    const replies = [1, 1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
-    const { chain } = recordingMulti(multiError(replies, [replies.length - 1]));
-    mockRedis.multi.mockReturnValueOnce(chain);
+    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
+    mockRedis.eval.mockResolvedValueOnce([1, 0, ['u-1', JSON.stringify({ e2eEpoch: 'epochAAAA0001' })]]);
 
-    const occupants = await reapVoiceChannelMirror('ch-1');
+    const outcome = await reapChannelMirror('ch-1', 'gone-node');
 
-    expect(occupants).toEqual([{ userId: 'u-1' }, { userId: 'u-2', epoch: 'epochAAAA0001' }]);
-    expect(warn.mock.calls).toEqual([[SCRIPT_REFUSED_LINE, 'Error']]);
-    const io = createMockIO();
-    announceReapedDepartures(io as never, 'ch-1', occupants);
-    expect(io._emit.mock.calls).toEqual([
-      ['voice:user_left', { channelId: 'ch-1', userId: 'u-1' }],
-      ['voice:user_left', { channelId: 'ch-1', userId: 'u-2', epoch: 'epochAAAA0001' }],
-    ]);
+    expect(outcome).toEqual({ reaped: true, occupants: [{ userId: 'u-1', epoch: 'epochAAAA0001' }] });
+    expect(warn.mock.calls).toEqual([['[Voice] Occupancy version not written for channel ch-1; the write stands, without a version']]);
     warn.mockRestore();
   });
 
-  it('a reap whose MULTI failed at another command still rejects, as before', async () => {
-    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
-    const failure = multiError([1, new SimpleError('WRONGTYPE'), 1, 1, 1, 1, 1, VERSION], [1]);
-    const { chain } = recordingMulti(failure);
-    mockRedis.multi.mockReturnValueOnce(chain);
-
-    await expect(reapVoiceChannelMirror('ch-1')).rejects.toBe(failure);
+  it('a reply of another shape rejects, and so does a failing script', async () => {
+    mockRedis.hGetAll.mockResolvedValue({});
+    mockRedis.eval.mockResolvedValueOnce('OK');
+    await expect(reapChannelMirror('ch-1', null)).rejects.toThrow('unexpected reap reply for channel ch-1');
+    mockRedis.eval.mockRejectedValueOnce(new Error('connection lost'));
+    await expect(reapChannelMirror('ch-1', null)).rejects.toThrow('connection lost');
   });
 
-  it('the guarded reap of a dead owner bumps the version only when its CAS won', async () => {
-    mockRedis.eval.mockResolvedValueOnce(0);
-    expect(await reapDeadOwnerChannelMirror('ch-1', 'gone-node')).toBeNull();
-    expect(mockRedis.multi).not.toHaveBeenCalled();
-
-    mockRedis.eval.mockResolvedValueOnce(1);
+  it('the guarded reap compares on the owner observed, on its absence for none, and answers null when refused', async () => {
     mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
-    const { chain, commands } = recordingMulti([VERSION]);
-    mockRedis.multi.mockReturnValueOnce(chain);
-    expect(await reapDeadOwnerChannelMirror('ch-1', 'gone-node')).toEqual([{ userId: 'u-1', version: VERSION }]);
-    expect(commands[commands.length - 1][0]).toBe('eval');
+    mockRedis.eval.mockResolvedValueOnce([0, 'node-C']);
+    expect(await reapDeadOwnerChannelMirror('ch-1', 'gone-node')).toBeNull();
+
+    mockRedis.eval.mockResolvedValueOnce([1, VERSION, ['u-1', '{}']]);
+    expect(await reapDeadOwnerChannelMirror('ch-1', null)).toEqual([{ userId: 'u-1', version: VERSION }]);
+    // Absent expected, and the key deleted (no new owner)
+    expect(mockRedis.eval.mock.calls[1][1].arguments.slice(0, 2)).toEqual(['', '']);
   });
 });
 

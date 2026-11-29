@@ -11,7 +11,7 @@ import { RECV_TRANSPORT_MAX_BITRATE, SCREEN_SHARE_RECV_MAX_BITRATE } from '../me
 import { getEffectiveLimits } from '../utils/serverLimits';
 import { getRedis, NODE_ID, isNodeAlive, socketExistsInCluster, liveNodeCounts, liveClusterSocketIds } from '../utils/redis';
 import {
-  reapVoiceChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures,
+  reapDeadOwnerChannelMirror, announceReapedDepartures,
   OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs, occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
   occupancyWriteReplies,
 } from '../utils/voiceMirror';
@@ -24,9 +24,6 @@ import {
 } from './voiceRelay';
 import { hasChannelPermission, hasServerPermission, getHighestRolePosition } from '../utils/permissionCalculator';
 import { Permissions, E2E_DEVICE_ID_RE, E2E_CALL_EPOCH_RE, VOICE_KEY_ENVELOPE_MAX, VOICE_SPEAK_REFUSED_MESSAGE } from '@voxium/shared';
-
-// Re-exported for existing consumers (voiceCluster, tests)
-export { reapVoiceChannelMirror };
 
 /**
  * What a socket hears when a newer connection of the SAME user took over its
@@ -272,12 +269,10 @@ export async function clearVoiceState(
     const owner = await redis.get(`voice:channel:node:${channelId}`);
     const ownedByUs = owner === NODE_ID();
     if (!ownedByUs && owner && await isNodeAlive(owner)) continue; // live peer's channel — hands off
-    // Own channels reap unconditionally (our heartbeat is already up, so no
-    // peer can be taking them over); dead-owner channels use the CAS-guarded
-    // reap so a concurrent takeover by a peer is never wiped.
-    const occupants = ownedByUs
-      ? await reapVoiceChannelMirror(channelId)
-      : await reapDeadOwnerChannelMirror(channelId, owner);
+    // Every reap compares the owner key with what was read: this node's own
+    // id, a dead node's, or none. A peer that claimed or took the channel
+    // over since keeps it.
+    const occupants = await reapDeadOwnerChannelMirror(channelId, owner);
     if (occupants === null) continue; // ownership changed under us — hands off
     reapedChannels++;
     reapedUsers += occupants.length;
@@ -292,7 +287,7 @@ export async function clearVoiceState(
       if (activeSet.has(channelId)) continue;
       const owner = await redis.get(key);
       if (owner && owner !== NODE_ID() && await isNodeAlive(owner)) continue;
-      await reapDeadOwnerChannelMirror(channelId, owner === NODE_ID() ? null : owner);
+      await reapDeadOwnerChannelMirror(channelId, owner);
     }
   }
 

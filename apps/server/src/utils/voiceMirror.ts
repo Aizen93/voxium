@@ -158,49 +158,150 @@ function mirroredEpoch(json: string): string | undefined {
   }
 }
 
+// ─── Owner scripts ──────────────────────────────────────────────────────────
+// A channel's mirror is written by the node its owner key
+// (`voice:channel:node:{id}`) names, and every write that changes it goes
+// through one Lua script that checks that key first, in the same step as the
+// write. Every key a script touches is declared in KEYS. A script with no
+// shebang is used on purpose: on a Redis over its memory limit (noeviction)
+// Redis refuses a script's first write that needs memory, and lets every
+// write after the script's first one through, so the order of the writes in
+// each script decides what a full Redis does with it.
+
+/** The owner key of a voice channel: the node that holds its Router. */
+export function ownerKey(channelId: string): string {
+  return `voice:channel:node:${channelId}`;
+}
+
+/** How long a claim of an unowned channel, or a takeover, holds the owner key
+ *  before the claimer's first join makes it permanent. */
+export const OWNER_CLAIM_TTL_S = 90;
+
 /**
- * Delete one channel's entire Redis voice mirror (users hash, server/node
- * mapping, screen-share flag, active-set membership, and the participants'
- * reverse-lookup keys). Returns the occupants that were mirrored, each with the
- * epoch its entry holds, so callers can emit voice:user_left for each ghost.
- * The same MULTI gives the channel its next occupancy version, which each
- * occupant carries; the version key itself is kept.
- *
- * `preserveNodeKey` keeps `voice:channel:node:{id}` intact — used by the
- * dead-owner takeover, which has already CAS'd that key to itself and must not
- * delete its own fresh claim.
+ * The occupancy version rule as a Lua function each owner script inlines:
+ * Redis's clock in microseconds, forced above the last value stored for the
+ * channel, stored as whole decimal text (`%.0f`: `tostring` would print a
+ * clock-sized value in exponent form) with its expiry, and returned as a
+ * number.
+ */
+export const NEXT_VERSION_LUA = `local function nextVersion(key, ttl)
+  local now = redis.call('TIME')
+  local version = tonumber(now[1]) * 1000000 + tonumber(now[2])
+  local last = tonumber(redis.call('GET', key))
+  if last and version <= last then version = last + 1 end
+  redis.call('SET', key, string.format('%.0f', version), 'EX', ttl)
+  return version
+end`;
+
+/**
+ * Reap one channel's mirror, or take it over, in one step. KEYS: the owner
+ * key, the users hash, the space key, the screen-share key, the annotation
+ * scene, the active set, the version key, then the reverse keys
+ * (`voice:user:{id}`) of the users the caller read before the call. ARGV: the
+ * owner expected ('' for none), the new owner ('' deletes the key), the claim
+ * expiry, the channel id, the version expiry. Refused with `{0, owner}` when
+ * the owner key holds anything else; otherwise answers `{1, version, users}`,
+ * the users hash as it was read INSIDE the script (field, value pairs). A
+ * reverse key goes only while it still names this channel. The version is
+ * given through pcall: 0 when its write was refused.
+ */
+export const REAP_SCRIPT = `${NEXT_VERSION_LUA}
+local owner = redis.call('GET', KEYS[1])
+if (owner or '') ~= ARGV[1] then return {0, owner or ''} end
+local users = redis.call('HGETALL', KEYS[2])
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
+redis.call('SREM', KEYS[6], ARGV[4])
+for i = 8, #KEYS do
+  if redis.call('GET', KEYS[i]) == ARGV[4] then redis.call('DEL', KEYS[i]) end
+end
+if ARGV[2] ~= '' then redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) else redis.call('DEL', KEYS[1]) end
+local ok, version = pcall(nextVersion, KEYS[7], ARGV[5])
+return {1, ok and version or 0, users}`;
+
+/** The KEYS and ARGV of REAP_SCRIPT, in the script's order. */
+export function reapScriptArgs(
+  channelId: string,
+  expectedOwner: string | null,
+  newOwner: string | null,
+  userIds: readonly string[],
+): { keys: string[]; arguments: string[] } {
+  return {
+    keys: [
+      ownerKey(channelId),
+      `voice:channel:users:${channelId}`,
+      `voice:channel:server:${channelId}`,
+      `voice:screen:${channelId}`,
+      annotationKey(channelId),
+      'voice:active',
+      occupancyVersionKey(channelId),
+      ...userIds.map((userId) => `voice:user:${userId}`),
+    ],
+    arguments: [expectedOwner ?? '', newOwner ?? '', String(OWNER_CLAIM_TTL_S), channelId, String(OCCUPANCY_VERSION_TTL_S)],
+  };
+}
+
+/** An owner script's refusal: `{0, owner}`, the owner key's holder as the
+ *  script read it (null for none). Anything else is not a refusal. */
+function refusalOwner(reply: unknown): { owner: string | null } | null {
+  if (!Array.isArray(reply) || reply.length !== 2 || reply[0] !== 0 || typeof reply[1] !== 'string') return null;
+  return { owner: reply[1] === '' ? null : reply[1] };
+}
+
+/** The version an owner script answered: a version, or none for its 0 (the
+ *  version's write was refused: one warning) or anything else. */
+function scriptVersion(reply: unknown, channelId: string): number | undefined {
+  if (reply === 0) {
+    console.warn(`[Voice] Occupancy version not written for channel ${channelId}; the write stands, without a version`);
+    return undefined;
+  }
+  return occupancyVersionOf(reply);
+}
+
+/** What a reap or a takeover did: the occupants it removed (each carrying
+ *  the reap's version when it has one), or the owner it found instead. */
+export type ReapOutcome =
+  | { reaped: true; occupants: ReapedVoiceOccupant[] }
+  | { reaped: false; owner: string | null };
+
+/**
+ * Reap one channel's mirror (users hash, space and screen-share keys, the
+ * annotation scene, active-set membership, the participants' reverse keys)
+ * when its owner key still holds `expectedOwner` (null: when it holds none),
+ * and give the key to `newOwner` with the claim expiry (a takeover) or delete
+ * it (a reap), all in one script that also gives the channel its next
+ * occupancy version. The users hash is read once before, for the reverse keys
+ * the script declares, and again inside the script: what the script read is
+ * what the caller announces. A user who joined between the two reads keeps a
+ * reverse key naming the channel until their next join or leave.
  *
  * Leaf module: used by voiceHandler (boot cleanup), voiceCluster (dead-node
- * reaper), and voiceRelay (dead-owner takeover) without import cycles.
- * Each of them announces what it reaped through announceReapedDepartures.
+ * reaper), and voiceRelay (dead-owner takeover) without import cycles. Each
+ * of them announces what it reaped through announceReapedDepartures.
  */
-export async function reapVoiceChannelMirror(
+export async function reapChannelMirror(
   channelId: string,
-  opts?: { preserveNodeKey?: boolean },
-): Promise<ReapedVoiceOccupant[]> {
+  expectedOwner: string | null,
+  newOwner: string | null = null,
+): Promise<ReapOutcome> {
   const redis = getRedis();
-  const users = await redis.hGetAll(`voice:channel:users:${channelId}`);
-  const occupants = Object.entries(users ?? {}).map(([userId, json]): ReapedVoiceOccupant => {
+  const before = await redis.hGetAll(`voice:channel:users:${channelId}`);
+  const reply: unknown = await redis.eval(REAP_SCRIPT, reapScriptArgs(channelId, expectedOwner, newOwner, Object.keys(before ?? {})));
+  const refused = refusalOwner(reply);
+  if (refused) return { reaped: false, owner: refused.owner };
+  if (!Array.isArray(reply) || reply.length !== 3 || reply[0] !== 1 || !Array.isArray(reply[2])) {
+    throw new Error(`unexpected reap reply for channel ${channelId}`);
+  }
+  const version = scriptVersion(reply[1], channelId);
+  const pairs = reply[2] as unknown[];
+  const occupants: ReapedVoiceOccupant[] = [];
+  for (let i = 0; i + 1 < pairs.length; i += 2) {
+    const userId = pairs[i];
+    const json = pairs[i + 1];
+    if (typeof userId !== 'string' || typeof json !== 'string') continue;
     const epoch = mirroredEpoch(json);
-    return epoch ? { userId, epoch } : { userId };
-  });
-  const userIds = occupants.map((occupant) => occupant.userId);
-  const pipeline = redis.multi()
-    .del(`voice:channel:users:${channelId}`)
-    .del(`voice:channel:server:${channelId}`)
-    .del(`voice:screen:${channelId}`)
-    .del(annotationKey(channelId))
-    .sRem('voice:active', channelId);
-  if (!opts?.preserveNodeKey) {
-    pipeline.del(`voice:channel:node:${channelId}`);
+    occupants.push({ userId, ...(epoch && { epoch }), ...(version !== undefined && { version }) });
   }
-  for (const uid of userIds) {
-    pipeline.del(`voice:user:${uid}`);
-  }
-  // Last, so its reply is the MULTI's last
-  pipeline.eval(OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs(channelId));
-  const version = versionOfWrite(await occupancyWriteReplies(pipeline.exec(), channelId));
-  return version === undefined ? occupants : occupants.map((occupant) => ({ ...occupant, version }));
+  return { reaped: true, occupants };
 }
 
 /**
@@ -227,11 +328,12 @@ export function announceReapedDepartures(
 }
 
 /**
- * Guarded reap for a channel whose owner was OBSERVED to be dead. Atomically
- * deletes `voice:channel:node:{id}` ONLY IF it still records that same dead
- * owner (Lua CAS) — if a peer took the channel over between our liveness check
- * and this call, the fresh owner's mirror is left untouched and `null` is
- * returned. Prevents the reaper from wiping a concurrent takeover.
+ * Guarded reap of a channel whose owner key was OBSERVED to hold
+ * `observedOwner` (a dead node, this node at its boot, or null for no owner):
+ * the mirror goes and the owner key is deleted ONLY IF the key still holds
+ * that value (absent, for null), compared in the same script. A channel a
+ * node claimed or took over between the observation and this call keeps its
+ * mirror, and null is returned.
  *
  * Returns the reaped occupants, or null when ownership changed under us.
  */
@@ -239,17 +341,6 @@ export async function reapDeadOwnerChannelMirror(
   channelId: string,
   observedOwner: string | null,
 ): Promise<ReapedVoiceOccupant[] | null> {
-  const redis = getRedis();
-  if (observedOwner) {
-    const won = await redis.eval(
-      `if redis.call('get', KEYS[1]) == ARGV[1] then
-         redis.call('del', KEYS[1])
-         return 1
-       end
-       return 0`,
-      { keys: [`voice:channel:node:${channelId}`], arguments: [observedOwner] },
-    ) as number;
-    if (won !== 1) return null; // a live node took over — hands off
-  }
-  return await reapVoiceChannelMirror(channelId);
+  const outcome = await reapChannelMirror(channelId, observedOwner);
+  return outcome.reaped ? outcome.occupants : null;
 }

@@ -1,7 +1,7 @@
 import type { Server as SocketServer } from 'socket.io';
 import type { ClientToServerEvents, ServerToClientEvents } from '@voxium/shared';
 import { getRedis, getRedisPubSub, getRedisConfigSub, NODE_ID, isNodeAlive } from '../utils/redis';
-import { reapVoiceChannelMirror, announceReapedDepartures } from '../utils/voiceMirror';
+import { reapChannelMirror, announceReapedDepartures, ownerKey, OWNER_CLAIM_TTL_S } from '../utils/voiceMirror';
 import type { VoiceSocket } from './voiceHandler';
 
 type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
@@ -25,7 +25,6 @@ type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
 const RELAY_CHANNEL_PREFIX = 'voice:relay:';
 const ACK_TIMEOUT_MS = 8_000;
-const OWNERSHIP_CLAIM_TTL_S = 90; // temporary — mirrorVoiceJoin persists it without TTL
 
 interface RemoteSession {
   userId: string;
@@ -132,44 +131,38 @@ export async function resolveOrClaimChannelOwner(
   holdsSessionHere: (userId: string) => boolean,
 ): Promise<string> {
   const redis = getRedis();
-  const key = `voice:channel:node:${channelId}`;
+  const key = ownerKey(channelId);
 
   const existing = await redis.get(key);
   if (existing === NODE_ID()) return existing;
   if (existing) {
     if (await isNodeAlive(existing)) return existing;
-    // Dead owner — take over ATOMICALLY: CAS the key to ourselves only if it
-    // still records the dead node. Two nodes racing this takeover would
-    // otherwise both claim and create split-brain Routers for the channel.
-    const takeover = await redis.eval(
-      `if redis.call('get', KEYS[1]) == ARGV[1] then
-         redis.call('set', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
-         return 1
-       end
-       return 0`,
-      { keys: [key], arguments: [existing, NODE_ID(), String(OWNERSHIP_CLAIM_TTL_S)] },
-    ) as number;
-    if (takeover === 1) {
+    // Dead owner — take over ATOMICALLY: one script gives the key to this
+    // node only if it still records the dead node, and reaps the dead node's
+    // mirror in the same step. Two nodes racing this takeover would otherwise
+    // both claim and create split-brain Routers for the channel, and a join
+    // of the winner could land between a claim and its reap.
+    const takeover = await reapChannelMirror(channelId, existing, NODE_ID());
+    if (takeover.reaped) {
       console.warn(`[VoiceRelay] Took over channel ${channelId} from dead node ${existing}`);
-      // Reap the dead node's stale mirror — preserving the node key we just claimed
-      const occupants = await reapVoiceChannelMirror(channelId, { preserveNodeKey: true });
       // The claim is won whatever the announcement does
       try {
-        announceReapedDepartures(io, channelId, occupants.filter(({ userId }) => !holdsSessionHere(userId)));
+        announceReapedDepartures(io, channelId, takeover.occupants.filter(({ userId }) => !holdsSessionHere(userId)));
       } catch (err) {
         console.warn(`[VoiceRelay] Announcing the departures from channel ${channelId} failed:`, err instanceof Error ? err.message : err);
       }
       return NODE_ID();
     }
-    // Lost the takeover race — use whatever the winner recorded.
-    return (await redis.get(key)) ?? NODE_ID();
+    // Lost the takeover race — use whatever the winner recorded. A key gone
+    // meanwhile is claimed like an unowned channel's.
+    if (takeover.owner) return takeover.owner;
   }
 
   // Unowned — atomic claim. NOTE: the claim happens before the join handler
   // validates membership/permission, so a rejected join leaves a short-lived
   // ownership tombstone; the TTL expires it and legitimate joins overwrite it
   // via mirrorVoiceJoin. Placement quirk, not a correctness issue.
-  const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNERSHIP_CLAIM_TTL_S });
+  const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNER_CLAIM_TTL_S });
   if (claimed === 'OK') return NODE_ID();
   // Lost the race — someone else claimed between GET and SET NX.
   return (await redis.get(key)) ?? NODE_ID();

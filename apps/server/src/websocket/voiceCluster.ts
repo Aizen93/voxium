@@ -143,8 +143,10 @@ export async function reapDeadNodeVoiceState(io: IO, run?: JobRun): Promise<void
     const owner = await redis.get(`voice:channel:node:${channelId}`);
     if (owner === NODE_ID()) continue;               // our own live channel
     if (owner && await isNodeAlive(owner)) continue; // healthy peer's channel
-    // Guarded reap (CAS on the recorded owner): if a peer took the channel
-    // over between our liveness check and now, its fresh mirror is untouched.
+    // Guarded reap, compared on the owner read (on its absence when none was
+    // recorded): a peer that claimed or took the channel over between our
+    // liveness check and now keeps its fresh mirror. The reaper only reaps:
+    // the channel is taken over by the next join through a live node.
     const occupants = await reapDeadOwnerChannelMirror(channelId, owner);
     if (occupants === null) continue; // ownership changed under us — hands off
     announceReapedDepartures(io, channelId, occupants);
