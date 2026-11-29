@@ -13,7 +13,7 @@ import { getRedis, NODE_ID, isNodeAlive, socketExistsInCluster, liveNodeCounts, 
 import {
   reapDeadOwnerChannelMirror, announceReapedDepartures,
   occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
-  writeJoinMirror, writeLeaveMirror, writeStateMirror, writeScreenMirror,
+  writeJoinMirror, writeLeaveMirror, writeStateMirror, writeScreenMirror, ownerKey,
   type OwnerWriteOutcome,
 } from '../utils/voiceMirror';
 import { describeCaughtError } from '../utils/loggableError';
@@ -1866,6 +1866,40 @@ export function abandonLostChannel(
     }
   }
   releaseRouter(channelId);
+}
+
+let ownershipCheckInFlight = false;
+
+/**
+ * Whether this node still owns each voice channel it serves: ONE `MGET` of
+ * their owner keys, whatever their number, and none while it serves no
+ * channel. A key naming another node, or naming none for a channel this node
+ * had mirrored when the read was issued, means the channel was reaped or
+ * taken over (this node's heartbeat lapsed): its sessions here end
+ * (abandonLostChannel). A key naming this node changes nothing, so a node
+ * whose heartbeat lapsed and whose channels nobody reaped keeps serving them.
+ * Never runs twice at once; a failed read is logged and skipped (the next
+ * call reads again). Run on an interval by voiceCluster.
+ */
+export async function checkChannelOwnership(
+  io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
+): Promise<void> {
+  if (ownershipCheckInFlight || voiceChannelUsers.size === 0) return;
+  const channels = [...voiceChannelUsers.keys()].map((channelId) => ({ channelId, issue: writeIssue(channelId) }));
+  ownershipCheckInFlight = true;
+  let owners: Array<string | null>;
+  try {
+    owners = await getRedis().mGet(channels.map(({ channelId }) => ownerKey(channelId)));
+  } catch (err) {
+    console.warn('[Voice] Channel ownership check failed (skipped until the next one):', describeCaughtError(err));
+    return;
+  } finally {
+    ownershipCheckInFlight = false;
+  }
+  channels.forEach(({ channelId, issue }, i) => {
+    const owner = owners[i] ?? null;
+    if (owner !== NODE_ID()) onWriteRefused(io, channelId, issue, owner);
+  });
 }
 
 /**

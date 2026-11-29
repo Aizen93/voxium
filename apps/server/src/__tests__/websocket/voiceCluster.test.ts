@@ -39,11 +39,12 @@ vi.mock('../../websocket/voiceHandler', () => ({
   cleanupChannelVoice: mockCleanupChannelVoice,
   evictUserFromChannelVoice: mockEvictUser,
   reapOrphanedRemoteParticipants: vi.fn().mockResolvedValue(undefined),
+  checkChannelOwnership: vi.fn().mockResolvedValue(undefined),
 }));
 
 import { initVoiceCluster, stopVoiceCluster, broadcastServerVoiceCleanup, broadcastChannelVoiceCleanup, broadcastVoiceEvictUser, reapDeadNodeVoiceState } from '../../websocket/voiceCluster';
-import { REAPER_INTERVAL_MS } from '../../websocket/voiceCluster';
-import { reapOrphanedRemoteParticipants } from '../../websocket/voiceHandler';
+import { REAPER_INTERVAL_MS, OWNERSHIP_CHECK_INTERVAL_MS } from '../../websocket/voiceCluster';
+import { reapOrphanedRemoteParticipants, checkChannelOwnership } from '../../websocket/voiceHandler';
 import { jobDefinition } from '../../utils/jobs';
 import { useFakeJobStore, restoreJobStore, type FakeJobStore } from '../helpers/jobStoreFake';
 
@@ -372,5 +373,45 @@ describe('voiceCluster — the reaper and the job registry', () => {
     await vi.advanceTimersByTimeAsync(REAPER_INTERVAL_MS * 5);
     expect(jobs.runs).toHaveLength(1);
     expect(jobs.runs[0].summary).toBeNull();
+  });
+});
+
+// Each node checks, on its own interval, that it still owns the channels it
+// serves (voiceHandler.checkChannelOwnership: one MGET, none when idle)
+describe('voiceCluster — the channel ownership check', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    stopVoiceCluster();
+    vi.useRealTimers();
+  });
+
+  it('runs every 5 s with the io, and stops with the cluster', async () => {
+    expect(OWNERSHIP_CHECK_INTERVAL_MS).toBe(5_000);
+    const io = createMockIO();
+    await initVoiceCluster(io as never);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS - 1);
+    expect(checkChannelOwnership).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(1);
+    expect(checkChannelOwnership).toHaveBeenCalledWith(io);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+
+    stopVoiceCluster();
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS * 3);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+  });
+
+  it('a check that throws is logged by its message, and the next one still runs', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(checkChannelOwnership).mockRejectedValueOnce(new Error('adapter closed'));
+    await initVoiceCluster(createMockIO() as never);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS * 2);
+    expect(warn).toHaveBeenCalledWith('[VoiceCluster] Channel ownership check failed:', 'adapter closed');
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
   });
 });
