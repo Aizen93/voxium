@@ -6,6 +6,10 @@ const { mockRedis, mockPublish, mockSubscribe, mockIsNodeAlive, mockCleanupServe
   mockRedis: {
     sMembers: vi.fn().mockResolvedValue([]),
     get: vi.fn().mockResolvedValue(null),
+    // What the real reap reaches, for the one test that runs it
+    eval: vi.fn(),
+    hGetAll: vi.fn(),
+    multi: vi.fn(),
   },
   mockPublish: vi.fn().mockResolvedValue(1),
   mockSubscribe: vi.fn().mockResolvedValue(undefined),
@@ -38,6 +42,7 @@ vi.mock('../../websocket/voiceHandler', () => ({
   reapOrphanedRemoteParticipants: vi.fn().mockResolvedValue(undefined),
 }));
 
+import { MultiErrorReply, SimpleError } from 'redis';
 import { initVoiceCluster, stopVoiceCluster, broadcastServerVoiceCleanup, broadcastChannelVoiceCleanup, broadcastVoiceEvictUser, reapDeadNodeVoiceState } from '../../websocket/voiceCluster';
 import { REAPER_INTERVAL_MS } from '../../websocket/voiceCluster';
 import { reapOrphanedRemoteParticipants } from '../../websocket/voiceHandler';
@@ -201,6 +206,61 @@ describe('voiceCluster — reapDeadNodeVoiceState', () => {
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-1' });
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-2', epoch: 'epochAAAA0001' });
     warnSpy.mockRestore();
+  });
+
+  it('every ghost of one reap leaves with that reap\'s occupancy version', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const version = 1_790_000_000_000_042;
+    mockRedis.sMembers.mockResolvedValue(['ch-dead']);
+    mockRedis.get.mockResolvedValue('gone-node');
+    mockIsNodeAlive.mockResolvedValue(false);
+    mockGuardedReap.mockResolvedValue([{ userId: 'u-1', version }, { userId: 'u-2', epoch: 'epochAAAA0001', version }]);
+
+    const io = createMockIO();
+    await reapDeadNodeVoiceState(io as never);
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-1', occupancyVersion: version });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-2', epoch: 'epochAAAA0001', occupancyVersion: version });
+    warnSpy.mockRestore();
+  });
+
+  it('a reap whose version script alone failed still announces its ghosts, once each without a version, and the tick goes on to the next channel', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const actual = await vi.importActual<typeof import('../../utils/voiceMirror')>('../../utils/voiceMirror');
+    mockGuardedReap.mockImplementation(actual.reapDeadOwnerChannelMirror);
+    const version = 1_790_000_000_000_077;
+    mockRedis.sMembers.mockResolvedValue(['ch-a', 'ch-b']);
+    mockRedis.get.mockResolvedValue('gone-node');
+    mockIsNodeAlive.mockResolvedValue(false);
+    mockRedis.eval.mockResolvedValue(1); // each CAS on the dead owner wins
+    mockRedis.hGetAll.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:users:ch-a' ? { 'u-a': '{}' } : { 'u-b': '{}' }));
+    /** One reap's MULTI: every command returns it, exec answers `answer`. */
+    const reapMulti = (answer: () => Promise<unknown[]>) => {
+      const chain: Record<string, unknown> = {};
+      for (const name of ['del', 'sRem', 'eval']) chain[name] = vi.fn(() => chain);
+      chain.exec = vi.fn(answer);
+      return chain;
+    };
+    // ch-a: the script's reply is the transaction's only error; ch-b: clean
+    const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
+    mockRedis.multi
+      .mockReturnValueOnce(reapMulti(() => Promise.reject(new MultiErrorReply(replies, [replies.length - 1]))))
+      .mockReturnValueOnce(reapMulti(() => Promise.resolve([1, 1, 1, 1, 1, 1, 1, version])));
+
+    const io = createMockIO();
+    try {
+      await reapDeadNodeVoiceState(io as never);
+    } finally {
+      mockGuardedReap.mockResolvedValue([]);
+    }
+
+    expect(io._emit.mock.calls).toEqual([
+      ['voice:user_left', { channelId: 'ch-a', userId: 'u-a' }],
+      ['voice:user_left', { channelId: 'ch-b', userId: 'u-b', occupancyVersion: version }],
+    ]);
+    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-a; the write stands, without a version:', 'Error');
+    warn.mockRestore();
   });
 
   it('backs off when a peer took the channel over mid-reap (guarded reap returns null)', async () => {

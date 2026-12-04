@@ -5,6 +5,7 @@ import { useFriendStore } from './friendStore';
 import { useSupportStore } from './supportStore';
 import { useAnnouncementStore } from './announcementStore';
 import { useVoiceStore } from './voiceStore';
+import { forgetOccupancyVersions } from './voiceOccupancy';
 import { useE2EStore } from './e2eStore';
 import { useAnnotationStore, resetAnnotationModuleState } from './annotationStore';
 import { useAnnotationLiveStore, resetAnnotationLiveModuleState } from './annotationLiveStore';
@@ -87,6 +88,8 @@ export function resetAccountStores(): void {
   resetMaskLayoutModuleState();
   // Explore requests still in flight belong to the account that is leaving
   resetDiscoveryModuleState();
+  // What the voice occupancy lists (emptied with the voice store) reflected
+  forgetOccupancyVersions();
   // The member lookup queue and its misses are the old account's servers',
   // and so is a directory page still in flight
   resetMemberLookupState();

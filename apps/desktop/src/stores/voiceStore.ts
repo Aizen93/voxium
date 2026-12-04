@@ -10,6 +10,7 @@ import { teardownComposite, prepareComposite, attachCompositeProducerHandles } f
 import { sourceKeyFromSettings } from '../utils/maskLayouts';
 import { createWhiteboardStream, WHITEBOARD_WIDTH, WHITEBOARD_HEIGHT } from '../utils/whiteboard';
 import { loadAnnotationPrefs } from '../utils/annotationPrefs';
+import { admitOccupancyEvent, forgetOccupancyVersions, mergeOccupancySnapshot, occupancyVersionOrNone } from './voiceOccupancy';
 
 // ─── Mask hooks (registered by annotationStore — a direct import would be a
 // module cycle: annotationStore already imports this store at eval time) ─────
@@ -275,17 +276,26 @@ interface VoiceState {
    *  same local teardown as leaveChannel, without voice:leave (the server
    *  already removed the session and its room). */
   handleVoiceChannelGone: () => void;
-  /** `source: 'connect'` is a snapshot replay (socket connect, server join): ignored for the channel this client is in. */
-  setChannelUsers: (channelId: string, users: VoiceUser[], serverId?: string, source?: 'connect') => void;
-  addUserToChannel: (channelId: string, user: VoiceUser, serverId?: string) => void;
+  /** `source: 'connect'` is a snapshot replay (socket connect, server join): ignored for the channel this client is in.
+   *  `occupancyVersion` (the server's): the list then merges with the events
+   *  newer than it (stores/voiceOccupancy.ts), and changes nothing when older
+   *  than the list. The secure-voice keying is handed, for the names in
+   *  `users`, the rows the list shows afterwards (nothing for a list
+   *  refused as older; a list without a version as received). */
+  setChannelUsers: (channelId: string, users: VoiceUser[], serverId?: string, source?: 'connect', occupancyVersion?: number) => void;
+  /** `occupancyVersion`: an arrival the list already reflects leaves the list as it is,
+   *  and is not handed to the secure-voice keying (an arrival without one is, as before). */
+  addUserToChannel: (channelId: string, user: VoiceUser, serverId?: string, occupancyVersion?: number) => void;
   /**
    * `voice:error` from the server. Scoped by `channelId` when the server sent
    * one: acted on only while that channel is the active one. Returns whether
    * it acted (the caller toasts the message only then).
    */
   handleVoiceError: (data: { message: string; channelId?: string }) => boolean;
-  /** Removes a participant's row; false when the departure was ignored (it named another E2E session than the listed one). */
-  removeUserFromChannel: (channelId: string, userId: string, epoch?: string) => boolean;
+  /** Removes a participant's row; false when the departure was ignored (it named another E2E session than the listed one).
+   *  `occupancyVersion`: a departure the list already reflects leaves the
+   *  list as it is and still answers true (the answer is the epoch rule's). */
+  removeUserFromChannel: (channelId: string, userId: string, epoch?: string, occupancyVersion?: number) => boolean;
   updateUserState: (channelId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted: boolean, serverDeafened: boolean) => void;
   handleForceMove: (targetChannelId: string) => void;
   serverMuteUser: (targetUserId: string, muted: boolean) => void;
@@ -2177,27 +2187,41 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
   // ── Channel user state (unchanged) ─────────────────────────────────────
 
-  setChannelUsers: (channelId: string, users: VoiceUser[], serverId?: string, source?: 'connect') => {
+  setChannelUsers: (channelId: string, users: VoiceUser[], serverId?: string, source?: 'connect', occupancyVersion?: number) => {
     debugLog('[Voice] setChannelUsers:', channelId, users.length, 'users', source ?? 'join');
     // A snapshot replay for the channel we are (re)joining ourselves: our own
     // voice:join answers with the fresh list (and voice:user_joined for us),
     // and the snapshot — read, then one DB round trip, then sent — can land
     // AFTER it, with our previous session and peers who left back in the
-    // list, and would re-key every one of them in a secure channel.
+    // list, and would re-key every one of them in a secure channel. (With
+    // versions the list alone would come out right; the keying below is
+    // handed a list as the occupants of our OWN join, which a snapshot read
+    // at another moment is not, so the snapshot stays ignored, and records
+    // no version.)
     if (source === 'connect' && channelId === get().activeChannelId) {
       debugLog('[Voice] setChannelUsers: snapshot for the active channel ignored (the re-join replays it)');
       return;
     }
-    set((state) => {
-      const newMap = new Map(state.channelUsers);
-      newMap.set(channelId, users);
+    // A versioned list merges with the events newer than it; an older one
+    // than the list reflects changes no row (null). Without a version: as before
+    const version = occupancyVersionOrNone(occupancyVersion);
+    const listed = version === undefined
+      ? users
+      : mergeOccupancySnapshot(channelId, get().channelUsers.get(channelId) ?? [], users, version);
+    if (listed === null) debugLog('[Voice] setChannelUsers: a list older than the one shown changes no row:', channelId);
+    const listChange = listed !== null;
+    const serverChange = !!serverId && get().channelServers.get(channelId) !== serverId;
+    if (listChange || serverChange) set((state) => {
       const serverFix = serverId && state.channelServers.get(channelId) !== serverId
         ? { channelServers: new Map(state.channelServers).set(channelId, serverId) }
         : {};
+      if (listed === null) return serverFix;
+      const newMap = new Map(state.channelUsers);
+      newMap.set(channelId, listed);
       // If the screen sharer is no longer in the channel, clear the stale reference
       const sharerGone = state.screenSharingUserId
         && channelId === state.activeChannelId
-        && !users.some((u) => u.id === state.screenSharingUserId);
+        && !listed.some((u) => u.id === state.screenSharingUserId);
       const screenFix = sharerGone
         ? { screenSharingUserId: null, remoteScreenStream: null } as const
         : {};
@@ -2206,18 +2230,37 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     // No peer creation needed — SFU handles media routing via consumers
 
     // Secure voice: the initial replay lists the occupants present at OUR
-    // join — vet each and seal our CURRENT key (no ratchet; spec §21).
-    if (activeSecureVoiceSession(channelId)) {
+    // join — vet each and seal our CURRENT key (no ratchet; spec §21). For the
+    // names the list carries, what the keying is handed is what the store now
+    // SHOWS:
+    // - a list refused as OLDER than the one shown hands over nothing: it is
+    //   not the list of our current join, which is never the older one and
+    //   is where the keying takes the occupants of our join from;
+    // - a name whose latest event is NEWER than the list is handed as that
+    //   event left them: nothing when they have left, their current row when
+    //   they are back (a repeat the keying ignores when that arrival was
+    //   handed to it). Never the list's own row for them: were it of a
+    //   session that has ended, the keying would replace the live one with
+    //   it. The owner node sends each row as it is when the list goes out,
+    //   and its own events after it, so it does not produce that order; the
+    //   rule does not rest on it;
+    // - a list without a version is handed over as received, as before.
+    // Where no version orders the facts the two can still part, as before
+    // versions: an arrival WITHOUT a version, then a list that does not name
+    // them, leaves the keying holding someone the list dropped.
+    if (listed !== null && activeSecureVoiceSession(channelId)) {
       const selfId = get().localUserId;
+      const shown = new Map(listed.map((u) => [u.id, u]));
+      const handed = users
+        .map((u) => shown.get(u.id))
+        .filter((u): u is VoiceUser => u !== undefined && u.id !== selfId);
       void import('../services/e2e/secureVoiceKeys').then((m) => {
-        for (const u of users) {
-          if (u.id !== selfId) m.onParticipantJoined(channelId, u, { initialReplay: true });
-        }
+        for (const u of handed) m.onParticipantJoined(channelId, u, { initialReplay: true });
       }).catch((err) => console.error('[SecureVoice] Initial participant keying failed:', err));
     }
   },
 
-  addUserToChannel: (channelId: string, user: VoiceUser, serverId?: string) => {
+  addUserToChannel: (channelId: string, user: VoiceUser, serverId?: string, occupancyVersion?: number) => {
     debugLog('[Voice] addUserToChannel:', channelId, user.displayName);
 
     const existing = get().channelUsers.get(channelId) || [];
@@ -2234,7 +2277,18 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     // keep showing the flags of the session that ended. It just never re-keys.
     const sameSession = !!listed && listed.deviceId === user.deviceId && listed.epoch === user.epoch;
 
-    set((state) => {
+    // An arrival the list already reflects (a snapshot read after it, or a
+    // later event about this user) leaves the row as it is, and is not handed
+    // to the keying below
+    const version = occupancyVersionOrNone(occupancyVersion);
+    const listChange = version === undefined || admitOccupancyEvent(channelId, user.id, version);
+    if (!listChange) debugLog('[Voice] addUserToChannel: an arrival the list already reflects changes no row:', channelId, user.id);
+    const serverChange = !!serverId && get().channelServers.get(channelId) !== serverId;
+    if (listChange || serverChange) set((state) => {
+      const serverFix = serverId && state.channelServers.get(channelId) !== serverId
+        ? { channelServers: new Map(state.channelServers).set(channelId, serverId) }
+        : {};
+      if (!listChange) return serverFix;
       const newMap = new Map(state.channelUsers);
       const current = newMap.get(channelId) || [];
       const idx = current.findIndex((u) => u.id === user.id);
@@ -2245,24 +2299,26 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       } else {
         newMap.set(channelId, [...current, user]);
       }
-      const serverFix = serverId && state.channelServers.get(channelId) !== serverId
-        ? { channelServers: new Map(state.channelServers).set(channelId, serverId) }
-        : {};
       return { channelUsers: newMap, ...serverFix };
     });
     // No peer creation needed — SFU creates consumers server-side
 
     // Secure voice: a genuine ARRIVAL ratchets our key forward so the joiner
     // never decrypts past audio (spec §21). Self echo is skipped, and so is a
-    // re-announcement of a session already keyed.
-    if (!sameSession && user.id !== get().localUserId && activeSecureVoiceSession(channelId)) {
+    // re-announcement of a session already keyed. So is an arrival the list
+    // refused by its version: it is no newer than what the list already
+    // reflects for this user, and the keying learns their current session
+    // from that later event or from the list of our own join; handed over, a
+    // late arrival of a session that has ended would replace the live one.
+    // An arrival without a version is handed over as before.
+    if (listChange && !sameSession && user.id !== get().localUserId && activeSecureVoiceSession(channelId)) {
       void import('../services/e2e/secureVoiceKeys')
         .then((m) => m.onParticipantJoined(channelId, user, { initialReplay: false }))
         .catch((err) => console.error('[SecureVoice] Arrival keying failed:', err));
     }
   },
 
-  removeUserFromChannel: (channelId: string, userId: string, epoch?: string) => {
+  removeUserFromChannel: (channelId: string, userId: string, epoch?: string, occupancyVersion?: number) => {
     debugLog('[Voice] removeUserFromChannel:', channelId, userId);
 
     // A departure naming the E2E epoch of another session than the one listed
@@ -2277,7 +2333,18 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       }
     }
 
-    set((state) => {
+    // A departure the list already reflects (a snapshot read after it, or a
+    // later event about this user, who may be back) leaves the row, and the
+    // screen-share reference that follows the row, as they are. The keying
+    // below and the answer stay the epoch rule's, as before: a departure is
+    // handed to the keying whatever its version. A wrong one costs that peer
+    // our key until one of the two joins again; a real one withheld would
+    // leave someone who has left keyed
+    const version = occupancyVersionOrNone(occupancyVersion);
+    const listChange = version === undefined || admitOccupancyEvent(channelId, userId, version);
+    if (!listChange) debugLog('[Voice] removeUserFromChannel: a departure the list already reflects changes no row:', channelId, userId);
+
+    if (listChange) set((state) => {
       const newMap = new Map(state.channelUsers);
       const existing = newMap.get(channelId) || [];
       const filtered = existing.filter((u) => u.id !== userId);
@@ -3618,8 +3685,10 @@ onSocketReconnect(async () => {
   // any await: the replay (voice:channel_users per occupied channel, then
   // our own re-join's events) arrives after this handler ran and rebuilds the
   // lists from the server's truth. The channel→server map stays: it is a fact
-  // about channels, not about who is in them.
+  // about channels, not about who is in them. What the lists reflected goes
+  // with them (stores/voiceOccupancy.ts): the replay starts every list afresh.
   useVoiceStore.setState({ channelUsers: new Map() });
+  forgetOccupancyVersions();
 
   const socket = getSocket();
   if (!socket) return;

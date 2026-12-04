@@ -20,7 +20,7 @@ import { DMList } from '../dm/DMList';
 import { DMChatArea } from '../dm/DMChatArea';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { usePushToTalk } from '../../hooks/usePushToTalk';
-import { playJoinSound, playLeaveSound, playMessageSound, playMentionSound } from '../../services/notificationSounds';
+import { playMessageSound, playMentionSound } from '../../services/notificationSounds';
 import { toast } from '../../stores/toastStore';
 import { handleInboundKey, handleKeyRequest } from '../../services/e2e/secureVoiceKeys';
 import { IncomingCallModal } from '../dm/IncomingCallModal';
@@ -41,6 +41,8 @@ import { useAnnotationStore } from '../../stores/annotationStore';
 import { useAnnotationLiveStore } from '../../stores/annotationLiveStore';
 import { SharePreflightModal } from '../voice/SharePreflightModal';
 import { discoverySocketHandlers } from '../../services/discoverySocketHandlers';
+import { voiceOccupancySocketHandlers } from '../../services/voiceOccupancySocketHandlers';
+import { forgetOccupancyVersions } from '../../stores/voiceOccupancy';
 import { handleMessageBulkDeleted, handleWebhookMessagesDetached, isPurgedWebhookMessage, withDetachedWebhookLabel } from '../../services/webhookSocketHandlers';
 import { handleAppResume } from '../../services/resume';
 import { isSecureChannelMessage as isSecureChannelMessageIn } from '../../utils/secureChannelGate';
@@ -319,25 +321,11 @@ export function MainLayout() {
         useDMStore.getState().updateParticipantStatus(userId, status);
         useFriendStore.getState().updateFriendStatus(userId, status);
       },
-      voiceChannelUsers: ({ channelId, serverId, users: voiceUsers, source }: { channelId: string; serverId?: string; users: VoiceUser[]; source?: 'connect' }) => {
-        useVoiceStore.getState().setChannelUsers(channelId, voiceUsers, serverId, source);
-      },
-      voiceUserJoined: ({ channelId, serverId, user: voiceUser }: { channelId: string; serverId?: string; user: VoiceUser }) => {
-        useVoiceStore.getState().addUserToChannel(channelId, voiceUser, serverId);
-        const currentUser = useAuthStore.getState().user;
-        if (voiceUser.id === currentUser?.id) return;
-        if (useVoiceStore.getState().activeChannelId !== channelId) return;
-        if (useSettingsStore.getState().enableNotificationSounds) playJoinSound();
-      },
-      voiceUserLeft: ({ channelId, userId, epoch }: { channelId: string; userId: string; epoch?: string }) => {
-        const currentUser = useAuthStore.getState().user;
-        const voiceState = useVoiceStore.getState();
-        // A late departure of a session already replaced changes nothing, and plays no sound
-        if (voiceState.removeUserFromChannel(channelId, userId, epoch) === false) return;
-        if (userId === currentUser?.id) return;
-        if (voiceState.activeChannelId !== channelId) return;
-        if (useSettingsStore.getState().enableNotificationSounds) playLeaveSound();
-      },
+      // Voice occupancy (services/voiceOccupancySocketHandlers.ts): each
+      // hands the event's occupancy version to the store
+      voiceChannelUsers: voiceOccupancySocketHandlers.channelUsers,
+      voiceUserJoined: voiceOccupancySocketHandlers.userJoined,
+      voiceUserLeft: voiceOccupancySocketHandlers.userLeft,
       voiceStateUpdate: ({ channelId, userId, selfMute, selfDeaf, serverMuted, serverDeafened }: { channelId: string; userId: string; selfMute: boolean; selfDeaf: boolean; serverMuted: boolean; serverDeafened: boolean }) => {
         useVoiceStore.getState().updateUserState(channelId, userId, selfMute, selfDeaf, serverMuted ?? false, serverDeafened ?? false);
       },
@@ -756,6 +744,8 @@ export function MainLayout() {
               newChannelUsers.delete(chId);
             }
             useVoiceStore.setState({ channelUsers: newChannelUsers });
+            // and what those lists reflected
+            forgetOccupancyVersions(voiceChannelIds);
           }
 
           // Clear messages since the active channel is being removed
