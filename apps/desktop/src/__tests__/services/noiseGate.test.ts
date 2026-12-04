@@ -387,7 +387,7 @@ describe('the noise gate', () => {
       gate.setPaused(true);
       expect(reports.map((r) => r.speaking)).toEqual([true, false]);
 
-      // Push-to-talk held while muted: heard, gated by the rule, not reported
+      // The audio goes on being gated by the rule, and nothing is reported
       const held = run(steady(samples(200, RATE), 0.5), 128);
       expect(held.every((v) => v === 0.5)).toBe(true);
       expect(reports).toHaveLength(2);

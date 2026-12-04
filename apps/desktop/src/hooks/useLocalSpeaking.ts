@@ -8,8 +8,10 @@ import { isSpeechDetected } from '../services/audioAnalyser';
  * page timer), so the ring lights when the detector hears speech, at the
  * user's threshold: under the audio-thread gate that is what the gate lets
  * through; while the page timer decides a direct call sends everything, and
- * the ring still lights only over the threshold. False while muted (the
- * detector is paused then), with the push-to-talk key held too. This
+ * the ring still lights only over the threshold. False while muted: the
+ * detector is paused, or hears the disabled microphone. The push-to-talk key
+ * pressed under a mute opens the microphone and ends the pause, so the ring
+ * can light while the key is held, as it does for the other person. This
  * reads it once an animation frame but sets state only when the answer
  * FLIPS, so its component re-renders when the user starts or stops speaking,
  * not on every frame. While `enabled` is false (no DM call, or a ring that

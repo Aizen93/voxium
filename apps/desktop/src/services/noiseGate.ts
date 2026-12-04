@@ -207,8 +207,8 @@ export interface NoiseGateOptions {
   open?: boolean;
   /**
    * Whether a pause closes the gate (a space call: the page's gain gate
-   * closed too) or only stops the reports (a direct call: push-to-talk held
-   * while muted is still heard, gated by the rule). Default true.
+   * closed too) or only stops the reports (a direct call: the audio goes on
+   * being gated by the rule). Default true.
    */
   pauseClosesGate?: boolean;
   /** Told each change of the decision, once, never while paused. */
