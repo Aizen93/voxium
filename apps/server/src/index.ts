@@ -70,6 +70,7 @@ import { initVoiceCluster, stopVoiceCluster } from './websocket/voiceCluster';
 import { initVoiceRelay } from './websocket/voiceRelay';
 import { startPresenceReaper, stopPresenceReaper } from './utils/presenceReaper';
 import { initChannelVisibilitySync, stopChannelVisibilitySync } from './utils/channelVisibilityRooms';
+import { describeCaughtError, describeCaughtErrorWithStack } from './utils/loggableError';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 
@@ -114,7 +115,7 @@ async function main() {
       console.log(`[IpBan] Repaired ${repaired.rewritten} non-canonical ban(s), merged ${repaired.merged} duplicate(s)`);
     }
   } catch (err) {
-    console.warn('[IpBan] Spelling repair failed (bans in non-canonical form stay inert):', err instanceof Error ? err.message : err);
+    console.warn('[IpBan] Spelling repair failed (bans in non-canonical form stay inert):', describeCaughtError(err));
   }
 
   // Apply bucket-default encryption when S3_SSE is set (never throws;
@@ -154,9 +155,9 @@ async function main() {
   // state; the full wipes run only when this is the sole node.
   const presence = await clearPresenceState(prisma, io);
   if (!presence.skipped) console.log('[Presence] Stale presence cleared');
-  await clearVoiceState(io).catch((err) => console.warn('[Voice] Stale voice cleanup failed:', err));
+  await clearVoiceState(io).catch((err) => console.warn('[Voice] Stale voice cleanup failed:', describeCaughtError(err)));
   const dmVoice = await clearDMVoiceState(io).catch((err) => {
-    console.warn('[DMVoice] Stale DM-call cleanup failed:', err);
+    console.warn('[DMVoice] Stale DM-call cleanup failed:', describeCaughtError(err));
     return { skipped: false };
   });
   console.log('[Voice] Stale voice state cleared');
@@ -200,7 +201,7 @@ async function main() {
               : '[DMVoice] Deferred sweep completed');
           }
         } catch (err) {
-          console.warn('[Presence] Deferred boot sweep failed:', err instanceof Error ? err.message : err);
+          console.warn('[Presence] Deferred boot sweep failed:', describeCaughtError(err));
         }
       })();
     }, retryMs).unref?.();
@@ -293,7 +294,7 @@ async function main() {
     stopPresenceReaper();
     // Drop our liveness key FIRST so peer reapers promptly clean up any voice
     // state this node owned, instead of waiting out the heartbeat TTL.
-    await stopNodeHeartbeat().catch((err) => console.warn('[Shutdown] Heartbeat cleanup failed:', err));
+    await stopNodeHeartbeat().catch((err) => console.warn('[Shutdown] Heartbeat cleanup failed:', describeCaughtError(err)));
     // Right after the heartbeat: a subscriber that outlives it is one receiver
     // more than the heartbeats, and every peer's resync until exit would
     // retry and take the fail-closed fallback
@@ -309,7 +310,7 @@ async function main() {
     // Clean up presence so users don't appear online after shutdown.
     // Multi-node aware: with live peers this only reaps OUR dead sockets —
     // wiping everything would mark the peers' users offline.
-    await clearPresenceState(prisma, io).catch((err) => console.warn('[Shutdown] Presence cleanup failed:', err));
+    await clearPresenceState(prisma, io).catch((err) => console.warn('[Shutdown] Presence cleanup failed:', describeCaughtError(err)));
     await prisma.$disconnect();
     process.exit(0);
   };
@@ -318,16 +319,17 @@ async function main() {
   process.on('SIGTERM', shutdown);
 
   // Catch unhandled errors to prevent silent crashes
-  process.on('unhandledRejection', (reason, promise) => {
-    console.error('[Process] Unhandled Rejection at:', promise, 'reason:', reason);
+  process.on('unhandledRejection', (reason) => {
+    // The promise is not printed: the log would show its rejection value whole, properties included.
+    console.error('[Process] Unhandled Rejection:', describeCaughtErrorWithStack(reason));
   });
   process.on('uncaughtException', (err) => {
-    console.error('[Process] Uncaught Exception:', err);
+    console.error('[Process] Uncaught Exception:', describeCaughtErrorWithStack(err));
     shutdown();
   });
 }
 
 main().catch((err) => {
-  console.error('Failed to start server:', err);
+  console.error('Failed to start server:', describeCaughtErrorWithStack(err));
   process.exit(1);
 });

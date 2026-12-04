@@ -2,6 +2,7 @@ import * as mediasoup from 'mediasoup';
 import type { Worker, Router, WebRtcTransport, WebRtcServer } from 'mediasoup/types';
 import type { SfuStats, SfuWorkerStats } from '@voxium/shared';
 import os from 'os';
+import { describeCaughtErrorWithStack } from '../utils/loggableError';
 import {
   mediaCodecs,
   getWorkerSettings,
@@ -77,7 +78,7 @@ export async function initMediasoup(): Promise<void> {
     // DID come up as orphaned mediasoup child processes holding their ports —
     // the very thing that would make the next boot fail the same way.
     for (const w of workers) {
-      try { w.close(); } catch (closeErr) { console.error('[mediasoup] Failed to close worker during init rollback:', closeErr); }
+      try { w.close(); } catch (closeErr) { console.error('[mediasoup] Failed to close worker during init rollback:', describeCaughtErrorWithStack(closeErr)); }
     }
     workers.length = 0;
     webRtcServers.clear();
@@ -285,7 +286,7 @@ async function createWorker(slot: number): Promise<Worker> {
   }
 
   worker.on('died', (error) => {
-    console.error(`[mediasoup] Worker pid=${worker.pid} died:`, error);
+    console.error(`[mediasoup] Worker pid=${worker.pid} died:`, describeCaughtErrorWithStack(error));
 
     // Remove dead worker; its WebRtcServer died with it, and its slot (port)
     // is what the replacement must take over.
@@ -311,7 +312,7 @@ async function createWorker(slot: number): Promise<Worker> {
       try {
         workerDeathListener(affectedChannels);
       } catch (err) {
-        console.error('[mediasoup] Worker-death listener failed:', err);
+        console.error('[mediasoup] Worker-death listener failed:', describeCaughtErrorWithStack(err));
       }
     }
 
@@ -346,7 +347,7 @@ function scheduleWorkerRestart(slot: number): void {
       restartAttempts.delete(slot); // Reset THIS slot's backoff on success
       console.log(`[mediasoup] Replacement worker pid=${newWorker.pid} ready`);
     } catch (err) {
-      console.error(`[mediasoup] Failed to restart worker for slot #${slot}:`, err);
+      console.error(`[mediasoup] Failed to restart worker for slot #${slot}:`, describeCaughtErrorWithStack(err));
       if (workers.length === 0) {
         console.error('[mediasoup] CRITICAL: All workers dead and restart failed. Voice is unavailable until a retry succeeds.');
       }

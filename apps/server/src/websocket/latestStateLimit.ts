@@ -3,6 +3,8 @@
 // A module of its own: voiceHandler imports dmVoiceHandler, so neither can own
 // it for the other.
 
+import { describeCaughtErrorWithStack } from '../utils/loggableError';
+
 /**
  * The client's speaking detector sends "speaking" when the level crosses the
  * noise gate and "not speaking" after 300 ms below it, sampled every 20 ms:
@@ -77,7 +79,7 @@ export function applyLatestState(socket: object, name: string, maxPerMinute: num
     try {
       held();
     } catch (err) {
-      console.error(`[Voice] Applying the held ${name} state failed:`, err);
+      console.error(`[Voice] Applying the held ${name} state failed:`, describeCaughtErrorWithStack(err));
     }
   }, Math.max(0, ended.resetAt - now));
   ended.timer.unref?.();

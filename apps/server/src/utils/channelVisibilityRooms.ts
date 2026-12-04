@@ -5,6 +5,7 @@ import { getVoiceStateForServers, replayVoiceState } from '../websocket/voiceHan
 import { prisma } from './prisma';
 import { filterVisibleChannelsForUsers } from './permissionCalculator';
 import { getRedisPubSub, getRedisConfigSub, liveNodeCounts, NODE_ID } from './redis';
+import { describeCaughtError, describeCaughtErrorWithStack } from './loggableError';
 
 /** Users per batched recompute. Keeps the `userId IN (...)` lists bounded on a
  *  server with tens of thousands of sockets connected at once. */
@@ -347,7 +348,7 @@ export async function stopChannelVisibilitySync(): Promise<void> {
   try {
     await withTimeout(getRedisConfigSub().unsubscribe(VISIBILITY_RESYNC_CHANNEL), STOP_UNSUBSCRIBE_TIMEOUT_MS);
   } catch (err) {
-    console.warn('[Visibility] Could not leave the resync channel at shutdown (peers may retry their resyncs until this process exits):', err instanceof Error ? err.message : err);
+    console.warn('[Visibility] Could not leave the resync channel at shutdown (peers may retry their resyncs until this process exits):', describeCaughtError(err));
   }
 }
 
@@ -422,7 +423,7 @@ function handleResyncMessage(raw: string): void {
   try {
     parsed = JSON.parse(raw);
   } catch (err) {
-    console.warn('[Visibility] Ignored a resync message that is not JSON:', err instanceof Error ? err.message : err);
+    console.warn('[Visibility] Ignored a resync message that is not JSON:', describeCaughtError(err));
     return;
   }
   const message = parseResyncMessage(parsed);
@@ -672,7 +673,7 @@ function leaveChannelLocally(serverId: string, channelId: string, userId: string
     getIO().local.in(from).except(`voice:${channelId}`).socketsLeave(`channel:${channelId}`);
     console.error(`[Visibility] Resync of channel ${channelId} in server ${serverId} on this node failed ${failures} times: ${userId ? `member ${userId}'s sockets` : 'every socket of the space'} on this node left its room (fail closed), its voice participants kept`);
   } catch (err) {
-    console.error(`[Visibility] Could not take channel ${channelId} of server ${serverId} away after ${failures} failed resyncs; this node's sockets keep its room until they reconnect:`, err);
+    console.error(`[Visibility] Could not take channel ${channelId} of server ${serverId} away after ${failures} failed resyncs; this node's sockets keep its room until they reconnect:`, describeCaughtErrorWithStack(err));
   }
 }
 
@@ -709,7 +710,7 @@ async function disconnectOutsideVoice(serverId: string, userId: string, failures
     }
     console.error(`[Visibility] Resync of member ${userId} in server ${serverId} on this node failed ${failures} times: disconnected ${closed} of their socket(s) so the reconnect recomputes their rooms (fail closed); ${trimmed} in a call kept, with only their call's channel room`);
   } catch (err) {
-    console.error(`[Visibility] Could not disconnect member ${userId} after ${failures} failed resyncs of server ${serverId}; their sockets on this node keep their rooms until they reconnect:`, err);
+    console.error(`[Visibility] Could not disconnect member ${userId} after ${failures} failed resyncs of server ${serverId}; their sockets on this node keep their rooms until they reconnect:`, describeCaughtErrorWithStack(err));
   }
 }
 
@@ -786,7 +787,7 @@ async function runLocalPass(scope: PassScope, pass: Pick<LocalPass, 'overtaken' 
     try {
       occupied = new Set((await getVoiceStateForServers([serverId])).map((v) => v.channelId).filter((id) => affectedIds.has(id)));
     } catch (err) {
-      console.warn('[Visibility] Could not read voice occupancy for the replay:', err instanceof Error ? err.message : err);
+      console.warn('[Visibility] Could not read voice occupancy for the replay:', describeCaughtError(err));
     }
 
     const uids = [...socketsByUser.keys()];
@@ -822,7 +823,7 @@ async function runLocalPass(scope: PassScope, pass: Pick<LocalPass, 'overtaken' 
             // To this node's sockets of the user: every node replays to its own
             await replayVoiceState(io.local.to(`user:${uid}`), [serverId], gained, { source: 'connect' });
           } catch (err) {
-            console.warn('[Visibility] Could not replay voice occupancy to', uid, '(the rooms are joined):', err instanceof Error ? err.message : err);
+            console.warn('[Visibility] Could not replay voice occupancy to', uid, '(the rooms are joined):', describeCaughtError(err));
           }
         }
       }
@@ -832,7 +833,7 @@ async function runLocalPass(scope: PassScope, pass: Pick<LocalPass, 'overtaken' 
     }
     return true;
   } catch (err) {
-    console.error(`[Visibility] Failed to resync this node's channel rooms for server ${serverId}:`, err);
+    console.error(`[Visibility] Failed to resync this node's channel rooms for server ${serverId}:`, describeCaughtErrorWithStack(err));
     return false;
   }
 }
@@ -1043,6 +1044,6 @@ async function revokeHiddenRoomsClusterWide(scope: ResyncScope): Promise<void> {
     }
     console.warn(`[Visibility] Fail-closed fallback for server ${serverId}: ${messages} leave message(s) published for ${userIds.length} member(s)`);
   } catch (err) {
-    console.error(`[Visibility] Fail-closed fallback for server ${serverId} failed; revoked members on unconfirmed nodes keep their rooms until they reconnect:`, err);
+    console.error(`[Visibility] Fail-closed fallback for server ${serverId} failed; revoked members on unconfirmed nodes keep their rooms until they reconnect:`, describeCaughtErrorWithStack(err));
   }
 }

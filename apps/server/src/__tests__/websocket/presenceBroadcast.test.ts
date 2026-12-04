@@ -364,7 +364,7 @@ describe('socketServer — auth middleware names an EXPIRED access token', () =>
     await getAuthMiddleware()(socket, next);
 
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ message: 'Authentication unavailable' }));
-    expect(error).toHaveBeenCalledWith(expect.stringContaining('Handshake'), "Can't reach database server");
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('Handshake'), 'Prisma client could not connect or initialise (message not logged)');
     httpServer.close();
     error.mockRestore();
   });

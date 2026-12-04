@@ -68,7 +68,7 @@ describe('applyLatestState', () => {
     applyLatestState(socket, 'e', 1, () => {});
     applyLatestState(socket, 'e', 1, () => { throw new Error('boom'); });
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(error).toHaveBeenCalledWith(expect.stringContaining('held e state'), expect.any(Error));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('held e state'), expect.stringContaining('boom'));
     error.mockRestore();
   });
 });

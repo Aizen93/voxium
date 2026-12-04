@@ -29,6 +29,7 @@ import { isFeatureEnabled } from '../utils/featureFlags';
 import { getRedis } from '../utils/redis';
 import { annotationKey, casAnnotationState, observedSceneRev, type StoredAnnotationState } from '../utils/annotationState';
 import { imageDimensions } from '../utils/imageHeader';
+import { describeCaughtError } from '../utils/loggableError';
 
 /** CAS retries before refusing the batch. Two is generous for a scene that is
  *  supposed to have exactly one writer — more would just delay the diagnosis. */
@@ -390,7 +391,7 @@ export function handleAnnotationEvents(
       // only the sharer.
       socket.to(`voice:${channelId}`).emit('voice:annotation:live', { channelId, userId, ev });
     } catch (err) {
-      console.warn('[Annotations] live event dropped:', err instanceof Error ? err.message : err);
+      console.warn('[Annotations] live event dropped:', describeCaughtError(err));
     }
   });
 
@@ -524,7 +525,7 @@ export function handleAnnotationEvents(
       }
       ack(sceneRestarted ? { ok: true, restarted: true } : { ok: true });
     } catch (err) {
-      console.error('[Annotations] ops handling failed:', err instanceof Error ? err.message : err);
+      console.error('[Annotations] ops handling failed:', describeCaughtError(err));
       ack({ ok: false, error: 'Internal error' });
     }
   });
