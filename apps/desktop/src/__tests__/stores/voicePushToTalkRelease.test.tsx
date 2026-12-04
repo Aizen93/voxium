@@ -12,6 +12,11 @@ import { createRoot, type Root } from 'react-dom/client';
  *
  * And the key pressed under the mute flag: it opens the microphone, so it
  * ends the pause the mute put on speaking detection (the second block).
+ *
+ * And the key itself (the third block): while it holds the microphone open it
+ * does nothing else. A browser presses the focused button for Enter at every
+ * repeat of the held key, and for Space at the release, unless the event's
+ * default is prevented, and the focused button is often the mute control.
  */
 
 vi.mock('mediasoup-client', () => ({ Device: vi.fn() }));
@@ -445,5 +450,84 @@ describe('the push-to-talk key pressed under the mute flag', () => {
     release();
     vi.advanceTimersByTime(1_000);
     expect(socket.emit).not.toHaveBeenCalled();
+  });
+});
+
+describe('the push-to-talk key does nothing else while it holds the microphone open', () => {
+  /** Dispatches one key event the way a browser does (cancelable) and answers whether its default was prevented. */
+  function key(type: 'keydown' | 'keyup', init: KeyboardEventInit = {}): boolean {
+    const event = new KeyboardEvent(type, { code: 'Space', cancelable: true, bubbles: true, ...init });
+    act(() => { window.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it('the press, every repeat of the held key and its release are all taken by push-to-talk', () => {
+    expect(key('keydown')).toBe(true);
+    expect(key('keydown', { repeat: true })).toBe(true);
+    expect(key('keydown', { repeat: true })).toBe(true);
+    expect(raw.track.enabled).toBe(true);
+    expect(key('keyup')).toBe(true);
+    expect(raw.track.enabled).toBe(false);
+  });
+
+  it('a repeat changes nothing of the transmission: nothing more is sent, resumed or told to detection', () => {
+    key('keydown');
+    const sent = socket.emit.mock.calls.length;
+    const resumed = producer.resume.mock.calls.length;
+    const told = aa.setSpeakingDetectionPaused.mock.calls.length;
+    key('keydown', { repeat: true });
+    key('keydown', { repeat: true });
+    expect(socket.emit.mock.calls.length).toBe(sent);
+    expect(producer.resume.mock.calls.length).toBe(resumed);
+    expect(aa.setSpeakingDetectionPaused.mock.calls.length).toBe(told);
+    expect(useVoiceStore.getState().pttActive).toBe(true);
+  });
+
+  it('with no call the key keeps what it does elsewhere: press, repeat and release are left alone', () => {
+    useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: null });
+    expect(key('keydown')).toBe(false);
+    expect(key('keydown', { repeat: true })).toBe(false);
+    expect(key('keyup')).toBe(false);
+  });
+
+  it('typed into a text field the key is a character: press, repeat and release are left alone', () => {
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    field.focus();
+    try {
+      expect(key('keydown')).toBe(false);
+      expect(key('keydown', { repeat: true })).toBe(false);
+      expect(key('keyup')).toBe(false);
+      expect(raw.track.enabled).toBe(false);
+      expect(useVoiceStore.getState().pttActive).toBe(false);
+    } finally {
+      field.remove();
+    }
+  });
+
+  it('a repeat that arrives with nothing held (the key went down before the call) is left alone, and so is its release', () => {
+    expect(key('keydown', { repeat: true })).toBe(false);
+    expect(useVoiceStore.getState().pttActive).toBe(false);
+    expect(key('keyup')).toBe(false);
+  });
+
+  it('another key is never taken, held microphone or not', () => {
+    key('keydown');
+    expect(key('keydown', { code: 'Enter' })).toBe(false);
+    expect(key('keydown', { code: 'Enter', repeat: true })).toBe(false);
+    expect(key('keyup', { code: 'Enter' })).toBe(false);
+  });
+
+  it('a second release of the same key is left alone: the first one ended the hold', () => {
+    key('keydown');
+    expect(key('keyup')).toBe(true);
+    expect(key('keyup')).toBe(false);
+  });
+
+  it('in a direct call the key is taken the same way', () => {
+    useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: 'conv-1' });
+    expect(key('keydown')).toBe(true);
+    expect(key('keydown', { repeat: true })).toBe(true);
+    expect(key('keyup')).toBe(true);
   });
 });

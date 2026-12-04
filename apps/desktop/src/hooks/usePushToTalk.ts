@@ -51,7 +51,14 @@ export function usePushToTalk() {
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.code !== pushToTalkKey) return;
-      if (e.repeat) return;
+      if (e.repeat) {
+        // A held key repeats. While it holds the microphone open, a repeat
+        // does nothing else: Enter would press the focused button at every
+        // repeat and Space at the release that follows one, and the button
+        // focused is often the mute control the person has just clicked
+        if (pressedRef.current) e.preventDefault();
+        return;
+      }
       if (isTextInput(document.activeElement)) return;
 
       const { activeChannelId, dmCallConversationId, localStream } = useVoiceStore.getState();
@@ -99,6 +106,9 @@ export function usePushToTalk() {
 
     function onKeyUp(e: KeyboardEvent) {
       if (e.code !== pushToTalkKey) return;
+      // The release of a key that held the microphone open ends the
+      // transmission and does nothing else (see the repeats above)
+      if (pressedRef.current) e.preventDefault();
       release();
     }
 
