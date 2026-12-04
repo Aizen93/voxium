@@ -68,7 +68,7 @@
     "@playwright/test": "^1.65.1",
     "@prisma/adapter-pg": "^7.10.1",
     "@roamhq/wrtc": "^0.10.0",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "mediasoup-client": "^3.26.0",
     "otpauth": "^9.6.0",
     "redis": "^6.4.0",
