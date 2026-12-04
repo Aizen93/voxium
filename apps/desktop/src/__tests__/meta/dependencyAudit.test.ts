@@ -157,6 +157,151 @@ describe('the effect override', () => {
   });
 });
 
+/** Every version the lockfile resolves for one package, each once. */
+function lockedVersions(lock: string, name: string): string[] {
+  const entry = new RegExp(`^ {2}${name.replace(/[.]/g, '\\.')}@(\\d+\\.\\d+\\.\\d+):`, 'gm');
+  return [...new Set([...lock.matchAll(entry)].map((m) => m[1]))];
+}
+
+/** True when `version` is `floor` or a later release of the same major. */
+function atOrAboveInMajor(version: string, floor: string): boolean {
+  const [a, b] = [version, floor].map((v) => v.split('.').map(Number));
+  if (a[0] !== b[0]) return false;
+  return a[1] > b[1] || (a[1] === b[1] && a[2] >= b[2]);
+}
+
+describe('the ws, engine.io and cross-spawn overrides', () => {
+  const overrides = (JSON.parse(read('package.json')) as { pnpm: { overrides: Record<string, string> } }).pnpm
+    .overrides;
+  const lock = read('pnpm-lock.yaml');
+
+  // Each moves only the affected releases of ONE major and stays inside it, so
+  // a dependent that asks for another major keeps its own:
+  // GHSA-37g9-w4hg-h9qr (ws >=8.0.0 <8.23.0), GHSA-v775-f652-7rv6 (engine.io
+  // <6.6.12, of which major 6 is the one in the tree), GHSA-ghv9-86vm-4v8m
+  // (cross-spawn >=7.0.0 <7.1.0) and GHSA-m6qr-m48x-3xhh (>=7.0.4 <7.1.0)
+  const cases = [
+    { name: 'ws', key: 'ws@>=8.0.0 <8.23.0', value: '>=8.23.0 <9', floor: '8.23.0' },
+    { name: 'engine.io', key: 'engine.io@>=6.0.0 <6.6.12', value: '>=6.6.12 <7', floor: '6.6.12' },
+    { name: 'cross-spawn', key: 'cross-spawn@>=7.0.0 <7.1.0', value: '>=7.1.0 <8', floor: '7.1.0' },
+  ];
+
+  it.each(cases)('$name: the override is scoped to the affected range and bounded below the next major', (c) => {
+    // Compared as names: a matcher that reads a dot as a path would look for
+    // overrides.engine.io
+    expect(Object.keys(overrides)).not.toContain(c.name);
+    expect(Object.keys(overrides).filter((k) => k.startsWith(`${c.name}@`))).toEqual([c.key]);
+    expect(overrides[c.key]).toBe(c.value);
+  });
+
+  it.each(cases)('$name: the lockfile records the same override', (c) => {
+    expect(lock).toContain(`  ${c.key}: '${c.value}'\n`);
+  });
+
+  it.each(cases)('$name: the lockfile resolves one version, at or above the patched release', (c) => {
+    const resolved = lockedVersions(lock, c.name);
+    expect(resolved).toHaveLength(1);
+    expect(atOrAboveInMajor(resolved[0], c.floor), resolved[0]).toBe(true);
+  });
+});
+
+describe('the tar override and the advisories the audit accepts', () => {
+  const pkg = JSON.parse(read('package.json')) as { pnpm: Record<string, unknown> & { overrides: Record<string, string> } };
+  const lock = read('pnpm-lock.yaml');
+  const workspace = read('pnpm-workspace.yaml');
+
+  /** The `auditConfig.ignoreGhsas` entries of pnpm-workspace.yaml, in file order. */
+  function accepted(): string[] {
+    const start = workspace.indexOf('\nauditConfig:\n  ignoreGhsas:\n');
+    if (start === -1) return [];
+    const ids: string[] = [];
+    for (const line of workspace.slice(start + '\nauditConfig:\n  ignoreGhsas:\n'.length).split('\n')) {
+      const entry = /^ {4}- (\S+)$/.exec(line);
+      if (!entry) break;
+      ids.push(entry[1]);
+    }
+    return ids;
+  }
+
+  it('holds tar inside major 7, at the last release that fixes anything there', () => {
+    // mediasoup 3.32's install script pipes its download into tar.extract(),
+    // which major 8 no longer returns as a stream. A bare, unbounded key hands
+    // that script major 8 at the next resolution; a bare bounded one would hold
+    // a later mediasoup, which asks for major 8, on major 7
+    expect(Object.keys(pkg.pnpm.overrides).filter((k) => k === 'tar' || k.startsWith('tar@'))).toEqual([
+      'tar@>=7.0.0 <7.5.24',
+    ]);
+    expect(pkg.pnpm.overrides['tar@>=7.0.0 <7.5.24']).toBe('>=7.5.24 <8');
+    expect(lock).toContain("  tar@>=7.0.0 <7.5.24: '>=7.5.24 <8'\n");
+    const resolved = lockedVersions(lock, 'tar');
+    expect(resolved).toHaveLength(1);
+    expect(atOrAboveInMajor(resolved[0], '7.5.24'), resolved[0]).toBe(true);
+  });
+
+  it('the accepted advisories are exactly the listed ones of tar 7, in one place', () => {
+    // The high advisories pnpm audit reports for tar 7.5.24 (2026-12-04), none
+    // of which a release of major 7 fixes. A new one fails the audit until it
+    // is read and added here and in pnpm-workspace.yaml
+    expect(accepted()).toEqual([
+      'GHSA-25mm-r35j-6hgm',
+      'GHSA-3wwj-8j6r-q339',
+      'GHSA-4pf9-5fpx-xmr6',
+      'GHSA-6wwr-g865-f46r',
+      'GHSA-72fp-85cc-g945',
+      'GHSA-7c32-79xj-j3jp',
+      'GHSA-98v3-7xjr-fg83',
+      'GHSA-9hmx-4f52-v64x',
+      'GHSA-ffhw-4r4q-5cwv',
+      'GHSA-gvrf-jx37-rjv5',
+      'GHSA-hqgx-p3r3-2cfg',
+      'GHSA-jmj2-9c5q-vw73',
+      'GHSA-mhqm-9wj8-w7r4',
+      'GHSA-mpg7-vg3p-wc3m',
+      'GHSA-qv2w-fc3h-pm27',
+      'GHSA-rgjp-p5j7-w36x',
+      'GHSA-wpwg-r92p-fjjh',
+      'GHSA-xm6h-2993-3ch9',
+    ]);
+    // One list: the workspace file. No second one in the manifest, no switch on
+    // the audit command, no other audit setting in the workspace file
+    expect(pkg.pnpm).not.toHaveProperty('auditConfig');
+    expect(workspace.match(/^auditConfig:$/gm) ?? []).toHaveLength(accepted().length > 0 ? 1 : 0);
+    expect(workspace).not.toMatch(/^ {2}ignoreCves:/m);
+    expect(workspace).not.toMatch(/^auditLevel:/m);
+    expect(read('.github/workflows/ci.yml')).not.toMatch(/pnpm audit[^\n]*--ignore/);
+  });
+
+  it('the reason stands right above the list', () => {
+    const start = workspace.indexOf('\nauditConfig:\n');
+    expect(start, 'auditConfig').toBeGreaterThan(-1);
+    const above = workspace.slice(0, start).split('\n');
+    const comment: string[] = [];
+    while (above.length > 0 && above[above.length - 1].startsWith('#')) comment.unshift(above.pop()!.replace(/^#\s?/, ''));
+    const reason = comment.join(' ');
+    expect(reason).toContain('tar is in the tree only for mediasoup');
+    expect(reason).toContain('its install script (npm-scripts.mjs)');
+    expect(reason).toContain('this project sets none');
+    expect(reason).toContain('Nothing loads tar while the server runs');
+    expect(reason).toContain('mediasoup 3.33 asks for tar 8');
+  });
+
+  it('the list lasts only as long as tar 7 does, and tar 7 only as long as mediasoup asks for it', () => {
+    const tar7 = lockedVersions(lock, 'tar').some((v) => v.startsWith('7.'));
+    // Once no tar 7 is resolved, every entry is an advisory accepted for nothing
+    if (!tar7) expect(accepted()).toEqual([]);
+    // The reason names one dependent. While tar 7 is resolved, that dependent
+    // is the only package of the lockfile that depends on tar
+    if (tar7) {
+      const dependents = [...lock.matchAll(/^ {2}'?(\S+?)@\d[^\n]*:\n(?: {4}[^\n]*\n)*? {6}tar: 7\./gm)].map((m) => m[1]);
+      expect([...new Set(dependents)]).toEqual(['mediasoup']);
+      // And this project names no other source for the worker that script unpacks
+      for (const file of ['Dockerfile', '.github/workflows/ci.yml', '.github/workflows/server-image.yml', 'package.json']) {
+        expect(read(file), file).not.toContain('MEDIASOUP_WORKER_PREBUILT_DOWNLOAD_BASE_URL');
+      }
+    }
+  });
+});
+
 describe('desktop shell Cargo.lock audit', () => {
   const workflow = read('.github/workflows/desktop-shell.yml');
   const config = read('apps/desktop/src-tauri/.cargo/audit.toml');
