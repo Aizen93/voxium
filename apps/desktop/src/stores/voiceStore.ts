@@ -401,6 +401,31 @@ let dmRejoinSentUnder: number | null = null;
 // Track ICE restart timers per DM peer
 const iceRestartTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+/** The two sentences of a direct call whose peer connection was given up. */
+type DMConnectNotice = 'e2e.callConnectFailed' | 'e2e.callConnectionLost';
+
+/** Per sentence, the voice session generation of the direct call that was
+ *  already told it (null: none). Every join and every end of a call moves the
+ *  generation, so a new call is told again and the same sentence is never
+ *  shown twice within one call. */
+const dmConnectNoticeToldUnder: Record<DMConnectNotice, number | null> = {
+  'e2e.callConnectFailed': null,
+  'e2e.callConnectionLost': null,
+};
+
+/** The peer connections that reached `connected` (gone with the connection). */
+const connectedDMPeers = new WeakSet<RTCPeerConnection>();
+
+/** The notice of a direct call whose peer connection was given up: one
+ *  sentence for a connection that never connected, another for one that
+ *  connected and was lost. */
+function tellDMCallConnectionGivenUp(pc: RTCPeerConnection) {
+  const key: DMConnectNotice = connectedDMPeers.has(pc) ? 'e2e.callConnectionLost' : 'e2e.callConnectFailed';
+  if (dmConnectNoticeToldUnder[key] === voiceSessionGeneration) return;
+  dmConnectNoticeToldUnder[key] = voiceSessionGeneration;
+  toast.error(i18n.t(key));
+}
+
 // ─── Audio element helpers ──────────────────────────────────────────────────
 
 function getAudioContainer(): HTMLElement {
@@ -1220,9 +1245,14 @@ function createPeerInternal(
 
   pc.onconnectionstatechange = () => {
     debugLog(`${logPrefix} Connection state with ${targetUserId}: ${pc.connectionState}`);
+    if (pc.connectionState === 'connected') connectedDMPeers.add(pc);
     if (pc.connectionState === 'failed') {
       console.error(`${logPrefix} Connection failed permanently with ${targetUserId}`);
+      // Only the peer this call holds now, in a call still up: a peer already
+      // replaced, or a call being torn down, says nothing
+      const ofLiveCall = getState().peers.get(targetUserId)?.pc === pc && getState().dmCallConversationId !== null;
       getState().destroyPeer(targetUserId);
+      if (ofLiveCall) tellDMCallConnectionGivenUp(pc);
     }
   };
 

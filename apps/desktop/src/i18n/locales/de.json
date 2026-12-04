@@ -1846,7 +1846,9 @@
     "callAbortPeerMustUpdate": "Anruf beendet: Die App von {{name}} unterstützt keine sicheren Anrufe. Bitte um ein Update von Voxium.",
     "callAbortPeerNotE2E": "Anruf beendet: {{name}} hat die Verschlüsselung noch nicht eingerichtet, daher kann kein sicherer Anruf aufgebaut werden.",
     "callAbortSignalingFailed": "Anruf beendet: Der sichere Verbindungsaufbau ist fehlgeschlagen. Versuche es erneut.",
-    "callNotReady": "Ein sicherer Anruf ist noch nicht möglich — die Verschlüsselung wird auf diesem Gerät noch eingerichtet. Versuche es gleich erneut."
+    "callNotReady": "Ein sicherer Anruf ist noch nicht möglich — die Verschlüsselung wird auf diesem Gerät noch eingerichtet. Versuche es gleich erneut.",
+    "callConnectFailed": "Der Anruf konnte nicht verbunden werden: Die beiden Geräte konnten keine direkte Verbindung aufbauen.",
+    "callConnectionLost": "Die Verbindung des Anrufs ist abgebrochen. Beende den Anruf und starte ihn erneut."
   },
   "people": {
     "title": "Personen",
