@@ -530,4 +530,39 @@ describe('the push-to-talk key does nothing else while it holds the microphone o
     expect(key('keydown', { repeat: true })).toBe(true);
     expect(key('keyup')).toBe(true);
   });
+
+  it('a hold that began outside a text field stays taken when the focus moves into one: it types nothing there', () => {
+    expect(key('keydown')).toBe(true);
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    field.focus();
+    try {
+      expect(key('keydown', { repeat: true })).toBe(true);
+      expect(raw.track.enabled).toBe(true);
+      expect(key('keyup')).toBe(true);
+      expect(raw.track.enabled).toBe(false);
+    } finally {
+      field.remove();
+    }
+  });
+
+  it('the call ending with the key held: the repeats and the release of that hold are still taken, the next press is not', () => {
+    expect(key('keydown')).toBe(true);
+    act(() => useVoiceStore.getState().leaveChannel());
+    expect(useVoiceStore.getState().pttActive).toBe(false);
+    expect(key('keydown', { repeat: true })).toBe(true);
+    expect(key('keyup')).toBe(true);
+    // The hold is over: with no call the key is anyone's again
+    expect(key('keydown')).toBe(false);
+    expect(key('keyup')).toBe(false);
+  });
+
+  it('the window losing focus ends the hold: the microphone closes and the key that comes up later is left alone', () => {
+    expect(key('keydown')).toBe(true);
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    expect(raw.track.enabled).toBe(false);
+    expect(useVoiceStore.getState().pttActive).toBe(false);
+    expect(key('keydown', { repeat: true })).toBe(false);
+    expect(key('keyup')).toBe(false);
+  });
 });
