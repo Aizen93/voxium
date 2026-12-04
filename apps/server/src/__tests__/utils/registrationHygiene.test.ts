@@ -32,6 +32,10 @@ const announce = vi.hoisted(() => vi.fn());
 vi.mock('../../utils/accountDeletion', () => ({ announceConversationsOfDeletedAccount: (...a: unknown[]) => announce(...a) }));
 const deleteBlobs = vi.hoisted(() => vi.fn());
 vi.mock('../../utils/attachmentBlobs', () => ({ deleteAttachmentBlobs: (...a: unknown[]) => deleteBlobs(...a) }));
+// The purge of the messages nobody can reach any more (utils/unreachableRows.test.ts):
+// here only when and for what the sweep asks for it
+const purgeAfter = vi.hoisted(() => vi.fn());
+vi.mock('../../utils/unreachableRows', () => ({ purgeUnreachableAfterEvent: (...a: unknown[]) => purgeAfter(...a) }));
 const flag = vi.hoisted(() => vi.fn((_name?: string) => false));
 vi.mock('../../utils/featureFlags', () => ({ isFeatureEnabled: (...a: unknown[]) => flag(...(a as [])) }));
 
@@ -148,6 +152,7 @@ describe('registration hygiene sweep — the swept accounts and their conversati
     vi.mocked(prisma.$queryRaw).mockImplementation(defaultQueryRaw);
     vi.mocked(prisma.$transaction).mockImplementation(defaultTransaction);
     deleteBlobs.mockReset();
+    purgeAfter.mockReset();
   });
 
   beforeEach(() => {
@@ -312,6 +317,59 @@ describe('registration hygiene sweep — the swept accounts and their conversati
     expect(deleteBlobs).toHaveBeenCalledWith(['attachments/dm-c-2/f1-encrypted.bin'], '[RegHygiene]', 'the conversations of swept accounts');
     expect(announce).toHaveBeenCalledWith({ kept: ['c-1'], deleted: ['c-2'], attachmentKeys: ['attachments/dm-c-2/f1-encrypted.bin'] }, '[RegHygiene]');
     expect(vi.mocked(announce).mock.invocationCallOrder[0]).toBeGreaterThan(vi.mocked(deleteBlobs).mock.invocationCallOrder[0]);
+  });
+
+  it('after the commit and after the notices: the conversations the batch KEPT, and only those, queued for the purge of unreachable messages', async () => {
+    stage(['u-1', 'u-2'], [{ user1Id: 'u-1', user2Id: 'v-9' }, { user1Id: 'u-2', user2Id: 'v-8' }]);
+    settle
+      .mockImplementationOnce(async () => ({ kept: ['c-1'], deleted: [], attachmentKeys: [] }))
+      .mockImplementationOnce(async () => ({ kept: [], deleted: ['c-2'], attachmentKeys: [] }));
+    let committed = false;
+    vi.mocked(prisma.$transaction).mockImplementation((async (fn: (tx: unknown) => unknown) => {
+      const result = await fn(prisma);
+      committed = true;
+      return result;
+    }) as never);
+    let committedAtPurge: boolean | null = null;
+    purgeAfter.mockImplementation(() => { committedAtPurge = committed; });
+
+    await runRegistrationHygiene();
+
+    expect(committedAtPurge).toBe(true);
+    expect(purgeAfter).toHaveBeenCalledTimes(1);
+    expect(purgeAfter).toHaveBeenCalledWith(['c-1']);
+    expect(vi.mocked(purgeAfter).mock.invocationCallOrder[0]).toBeGreaterThan(vi.mocked(announce).mock.invocationCallOrder[0]);
+  });
+
+  it('a purge that throws, or never settles, is never the sweep\'s failure: one warning, the batch counted', async () => {
+    stage(['u-1'], [{ user1Id: 'u-1', user2Id: 'v-9' }]);
+    settle.mockImplementation(async () => ({ kept: ['c-1'], deleted: [], attachmentKeys: [] }));
+    purgeAfter.mockImplementationOnce(() => { throw new Error('queue broken'); });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await runRegistrationHygiene();
+      expect(result.deletedUsers).toBe(1);
+      expect(result.failedBatch).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith('[RegHygiene] After a batch of the unverified-account deletion, the purge of unreachable messages failed:', 'queue broken');
+
+      purgeAfter.mockImplementationOnce(() => new Promise(() => {}));
+      await expect(runRegistrationHygiene()).resolves.toMatchObject({ deletedUsers: 1 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a batch that fails queues no purge', async () => {
+    stage(['u-1'], [{ user1Id: 'u-1', user2Id: 'v-9' }]);
+    settle.mockImplementation(async () => ({ kept: ['c-1'], deleted: [], attachmentKeys: [] }));
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce(Object.assign(new Error('boom'), { code: 'P2028' }));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await runRegistrationHygiene();
+      expect(purgeAfter).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it('a step that throws after a batch committed is a warning: the batch stays counted, its other step still runs and the next batch is taken', async () => {

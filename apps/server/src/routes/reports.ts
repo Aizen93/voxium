@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import { rateLimitReport } from '../middleware/rateLimiter';
 import { prisma } from '../utils/prisma';
-import { BadRequestError, ForbiddenError, NotFoundError, violatesUniqueIndex } from '../utils/errors';
+import { BadRequestError, ForbiddenError, NotFoundError, violatesForeignKey, violatesUniqueIndex } from '../utils/errors';
 import { sanitizeText } from '../utils/sanitize';
 import { isAboveFloor, readConversationView } from '../utils/conversationVisibility';
 import { getIO } from '../websocket/socketServer';
@@ -218,6 +218,12 @@ reportsRouter.post('/', rateLimitReport, async (req: Request, res: Response, nex
       // primary key, an index added later) is not a duplicate report and
       // surfaces as the error it is.
       if (violatesPendingReportIndex(err)) throw new BadRequestError(DUPLICATE_REPORT_MESSAGE);
+      // The message read above can be deleted before this insert (its
+      // author's delete, a moderator's, the purge of messages nobody can
+      // reach): the report's key to it refuses the insert, and the reporter
+      // gets the answer of a message that does not exist. Only that key: any
+      // other refused key surfaces as the error it is.
+      if (violatesForeignKey(err, 'reports_message_id_fkey')) throw new NotFoundError('Message');
       throw err;
     }
 

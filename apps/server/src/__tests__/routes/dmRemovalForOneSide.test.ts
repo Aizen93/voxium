@@ -74,6 +74,11 @@ vi.mock('../../utils/s3', () => ({
 
 vi.mock('../../utils/uploadVerification', () => ({ verifyAttachmentUploads: vi.fn().mockResolvedValue(undefined) }));
 
+// The purge of the messages nobody can reach any more (its own suites:
+// utils/unreachableRows.test.ts): here only when the route asks for it
+const mockPurgeAfterEvent = vi.hoisted(() => vi.fn());
+vi.mock('../../utils/unreachableRows', () => ({ purgeUnreachableAfterEvent: (...args: unknown[]) => mockPurgeAfterEvent(...args) }));
+
 vi.mock('../../utils/prisma', () => ({
   prisma: {
     conversation: { findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), delete: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn() },
@@ -149,6 +154,7 @@ beforeEach(() => {
   mockEndDMCallIfParticipant.mockReset().mockImplementation(async () => { io.order.push('end call of the remover'); return []; });
   vi.mocked(prisma.conversationRead.findMany).mockResolvedValue([]);
   mockDeleteFromS3.mockReset().mockImplementation(async (keys: string[]) => { io.order.push('delete files'); return keys.length; });
+  mockPurgeAfterEvent.mockReset().mockImplementation(() => { io.order.push('purge queued'); });
   lifecycle.removeConversationForUser.mockReset().mockImplementation(async () => {
     io.order.push('removal');
     return { deleted: false, clearedUntil: null, attachmentKeys: [] };
@@ -390,6 +396,75 @@ describe('DELETE /dm/:id — removal for the caller only', () => {
       expect(errorLog).toHaveBeenCalledWith('[DM] Conversation conv-1 removed, but the local room leave failed:', 'local adapter failed');
       expect(errorLog).toHaveBeenCalledWith('[DM] Conversation conv-1 removed, but the cluster room leave failed:', 'cluster adapter failed');
     });
+  });
+});
+
+describe('DELETE /dm/:id — the messages nobody can reach any more', () => {
+  beforeEach(() => {
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValue(conversation() as any);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const keptWithFloor = () => lifecycle.removeConversationForUser.mockImplementationOnce(async () => {
+    io.order.push('removal');
+    return { deleted: false, clearedUntil: FLOOR, attachmentKeys: [] };
+  });
+
+  it('a removal that raised a floor in a conversation it kept queues ONE purge for that conversation, after the commit and after every notice', async () => {
+    keptWithFloor();
+
+    const res = await request(createApp()).delete('/api/v1/dm/conv-1?clearHistory=true');
+
+    expect(res.status).toBe(200);
+    expect(mockPurgeAfterEvent).toHaveBeenCalledTimes(1);
+    expect(mockPurgeAfterEvent).toHaveBeenCalledWith(['conv-1']);
+    expect(io.order).toEqual(['removal', 'end call of the remover', 'emit dm:conversation:deleted', 'purge queued']);
+  });
+
+  it.each([
+    ['a hide without a floor (no flag)', '', { deleted: false, clearedUntil: null }],
+    ['a clear that set no floor (an empty conversation)', '?clearHistory=true', { deleted: false, clearedUntil: null }],
+    ['a conversation really deleted (its rows went with it)', '?clearHistory=true', { deleted: true, clearedUntil: FLOOR }],
+  ])('%s: no purge', async (_name, query, removal) => {
+    lifecycle.removeConversationForUser.mockResolvedValueOnce({ ...removal, attachmentKeys: [] });
+
+    const res = await request(createApp()).delete(`/api/v1/dm/conv-1${query}`);
+
+    expect(res.status).toBe(200);
+    expect(mockPurgeAfterEvent).not.toHaveBeenCalled();
+  });
+
+  it('a removal that fails queues no purge', async () => {
+    lifecycle.removeConversationForUser.mockRejectedValueOnce(new Error('db gone'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect((await request(createApp()).delete('/api/v1/dm/conv-1?clearHistory=true')).status).toBe(500);
+    expect(mockPurgeAfterEvent).not.toHaveBeenCalled();
+  });
+
+  it('never awaited: a purge that never settles holds back neither the answer nor a notice', async () => {
+    keptWithFloor();
+    mockPurgeAfterEvent.mockImplementationOnce(() => new Promise(() => {}));
+
+    const res = await request(createApp()).delete('/api/v1/dm/conv-1?clearHistory=true');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({ success: true, message: 'Conversation deleted', data: { clearedUntil: '2026-11-10T10:00:00.000Z' } });
+    expect(dmRoomEmits('dm:conversation:deleted')).toHaveLength(1);
+  });
+
+  it('a purge that throws fails nothing: the answer and the notices stand, one line names the step', async () => {
+    keptWithFloor();
+    mockPurgeAfterEvent.mockImplementationOnce(() => { throw new Error('queue broken'); });
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await request(createApp()).delete('/api/v1/dm/conv-1?clearHistory=true');
+
+    expect(res.status).toBe(200);
+    expect(dmRoomEmits('dm:conversation:deleted')).toHaveLength(1);
+    expect(errorLog).toHaveBeenCalledWith('[DM] Conversation conv-1 removed, but the purge of unreachable messages failed:', 'queue broken');
   });
 });
 

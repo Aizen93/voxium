@@ -1843,7 +1843,9 @@
     "callAbortPeerMustUpdate": "通话已结束:{{name}}的应用无法进行安全通话。请对方更新 Voxium。",
     "callAbortPeerNotE2E": "通话已结束:{{name}}尚未设置加密,无法建立安全通话。",
     "callAbortSignalingFailed": "通话已结束:安全通话建立失败。请重试。",
-    "callNotReady": "暂时无法发起安全通话——此设备仍在设置加密。请稍后重试。"
+    "callNotReady": "暂时无法发起安全通话——此设备仍在设置加密。请稍后重试。",
+    "callConnectFailed": "无法接通通话：两台设备无法建立直接连接。",
+    "callConnectionLost": "通话已断开连接。请结束通话并重新发起。"
   },
   "people": {
     "title": "成员",
