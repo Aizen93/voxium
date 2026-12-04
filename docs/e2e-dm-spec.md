@@ -2114,7 +2114,12 @@ The table is capped per account (`MESSAGE_KEY_STORE_CAP`) and reaching it
 **refuses new uploads rather than evicting old ones**. Every other capped table
 here can be refilled — a key share can be re-sent — but nothing can regenerate a
 Megolm key nobody holds, so eviction destroys history irrecoverably while
-refusing costs only keys the client still has locally.
+refusing costs only keys the client still has locally. Apart from an account
+deletion and an identity reset (§16.1), the server removes backups only when
+their scope no longer exists (a conversation id that names no conversation,
+or `ch:` and an id that names no secure channel), in a nightly job an
+administrator switches on: such an id never comes back, so those rows open
+nothing for anyone.
 
 That binding is load-bearing. Without it a server could move rows between
 conversations, and a restoring client would decrypt one conversation's history
@@ -2151,7 +2156,10 @@ whole session rather than only the part the uploading device happened to see.
   read, as long as the device still holds the same account key: before each
   page request the vault records that key's public half, the page's cursor
   and the number of requests made so far, this one included (`history_pull`,
-  §7), and the record is dropped once the pull reaches the end or the cap. A
+  §7), and the record is dropped once the pull reaches the end or the cap.
+  The listing's cursor is a position: a page holds the account's rows whose
+  id is greater than the cursor, in id order, so a cursor whose row the
+  server removed meanwhile still reads on from where it stood. A
   page that failed is the first, and only, request of the next start until it
   answers. A restore or a device approval that installs an account key
   records a pull from the start in the same step, so a key installed just

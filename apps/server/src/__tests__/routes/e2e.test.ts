@@ -3567,6 +3567,16 @@ let mkCreatedSeq = 0;
 function seedMessageKeys(rows: MessageKeyRow[]) {
   const match = (r: MessageKeyRow, where: Record<string, any> = {}) => {
     if (where.userId !== undefined && r.userId !== where.userId) return false;
+    if (where.id !== undefined) {
+      const f = where.id;
+      // the listing's position: string order, as the mock sorts (the database
+      // compares and sorts under one collation too)
+      if (f && typeof f.gt === 'string' && Object.keys(f).length === 1) {
+        if (!(r.id > f.gt)) return false;
+      } else {
+        throw new Error(`unmodelled id filter: ${JSON.stringify(f)}`);
+      }
+    }
     if (where.sessionId !== undefined) {
       const s = where.sessionId;
       if (typeof s === 'string') {
@@ -3604,9 +3614,14 @@ function seedMessageKeys(rows: MessageKeyRow[]) {
     // Prisma's cursor is INCLUSIVE and positions within the filtered, ordered
     // set; `skip` then steps past it. Modelling both separately means a handler
     // that forgot `skip: 1` re-serves the cursor row on the next page — which
-    // the pagination walk below sees as a duplicate.
+    // the pagination walk below sees as a duplicate. A cursor whose row does
+    // not exist answers NO row at all, as Prisma does on PostgreSQL (its
+    // position is read from that row): the route no longer uses it, and a
+    // handler that went back to it fails the tests of a cursor row that is gone.
     const cursorId = args?.cursor?.id;
-    if (cursorId !== undefined) list = list.filter((r) => r.id >= cursorId);
+    if (cursorId !== undefined) {
+      list = rows.some((r) => r.id === cursorId) ? list.filter((r) => r.id >= cursorId) : [];
+    }
     if (typeof args?.skip === 'number') list = list.slice(args.skip);
     if (typeof args?.take === 'number') list = list.slice(0, args.take);
     return list.map((r) => ({ ...r }));
@@ -4336,17 +4351,82 @@ describe('E2E routes — GET /message-keys', () => {
   it("scopes by session even when the cursor names another account's row", async () => {
     // The cursor positions a page; it must never be what scopes it. Handing in
     // a foreign row id is the cheapest way to try to walk someone else's table,
-    // and it has to come back with nothing of theirs. (Positioning from a row
-    // you do not own also just costs you one of your own — harmless, and not
-    // something the server should paper over: the client only ever echoes back
-    // a cursor we handed it.)
+    // and it has to come back with nothing of theirs: only the caller's own
+    // rows after that position, every one of them.
     seedMessageKeys([mkRow(1, 'user-9'), mkRow(2, 'user-1'), mkRow(3, 'user-1'), mkRow(4, 'user-9')]);
 
     const res = await request(createApp()).get('/api/v1/e2e/message-keys?cursor=mkrow-0001-user-9');
 
     expect(res.status).toBe(200);
-    expect(res.body.data.keys).toEqual([expect.objectContaining({ id: 'mkrow-0003-user-1' })]);
+    expect(res.body.data.keys.map((k: { id: string }) => k.id)).toEqual(['mkrow-0002-user-1', 'mkrow-0003-user-1']);
+    expect(res.body.data.nextCursor).toBeNull();
     expect(JSON.stringify(res.body)).not.toContain('user-9');
+  });
+
+  describe('the cursor is a position, whether or not its row still exists', () => {
+    it('a cursor whose row is gone returns the rows after its place, not an empty last page', async () => {
+      // the rows k_1 k_2 k_3 k_5 k_6 k_7 k_8, and k_3 deleted after the client
+      // was handed it as its cursor (a backup of a scope that no longer exists)
+      seedMessageKeys([1, 2, 5, 6, 7, 8].map((seq) => mkRow(seq, 'user-1')));
+
+      const res = await request(createApp()).get('/api/v1/e2e/message-keys?cursor=mkrow-0003-user-1');
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.keys.map((k: { id: string }) => k.id)).toEqual([
+        'mkrow-0005-user-1', 'mkrow-0006-user-1', 'mkrow-0007-user-1', 'mkrow-0008-user-1',
+      ]);
+      expect(res.body.data.nextCursor).toBeNull();
+    });
+
+    it('a cursor that names no row at all, past every row, is an empty last page', async () => {
+      seedMessageKeys([mkRow(1, 'user-1'), mkRow(2, 'user-1')]);
+
+      const res = await request(createApp()).get('/api/v1/e2e/message-keys?cursor=mkrow-9999-user-1');
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ keys: [], nextCursor: null });
+    });
+
+    it('the last row of a full page deleted before the next request: the walk still reads every row left, once', async () => {
+      const mine = E2E_LIMITS.MESSAGE_KEY_PAGE_MAX * 2 + 5;
+      const store = seedMessageKeys(interleavedMessageKeys(mine));
+      const app = createApp();
+
+      const first = await request(app).get('/api/v1/e2e/message-keys');
+      const cursor = first.body.data.nextCursor as string;
+      // a full page: its cursor is its last row
+      expect(first.body.data.keys).toHaveLength(E2E_LIMITS.MESSAGE_KEY_PAGE_MAX);
+      expect(cursor).toBe(first.body.data.keys[E2E_LIMITS.MESSAGE_KEY_PAGE_MAX - 1].id);
+      store.splice(store.findIndex((r) => r.id === cursor), 1);
+
+      const keys = [...first.body.data.keys];
+      let next: string | null = cursor;
+      let requests = 1;
+      while (next !== null) {
+        const res = await request(app).get(`/api/v1/e2e/message-keys?cursor=${next}`);
+        requests++;
+        expect(res.status).toBe(200);
+        keys.push(...res.body.data.keys);
+        next = res.body.data.nextCursor;
+        expect(requests).toBeLessThan(10);
+      }
+
+      expect(keys).toHaveLength(mine);
+      expect(new Set(keys.map((k: { id: string }) => k.id)).size).toBe(mine);
+      // 200 + 200 + 5: the deleted row was already on the first page
+      expect(requests).toBe(3);
+    });
+
+    it('the first page asks for the caller\'s rows with no position', async () => {
+      seedMessageKeys([mkRow(1, 'user-1'), mkRow(2, 'user-1')]);
+
+      const res = await request(createApp()).get('/api/v1/e2e/message-keys');
+
+      expect(res.body.data.keys.map((k: { id: string }) => k.id)).toEqual(['mkrow-0001-user-1', 'mkrow-0002-user-1']);
+      const args = vi.mocked(prisma.e2EMessageKeyBackup.findMany).mock.calls[0][0] as Record<string, unknown>;
+      expect(args.where).toEqual({ userId: 'user-1' });
+      expect(Object.keys(args).sort()).toEqual(['orderBy', 'select', 'take', 'where']);
+    });
   });
 
   it('rejects a malformed cursor', async () => {
@@ -4375,19 +4455,22 @@ describe('E2E routes — GET /message-keys', () => {
     // `orderBy` — the mock sorts by id itself, so a non-total order (createdAt
     // alone, say, which repeats across rows written in one batch) looks fine
     // here and silently skips or repeats rows against a real database.
+    //
+    // And the position: `id > cursor` in the WHERE, never Prisma's `cursor`
+    // with `skip`, which answers nothing once the cursor's row is gone.
     seedMessageKeys([mkRow(1, 'user-1')]);
 
     await request(createApp()).get('/api/v1/e2e/message-keys?cursor=mkrow-0001-user-1');
 
-    expect(prisma.e2EMessageKeyBackup.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { userId: 'user-1' },
-        orderBy: { id: 'asc' },
-        take: E2E_LIMITS.MESSAGE_KEY_PAGE_MAX + 1,
-        cursor: { id: 'mkrow-0001-user-1' },
-        skip: 1,
-      })
-    );
+    const args = vi.mocked(prisma.e2EMessageKeyBackup.findMany).mock.calls[0][0] as Record<string, unknown>;
+    expect(args).toEqual({
+      where: { userId: 'user-1', id: { gt: 'mkrow-0001-user-1' } },
+      select: { id: true, conversationId: true, sessionId: true, blob: true, createdAt: true },
+      orderBy: { id: 'asc' },
+      take: E2E_LIMITS.MESSAGE_KEY_PAGE_MAX + 1,
+    });
+    expect(args).not.toHaveProperty('cursor');
+    expect(args).not.toHaveProperty('skip');
   });
 });
 

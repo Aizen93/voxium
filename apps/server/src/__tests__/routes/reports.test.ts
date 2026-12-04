@@ -599,6 +599,90 @@ describe('Report Routes — the duplicate the look cannot see', () => {
   });
 });
 
+// ─── A message deleted between the look and the insert ──────────────────────
+// The route reads the message, then inserts the report: a delete in between
+// (its author's, a moderator's, the purge of messages nobody can reach) makes
+// the report's key to the message refuse the insert. The reporter gets the
+// route's own answer for a message that does not exist.
+
+describe('Report Routes — a message deleted between the look and the insert', () => {
+  const REASON = 'Harassing other members in the channel';
+  const MESSAGE = {
+    id: 'msg-1', content: 'hi', encrypted: false, channelId: 'ch-1', conversationId: null, authorId: 'user-2',
+    createdAt: new Date('2026-11-11T10:00:00.000Z'), channel: { serverId: 'srv-1', secure: false },
+  };
+  /** What the pg adapter throws for a refused foreign key of `reports` (the shape of the webhooks tests, copied from a real one). */
+  const p2003 = (constraint: string) => Object.assign(new Error(`Foreign key constraint violated on the constraint: \`${constraint}\``), {
+    name: 'PrismaClientKnownRequestError',
+    code: 'P2003',
+    meta: {
+      modelName: 'Report',
+      driverAdapterError: { name: 'DriverAdapterError', cause: { originalCode: '23503', kind: 'ForeignKeyConstraintViolation', constraint: { index: constraint } } },
+    },
+  });
+  const send = () => request(createApp()).post('/api/v1/reports').send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: REASON });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(prisma.report.count).mockResolvedValue(1 as any);
+    vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user-2', username: 'bob' } as any);
+    vi.mocked(prisma.report.findFirst).mockResolvedValue(null as any);
+    vi.mocked(prisma.message.findUnique).mockResolvedValue(MESSAGE as any);
+    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+  });
+
+  it('the report\'s key to the message refused: the answer of a missing message, word for word, and nothing announced', async () => {
+    vi.mocked(prisma.message.findUnique).mockResolvedValueOnce(null as any);
+    const missing = await send();
+    expect(prisma.report.create).not.toHaveBeenCalled();
+
+    vi.mocked(prisma.report.create).mockRejectedValueOnce(p2003('reports_message_id_fkey'));
+    const raced = await send();
+
+    expect(raced.status).toBe(404);
+    expect(raced.status).toBe(missing.status);
+    expect(raced.body).toEqual(missing.body);
+    expect(raced.body.error).toBe('Message not found');
+    expect(prisma.report.count).not.toHaveBeenCalled();
+    expect(mockEmit).not.toHaveBeenCalled();
+  });
+
+  it('the same refusal named only in the error\'s message is answered the same', async () => {
+    vi.mocked(prisma.report.create).mockRejectedValueOnce(Object.assign(new Error('Foreign key constraint violated on the constraint: `reports_message_id_fkey`'), { code: 'P2003' }));
+
+    const res = await send();
+
+    expect(res.status).toBe(404);
+    expect(res.body.error).toBe('Message not found');
+  });
+
+  it('another key refused (the reported account deleted meanwhile) surfaces as the 500 it is', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.mocked(prisma.report.create).mockRejectedValueOnce(p2003('reports_reported_user_id_fkey'));
+      const res = await send();
+
+      expect(res.status).toBe(500);
+      expect(res.body.error).not.toBe('Message not found');
+      expect(mockEmit).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('the pending-report unique violation of a message report is still the duplicate answer', async () => {
+    vi.mocked(prisma.report.create).mockRejectedValueOnce(Object.assign(new Error('Unique constraint failed'), {
+      code: 'P2002',
+      meta: { driverAdapterError: { cause: { originalCode: '23505', kind: 'UniqueConstraintViolation', constraint: { index: 'reports_pending_message_key' } } } },
+    }));
+
+    const res = await send();
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('You already have a pending report against this target');
+  });
+});
+
 // ─── The reported username, kept on the report (#48) ────────────────────────
 // A report outlives the account it concerns once that account is deleted,
 // and is then shown by the username written here when it is filed.
