@@ -50,7 +50,7 @@ const NOT_YET_DESCRIBED: Array<{ file: string; count: number; reason: string }> 
   { file: 'websocket/latestStateLimit.ts', count: 1, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/socketServer.ts', count: 16, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceCluster.ts', count: 6, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/voiceHandler.ts', count: 33, reason: 'socket code, moves to the helper next' },
+  { file: 'websocket/voiceHandler.ts', count: 31, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceRelay.ts', count: 6, reason: 'socket code, moves to the helper next' },
 ];
 

@@ -8,7 +8,7 @@ vi.mock('../../utils/redis', () => ({ NODE_ID: () => 'node-under-test', getRedis
 import {
   JOBS, JOB_MODES, JOB_RUNS_KEPT, JOB_QUIET_RECORD_INTERVAL_MS, JOB_WARNING_INTERVAL_MS, JOB_STORE_TIMEOUT_MS, JOB_ERROR_MAX,
   jobDefinition, runJob, runJobWith, runJobByHand, setJobStore, resetJobMemory, checkJobSummary, noteClusterLock, modeOf, resultOf,
-  jobOverdueAfterMs, nextJobSlot,
+  jobOverdueAfterMs, nextJobSlot, jobModeNow,
   type JobDefinition, type JobRunRecord, type JobStore,
 } from '../../utils/jobs';
 
@@ -70,12 +70,13 @@ afterEach(() => {
 });
 
 describe('the registry', () => {
-  it('is a closed list of the nine scheduled jobs, each named once in kebab-case', () => {
+  it('is a closed list of the ten scheduled jobs, each named once in kebab-case', () => {
     const names = JOBS.map((j) => j.name);
     expect(names).toEqual([
-      'presence-reaper', 'voice-reaper', 'attachment-cleanup', 'registration-hygiene', 'orphan-cleanup',
+      'presence-reaper', 'voice-reaper', 'attachment-cleanup', 'registration-hygiene', 'unreachable-rows', 'orphan-cleanup',
       'report-retention', 'key-share-sweep', 'session-sweep', 'discovery-cycle',
     ]);
+    expect(new Set(names).size).toBe(names.length);
     for (const name of names) expect(name).toMatch(/^[a-z]+(-[a-z]+)*$/);
     expect(jobDefinition('nope')).toBeUndefined();
     expect(jobDefinition('session-sweep')?.title).toBe('Session sweep');
@@ -94,11 +95,48 @@ describe('the registry', () => {
     }
   });
 
-  it('no job of this registry has a count mode yet, and every one starts on', () => {
+  it('only the purge of unreachable messages has a count mode, and it starts in it; every other job starts on', () => {
     for (const job of JOBS) {
-      expect(job.supportsCountOnly, job.name).toBe(false);
-      expect(job.defaultMode, job.name).toBe('on');
+      const counting = job.name === 'unreachable-rows';
+      expect(job.supportsCountOnly, job.name).toBe(counting);
+      expect(job.defaultMode, job.name).toBe(counting ? 'count' : 'on');
     }
+  });
+
+  it('the purge of unreachable messages: a daily slot of its own before the object-store backstop, its counts declared, its summary accepted', () => {
+    const job = jobDefinition('unreachable-rows')!;
+    expect(job).toMatchObject({
+      title: 'Unreachable messages',
+      schedule: { kind: 'daily', hour: 4, minute: 45 },
+      scheduleText: 'Daily at 04:45 (server time)',
+      switchable: true,
+      notSwitchableReason: null,
+      recording: 'every-run',
+    });
+    // no other job's slot, and before 05:00 (the orphan sweep reclaims a file whose delete failed)
+    const slots = JOBS.filter((j) => j.schedule.kind === 'daily' && j.name !== job.name).map((j) => j.schedule as { hour: number; minute: number });
+    expect(slots.some((s) => s.hour === 4 && s.minute === 45)).toBe(false);
+    expect(jobDefinition('orphan-cleanup')!.schedule).toEqual({ kind: 'daily', hour: 5, minute: 0 });
+    expect(job.description).toMatch(/direct conversation/);
+    expect(job.description).toMatch(/history-key backups/);
+    expect(job.description).toMatch(/Count only/);
+    // true in every mode: the step at the event runs only when the job is On,
+    // the nightly pass then takes what it left, and a channel that exists but
+    // is not secure is named as well
+    expect(job.description).toMatch(/When the job is On, the same deletion of messages also runs right after the removal or the account deletion/);
+    expect(job.description).toMatch(/this nightly pass deletes whatever that step left/);
+    expect(job.description).toMatch(/a channel that no longer exists or is not a secure channel/);
+    expect(job.description).toMatch(/the step after a removal reads and deletes no message/);
+    expect(job.description).not.toMatch(/healthy server|finds none|normally happens/);
+    // the caps it states are the module's own
+    const source = readFileSync(resolve(__dirname, '../../utils/unreachableRows.ts'), 'utf8');
+    for (const cap of ['UNREACHABLE_NIGHT_MAX_MESSAGES', 'UNREACHABLE_NIGHT_MAX_BACKUPS']) {
+      const value = Number(new RegExp(`export const ${cap} = ([\\d_]+);`).exec(source)![1].replace(/_/g, ''));
+      expect(job.description, cap).toContain(value.toLocaleString('en-US'));
+    }
+    const summary = { conversations: 2, messages: 1200, files: 3, skippedLocked: 1, backups: 40, backupScopes: 2, otherShape: 5, capped: 1 };
+    expect(checkJobSummary(job.counts, summary)).toEqual(summary);
+    expect(checkJobSummary(job.counts, { ...summary, conversationId: 'conv-1' })).toBe('refused');
   });
 
   it('describes every job in a few plain sentences, and declares what its summary may hold', () => {
@@ -563,6 +601,48 @@ describe('the wrapper: the bound of a job recorded on change (the 60-second reap
   });
 });
 
+describe('the mode of the work a job does outside its runs (jobModeNow)', () => {
+  it('reads the stored mode at EACH call, and records nothing', async () => {
+    store.modes.set('unreachable-rows', 'on');
+    expect(await jobModeNow('unreachable-rows')).toBe('on');
+    store.modes.set('unreachable-rows', 'count');
+    expect(await jobModeNow('unreachable-rows')).toBe('count');
+    store.modes.set('unreachable-rows', 'off');
+    expect(await jobModeNow('unreachable-rows')).toBeNull();
+    expect(store.readMode).toHaveBeenCalledTimes(3);
+    expect(store.insertRun).not.toHaveBeenCalled();
+  });
+
+  it('no stored mode is the default (count for the purge); a missing settings table too, with its warning', async () => {
+    expect(await jobModeNow('unreachable-rows')).toBe('count');
+    store.readMode.mockRejectedValueOnce(missingTable());
+    expect(await jobModeNow('unreachable-rows')).toBe('count');
+    expect(String(warn.mock.calls[0][0])).toContain('because its table does not exist');
+  });
+
+  it('no store at all (a test, a script): the default mode, nothing read', async () => {
+    setJobStore(null);
+    expect(await jobModeNow('unreachable-rows')).toBe('count');
+  });
+
+  it('a mode that cannot be read is null, never the default, with one error line an hour; it never throws', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    store.readMode.mockRejectedValue(new Error('connection terminated'));
+    await expect(jobModeNow('unreachable-rows')).resolves.toBeNull();
+    await expect(jobModeNow('unreachable-rows')).resolves.toBeNull();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(String(error.mock.calls[0][0])).toBe('[Jobs] The mode of unreachable-rows could not be read; the work it does outside its runs is not done: connection terminated');
+    expect(store.insertRun).not.toHaveBeenCalled();
+  });
+
+  it('a stored value the job cannot run in is null', async () => {
+    store.modes.set('unreachable-rows', 'paused');
+    expect(await jobModeNow('unreachable-rows')).toBeNull();
+    store.modes.set('orphan-cleanup', 'count');
+    expect(await jobModeNow('orphan-cleanup')).toBeNull();
+  });
+});
+
 describe('a run an administrator asks for (runJobByHand)', () => {
   it('refuses a job that is switched off with a 409 and runs and records nothing', async () => {
     store.modes.set('orphan-cleanup', 'off');
@@ -681,10 +761,19 @@ describe('the server sets the store before any job starts', () => {
     expect(set).toBeGreaterThan(index.indexOf('await prisma.$connect();'));
     for (const start of [
       'startPresenceReaper(', 'initVoiceCluster(', 'startAttachmentCleanup();', 'startKeyShareCleanup();', 'startSessionSweep();',
-      'startRegistrationHygiene();', 'startOrphanCleanup();', 'startReportRetention();', 'startDiscoveryStats();',
+      'startRegistrationHygiene();', 'startUnreachableRows();', 'startOrphanCleanup();', 'startReportRetention();', 'startDiscoveryStats();',
     ]) {
       const at = index.indexOf(start, index.indexOf('async function main'));
       expect(at, start).toBeGreaterThan(set);
+    }
+  });
+
+  it('every daily job started at boot is stopped at shutdown', () => {
+    const index = readFileSync(resolve(__dirname, '../../index.ts'), 'utf8');
+    const shutdown = index.indexOf('const shutdown = async');
+    expect(shutdown).toBeGreaterThan(0);
+    for (const stop of ['stopAttachmentCleanup();', 'stopRegistrationHygiene();', 'stopUnreachableRows();', 'stopOrphanCleanup();', 'stopReportRetention();']) {
+      expect(index.indexOf(stop, shutdown), stop).toBeGreaterThan(shutdown);
     }
   });
 });

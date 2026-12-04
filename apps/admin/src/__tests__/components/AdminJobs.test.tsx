@@ -272,6 +272,47 @@ describe('AdminJobs — the switch', () => {
   });
 });
 
+describe('AdminJobs — a job born in Count only (the purge of unreachable messages)', () => {
+  const UNREACHABLE = job({
+    name: 'unreachable-rows', title: 'Unreachable messages',
+    description: 'Deletes the messages of a direct conversation that every remaining participant has removed with its history cleared. In Count only, the mode it starts in, nothing is deleted anywhere.',
+    schedule: { kind: 'daily', hour: 4, minute: 45 }, scheduleText: 'Daily at 04:45 (server time)',
+    supportsCountOnly: true, defaultMode: 'count', mode: 'count',
+    lastRun: run({ id: 12, mode: 'count', summary: { conversations: 2, messages: 1200, files: 3, skippedLocked: 0, backups: 40, backupScopes: 2, otherShape: 5, capped: 0 } }),
+    nextRunAt: '2026-11-28T04:45:00.000Z',
+  });
+
+  it('shows it counting, with its schedule, and offers Off and On to a superadmin', async () => {
+    store.jobs = [SESSIONS, UNREACHABLE];
+    await renderJobs();
+    const card = cardOf('unreachable-rows');
+    expect(card.textContent).toContain('Unreachable messages');
+    expect(card.textContent).toContain('Daily at 04:45 (server time)');
+    expect(card.querySelector('[data-testid="job-mode"]')!.textContent).toBe('Count only');
+    expect(Array.from(modeGroup('Unreachable messages')!.querySelectorAll('button')).map((b) => b.textContent)).toEqual(['Switch off', 'Switch on']);
+  });
+
+  it('its count-mode runs show what it would have deleted, number by number', async () => {
+    store.jobs = [UNREACHABLE];
+    store.jobRuns = { 'unreachable-rows': { runs: [UNREACHABLE.lastRun!], nextCursor: null, loading: false, error: false } };
+    await renderJobs();
+    await click(cardOf('unreachable-rows').querySelector('button[aria-expanded]')!);
+    const row = runsTable('Unreachable messages')!.querySelector('[data-run-id="12"]')!;
+    expect(row.textContent).toContain('Count only');
+    expect(row.textContent).toContain('conversations: 2, messages: 1200, files: 3, skippedLocked: 0, backups: 40, backupScopes: 2, otherShape: 5, capped: 0');
+  });
+
+  it('switching it on goes through the confirmation and sends on', async () => {
+    store.jobs = [UNREACHABLE];
+    await renderJobs();
+    await click(modeButton('Unreachable messages', 'Switch on')!);
+    expect(getByRole('dialog').textContent).toContain('Switch "Unreachable messages" on');
+    await click(inDialog('Switch on'));
+    await flush();
+    expect(store.setJobMode).toHaveBeenCalledWith('unreachable-rows', 'on');
+  });
+});
+
 describe('AdminJobs — the runs', () => {
   it('opening a job asks for its runs and shows them, with their counts and a failure\'s error', async () => {
     await renderJobs();

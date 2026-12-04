@@ -28,6 +28,8 @@ import { settleConversationsOfDeletedAccount, type DeletedAccountConversations }
 import { settleReportsOfDeletedAccounts } from './reportSettlement';
 import { announceConversationsOfDeletedAccount } from './accountDeletion';
 import { deleteAttachmentBlobs } from './attachmentBlobs';
+import { purgeUnreachableAfterEvent } from './unreachableRows';
+import { describeCaughtError } from './loggableError';
 import { IP_RECORD_RETENTION_DAYS } from '@voxium/shared';
 import { runJob, resultOf, type JobRun } from './jobs';
 
@@ -374,6 +376,16 @@ async function deleteStaleUnverifiedAccounts(
       await announceConversationsOfDeletedAccount(committed.conversations, '[RegHygiene]');
     } catch (err) {
       console.warn('[RegHygiene] After a batch of the unverified-account deletion, the notices of its direct conversations failed:', err instanceof Error ? err.message : err);
+    }
+    // The conversations kept for the other person: what lies at or below
+    // that person's floor, when they have one, now reaches nobody, and is
+    // deleted in the background, after the notices (utils/unreachableRows.ts;
+    // never awaited, and no statement on messages unless the job
+    // `unreachable-rows` is on)
+    try {
+      purgeUnreachableAfterEvent(committed.conversations.kept);
+    } catch (err) {
+      console.warn('[RegHygiene] After a batch of the unverified-account deletion, the purge of unreachable messages failed:', describeCaughtError(err));
     }
   }
   return { deletedIds, failedBatch: null };

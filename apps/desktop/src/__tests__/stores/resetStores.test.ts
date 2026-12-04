@@ -104,6 +104,7 @@ import { clearedFloorOf, isAtOrBelowClearedFloor } from '../../services/e2e/clea
 import { applyClearedFloor, clearedHistoryPurgesSettled } from '../../services/dmClearedHistory';
 import { resetCacheSweep } from '../../services/cacheSweep';
 import { handleMessageBulkDeleted, isPurgedWebhookMessage, UNREAD_REFRESH_DEBOUNCE_MS } from '../../services/webhookSocketHandlers';
+import { admitOccupancyEvent, _occupancyStateForTests } from '../../stores/voiceOccupancy';
 import type { Server, ServerMember, Conversation, Friendship, Message } from '@voxium/shared';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
@@ -414,6 +415,16 @@ describe('resetAccountStores (HIGH-14b)', () => {
     // chatStore setter
     useChatStore.getState().setReplyingTo(fakeMessage);
     expect(useChatStore.getState().replyingTo).toBe(fakeMessage);
+  });
+
+  it('forgets what the voice occupancy lists reflected, which lives outside the store too', () => {
+    useVoiceStore.getState().setChannelUsers('vc-ov', [], 'srv-1', undefined, 1_790_000_000_000_001);
+    admitOccupancyEvent('vc-ov', 'u-1', 1_790_000_000_000_002);
+    expect(_occupancyStateForTests('vc-ov')).toBeDefined();
+
+    resetAccountStores();
+
+    expect(_occupancyStateForTests('vc-ov')).toBeUndefined();
   });
 
   it('resetting twice in a row is idempotent', () => {

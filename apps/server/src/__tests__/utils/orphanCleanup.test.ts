@@ -300,20 +300,91 @@ describe('orphan sweep — what it deletes', () => {
     expect(mockDeleteMany.mock.calls[0][0]).toHaveLength(50);
   });
 
-  it('pages the attachment table by id cursor instead of reading it whole', async () => {
-    mockList.mockResolvedValue([]);
-    const page = (n: number, from: number) =>
-      Array.from({ length: n }, (_, i) => ({ id: `att-${from + i}`, s3Key: `k-${from + i}` }));
-    mockPrisma.messageAttachment.findMany
-      .mockResolvedValueOnce(page(1000, 0))
-      .mockResolvedValueOnce(page(3, 1000));
+  describe('the referenced-attachment walk pages by position', () => {
+    const attKey = (i: number) => `attachments/ch-a/f${String(i).padStart(5, '0')}-x.png`;
+    const attId = (i: number) => `att-${String(i).padStart(5, '0')}`;
 
-    await runOrphanCleanup();
+    /**
+     * A table that answers `id: { gt }` like PostgreSQL and, like Prisma 7,
+     * answers NOTHING for a `cursor` naming a row that is gone. `afterPage`
+     * runs once the first page has been served (a delete at the boundary).
+     */
+    function table(count: number, afterPage?: (rows: Array<{ id: string; s3Key: string }>) => void) {
+      const rows = Array.from({ length: count }, (_, i) => ({ id: attId(i), s3Key: attKey(i) }));
+      let calls = 0;
+      mockPrisma.messageAttachment.findMany.mockImplementation(async (args: any) => {
+        calls++;
+        let found = [...rows].sort((x, y) => (x.id < y.id ? -1 : 1));
+        if (args.cursor) {
+          const at = found.findIndex((r) => r.id === args.cursor.id);
+          found = at < 0 ? [] : found.slice(at + (args.skip ?? 0));
+        }
+        const gt = args.where?.id?.gt;
+        if (gt !== undefined) found = found.filter((r) => r.id > gt);
+        const page = found.slice(0, args.take);
+        if (calls === 1) afterPage?.(rows);
+        return page;
+      });
+      return rows;
+    }
 
-    expect(mockPrisma.messageAttachment.findMany).toHaveBeenCalledTimes(2);
-    expect(mockPrisma.messageAttachment.findMany.mock.calls[1][0]).toMatchObject({
-      cursor: { id: 'att-999' },
-      skip: 1,
+    function listedAll(count: number) {
+      mockList.mockResolvedValue(Array.from({ length: count }, (_, i) => s3(attKey(i), 30 * DAY)));
+    }
+
+    it('still collects every later key when the last row of a page is deleted before the next page', async () => {
+      table(1003, (rows) => {
+        // the row the first page ended on is deleted (its object stays listed)
+        rows.splice(999, 1);
+      });
+      listedAll(1003);
+
+      const result = await runOrphanCleanup();
+
+      expect(mockPrisma.messageAttachment.findMany).toHaveBeenCalledTimes(2);
+      // every listed object is referenced by the first page or a later one
+      expect(result.orphaned).toBe(0);
+      expect(mockDeleteMany).not.toHaveBeenCalled();
+    });
+
+    it('sends the position in the where and never a cursor or a skip', async () => {
+      table(1003);
+      listedAll(1003);
+
+      await runOrphanCleanup();
+
+      const calls = mockPrisma.messageAttachment.findMany.mock.calls.map((c) => c[0]);
+      expect(calls).toHaveLength(2);
+      expect(calls[0].where).toEqual({ expired: false });
+      expect(calls[1].where).toEqual({ expired: false, id: { gt: attId(999) } });
+      for (const c of calls) {
+        expect(c).not.toHaveProperty('cursor');
+        expect(c).not.toHaveProperty('skip');
+        expect(c.orderBy).toEqual({ id: 'asc' });
+      }
+      expect(mockDeleteMany).not.toHaveBeenCalled();
+    });
+
+    it('reads one short page once, and an empty table once', async () => {
+      table(3);
+      listedAll(3);
+      await runOrphanCleanup();
+      expect(mockPrisma.messageAttachment.findMany).toHaveBeenCalledTimes(1);
+      expect(mockDeleteMany).not.toHaveBeenCalled();
+
+      mockPrisma.messageAttachment.findMany.mockClear();
+      table(0);
+      mockList.mockResolvedValue([]);
+      await runOrphanCleanup();
+      expect(mockPrisma.messageAttachment.findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads a table of exactly one full page with a second, empty request', async () => {
+      table(1000);
+      listedAll(1000);
+      await runOrphanCleanup();
+      expect(mockPrisma.messageAttachment.findMany).toHaveBeenCalledTimes(2);
+      expect(mockDeleteMany).not.toHaveBeenCalled();
     });
   });
 });

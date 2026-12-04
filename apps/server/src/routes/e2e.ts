@@ -1920,18 +1920,26 @@ e2eRouter.get('/message-keys', rateLimitE2EStatus, async (req: Request, res: Res
     // order, it is stable under concurrent inserts (new sessions sort after the
     // page a client already has), and it is opaque to the caller.
     //
-    // The cursor positions the page; it never scopes it. `userId` does that, so
-    // a cursor naming another account's row still returns only our own.
+    // The cursor is a POSITION: the page holds the caller's rows whose id is
+    // greater than it, in id order, whether or not the row it names still
+    // exists. A row can go between two pages (the nightly pass of
+    // utils/unreachableRows.ts deletes the backups of a scope that no longer
+    // exists), and Prisma's `cursor` answers NO row at all when its row is
+    // gone: a device paging its history would read that empty page as the end
+    // and stop importing. `id > cursor` and `ORDER BY id` compare under the
+    // same collation (the column's), so the page starts right after the
+    // cursor's place in the order. The cursor positions the page; it never
+    // scopes it. `userId` does that, so a cursor naming another account's row,
+    // or no row at all, still returns only our own rows after that position.
     const take = E2E_LIMITS.MESSAGE_KEY_PAGE_MAX;
     const rows = await prisma.e2EMessageKeyBackup.findMany({
-      where: { userId },
+      where: cursor ? { userId, id: { gt: cursor } } : { userId },
       select: { id: true, conversationId: true, sessionId: true, blob: true, createdAt: true },
       orderBy: { id: 'asc' },
       // One extra row is the cheapest way to know whether another page exists.
       // Without it a full last page is indistinguishable from a full middle
       // one, and the client has to spend a request discovering it is done.
       take: take + 1,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
 
     const hasMore = rows.length > take;

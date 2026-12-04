@@ -534,6 +534,18 @@ describe('inbound keys', () => {
     expect(frameSession.setRemoteKey).toHaveBeenCalledWith('peer', 0, expect.any(Uint8Array));
   });
 
+  it('an announcement of the session already held changes nothing, however it is handed: no vet, no key, no rotation', async () => {
+    await withVettedPeer();
+    const watched = [fetchChannelDeviceLists, fetchDeviceList, encryptToDevice, socketEmit, frameSession.setLocalKey, frameSession.removeRemote];
+    for (const mock of watched) mock.mockClear();
+
+    onParticipantJoined(CH, { id: 'peer', deviceId: PEER_DEVICE, epoch: PEER_EPOCH }, { initialReplay: true });
+    onParticipantJoined(CH, { id: 'peer', deviceId: PEER_DEVICE, epoch: PEER_EPOCH }, { initialReplay: false });
+    await flush();
+
+    for (const mock of watched) expect(mock).not.toHaveBeenCalled();
+  });
+
   it('drops keys with mismatched binding fields (scope, sender, device)', async () => {
     await withVettedPeer();
     for (const bad of [

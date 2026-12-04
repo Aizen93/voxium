@@ -50,6 +50,10 @@ const flag = vi.hoisted(() => vi.fn());
 vi.mock('../../utils/featureFlags', () => ({ isFeatureEnabled: (...a: unknown[]) => flag(...a) }));
 const endCall = vi.hoisted(() => vi.fn());
 vi.mock('../../websocket/dmVoiceHandler', () => ({ endDMCall: (...a: unknown[]) => endCall(...a) }));
+// The purge of the messages nobody can reach any more (utils/unreachableRows.test.ts):
+// here only when and for what the deletion asks for it
+const purgeAfter = vi.hoisted(() => vi.fn());
+vi.mock('../../utils/unreachableRows', () => ({ purgeUnreachableAfterEvent: (...a: unknown[]) => purgeAfter(...a) }));
 
 const io = vi.hoisted(() => {
   const emit = vi.fn();
@@ -139,6 +143,7 @@ beforeEach(() => {
   lockConversations.mockImplementation(() => lazyStatement(order, 'lock:conversations', []));
   flag.mockImplementation((name: string) => { order.push(`flag:${name}`); return false; });
   endCall.mockImplementation(async () => []);
+  purgeAfter.mockImplementation((ids: string[]) => { order.push(`purge:${ids.join(',')}`); });
   io.to.mockImplementation(() => ({ emit: io.emit }));
   io.socketsLeave.mockReset();
   io.localSocketsLeave.mockReset();
@@ -897,6 +902,50 @@ describe('deleteUserAccount', () => {
       expect(io.emit).not.toHaveBeenCalledWith('dm:conversation:read_only', expect.anything());
       expect(endCall).not.toHaveBeenCalled();
       expect(deleteMultipleFromS3).not.toHaveBeenCalled();
+      expect(purgeAfter).not.toHaveBeenCalled();
+    });
+
+    it('the conversations KEPT for the other person, and only those, are queued for the purge of unreachable messages, once, after the commit and after every other step', async () => {
+      settle.mockImplementation(() => lazyStatement(order, 'conversations', { kept: ['conv-k1', 'conv-k2'], deleted: ['conv-d1'], attachmentKeys: [] }));
+      io.to.mockImplementation((room: string) => ({ emit: (event: string, payload: unknown) => { order.push(`emit:${room}:${event}`); io.emit(event, payload); } }));
+
+      await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
+
+      expect(purgeAfter).toHaveBeenCalledTimes(1);
+      expect(purgeAfter).toHaveBeenCalledWith(['conv-k1', 'conv-k2']);
+      const steps = order.filter((step) => !step.startsWith('count:'));
+      expect(steps.indexOf('purge:conv-k1,conv-k2')).toBeGreaterThan(steps.indexOf('txn:end'));
+      // the last step: after the read-only notices, the secure-channel notices and the avatar
+      expect(steps[steps.length - 1]).toBe('purge:conv-k1,conv-k2');
+      expect(steps.indexOf('emit:dm:conv-k1:dm:conversation:read_only')).toBeLessThan(steps.indexOf('purge:conv-k1,conv-k2'));
+    });
+
+    it('no conversation kept (the flag off, or every one deleted): no purge is queued', async () => {
+      settle.mockImplementation(() => lazyStatement(order, 'conversations', { kept: [], deleted: ['conv-d1'], attachmentKeys: [] }));
+
+      await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
+
+      expect(purgeAfter).not.toHaveBeenCalled();
+    });
+
+    it('never awaited: a purge that never settles does not hold the deletion back', async () => {
+      settle.mockImplementation(() => lazyStatement(order, 'conversations', KEPT));
+      purgeAfter.mockImplementation(() => new Promise(() => {}));
+
+      await expect(deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' })).resolves.toBeUndefined();
+      expect(purgeAfter).toHaveBeenCalledWith(['conv-kept']);
+    });
+
+    it('a purge that throws is a warning: the deletion still completes', async () => {
+      settle.mockImplementation(() => lazyStatement(order, 'conversations', KEPT));
+      purgeAfter.mockImplementation(() => { throw new Error('queue broken'); });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' })).resolves.toBeUndefined();
+        expect(warn).toHaveBeenCalledWith('[T] After the deletion of account u-1, the purge of unreachable messages failed:', 'queue broken');
+      } finally {
+        warn.mockRestore();
+      }
     });
   });
 

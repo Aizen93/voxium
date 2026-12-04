@@ -582,6 +582,21 @@ export interface VoiceUser {
   epoch?: string;
 }
 
+/**
+ * The field a voice occupancy event and snapshot carry (`voice:user_joined`,
+ * `voice:user_left`, `voice:channel_users`): the channel's occupancy VERSION,
+ * a whole number that only grows for the channel, given by the server to each
+ * join, leave and reap of it (in the same Redis step as the write) and read
+ * with the occupant list by a snapshot (`isVoiceOccupancyVersion` says what a
+ * well-formed one is). A list carrying version S holds every change up to S;
+ * an event carrying a version the list already reflects changes nothing, and
+ * a snapshot older than the list leaves it as it is. Optional both ways: an
+ * event or a list without it applies as before.
+ */
+export interface VoiceOccupancyVersioned {
+  occupancyVersion?: number;
+}
+
 // ─── mediasoup SFU ──────────────────────────────────────────────────────────
 
 /**
@@ -723,12 +738,13 @@ export interface ServerToClientEvents {
   // server) as opposed to the list a voice:join answers with: a client that is
   // re-joining its own channel ignores the snapshot for THAT channel, since its
   // join replay is fresher and the snapshot can land after it.
-  'voice:channel_users': (data: { channelId: string; serverId?: string; users: VoiceUser[]; source?: 'connect' }) => void;
-  'voice:user_joined': (data: { channelId: string; serverId?: string; user: VoiceUser }) => void;
+  // `occupancyVersion` (all three): see VoiceOccupancyVersioned.
+  'voice:channel_users': (data: { channelId: string; serverId?: string; users: VoiceUser[]; source?: 'connect' } & VoiceOccupancyVersioned) => void;
+  'voice:user_joined': (data: { channelId: string; serverId?: string; user: VoiceUser } & VoiceOccupancyVersioned) => void;
   // `epoch` is the E2E session epoch of the session that left (secure voice
   // channels only, spec §21.4): a client holding another epoch for that
   // participant ignores the departure. Absent, a departure applies as before.
-  'voice:user_left': (data: { channelId: string; userId: string; epoch?: string }) => void;
+  'voice:user_left': (data: { channelId: string; userId: string; epoch?: string } & VoiceOccupancyVersioned) => void;
   'voice:state_update': (data: { channelId: string; userId: string; selfMute: boolean; selfDeaf: boolean; serverMuted: boolean; serverDeafened: boolean }) => void;
   'voice:speaking': (data: { channelId: string; userId: string; speaking: boolean }) => void;
   // Secure voice channels (spec §21): an Olm-sealed media sender key relayed

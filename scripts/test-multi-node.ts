@@ -815,6 +815,15 @@ async function testServerVoiceCrossNode(redis: any, token1: string, token2: stri
 
     const aliceSawBob = await alice.waitFor('voice:user_joined', (d) => JSON.stringify(d).includes(bob.userId));
     assert(aliceSawBob, 'voice:user_joined for remote participant crosses nodes');
+    // The owner node gave the relayed join its occupancy version in Redis;
+    // the participant on the other node, and the key, hold the same number
+    const bobJoinVersion = alice.events.find((e) => e.name === 'voice:user_joined' && e.data?.user?.id === bob.userId)?.data?.occupancyVersion;
+    const storedAfterJoins = Number(await redis.get(`voice:channel:version:${channelId}`));
+    assert(
+      Number.isSafeInteger(bobJoinVersion) && bobJoinVersion > 0 && storedAfterJoins >= bobJoinVersion,
+      'OCCUPANCY VERSION: a relayed join carries the version Redis stored for the channel',
+      `event=${bobJoinVersion} stored=${storedAfterJoins}`,
+    );
 
     await bob.setupMedia();
     await bob.produceAudio();
@@ -866,12 +875,24 @@ async function testServerVoiceCrossNode(redis: any, token1: string, token2: stri
     bob.socket.emit('voice:leave');
     const aliceSawLeave = await alice.waitFor('voice:user_left', (d) => JSON.stringify(d).includes(bob.userId));
     assert(aliceSawLeave, 'voice:user_left crosses nodes');
+    const bobLeaveVersion = alice.events.find((e) => e.name === 'voice:user_left' && e.data?.userId === bob.userId)?.data?.occupancyVersion;
+    assert(
+      Number.isSafeInteger(bobLeaveVersion) && bobLeaveVersion > bobJoinVersion,
+      'OCCUPANCY VERSION: a later change of the channel carries a higher version',
+      `join=${bobJoinVersion} leave=${bobLeaveVersion}`,
+    );
     alice.socket.emit('voice:leave');
     await sleep(2000);
     const ownerAfter = await redis.get(ownerKey);
     const mirrorAfter = await redis.hGetAll(`voice:channel:users:${channelId}`);
     assert(ownerAfter === null, 'Ownership key released when channel empties', `owner=${ownerAfter}`);
     assert(Object.keys(mirrorAfter).length === 0, 'Redis mirror empty after both leave', `left=${Object.keys(mirrorAfter).join(',')}`);
+    const storedWhenEmpty = Number(await redis.get(`voice:channel:version:${channelId}`));
+    assert(
+      Number.isSafeInteger(storedWhenEmpty) && storedWhenEmpty > bobLeaveVersion,
+      'OCCUPANCY VERSION: the version outlives the emptied channel (the last leave moved it on)',
+      `stored=${storedWhenEmpty} bobLeave=${bobLeaveVersion}`,
+    );
   } finally {
     alice.close(false);
     bob.close(false);
@@ -884,6 +905,9 @@ async function testOwnerCrashTakeover(redis: any, token1: string, token2: string
 
   const channelId = await findOrCreateVoiceChannel(API1, token1, serverId);
   const ownerKey = `voice:channel:node:${channelId}`;
+  const versionKey = `voice:channel:version:${channelId}`;
+  // The version the channel was left at when it last emptied (the test above)
+  const emptiedAt = Number(await redis.get(versionKey));
 
   // Establish node-1 as the channel owner with a remote participant on node-2
   const alice = new VoiceClient('alice@node1', WS1, token1, API1);
@@ -893,6 +917,13 @@ async function testOwnerCrashTakeover(redis: any, token1: string, token2: string
   await alice.join(channelId);
   await bob.join(channelId);
   assert((await redis.get(ownerKey)) === 'node-1', 'Pre-crash: node-1 owns the channel');
+  // Every version node-1 gave this channel is at most this
+  const preCrash = Number(await redis.get(versionKey));
+  assert(
+    Number.isSafeInteger(preCrash) && (!Number.isSafeInteger(emptiedAt) || preCrash > emptiedAt),
+    'OCCUPANCY VERSION: an emptied channel filling again goes on above the version it was left at',
+    `emptied=${emptiedAt} now=${preCrash}`,
+  );
 
   // Crash the owner: no graceful shutdown hook runs (POSIX SIGKILL; Windows
   // taskkill /T /F, which also ends its mediasoup worker)
@@ -948,13 +979,25 @@ async function testOwnerCrashTakeover(redis: any, token1: string, token2: string
       'TAKEOVER: exactly one departure per reaped occupant',
       JSON.stringify(departures.map((e) => e.data)));
     assert(
-      departures.every((e) => Object.keys(e.data).sort().join(',') === 'channelId,userId'),
-      'TAKEOVER: each departure is exactly { channelId, userId } (plaintext channel: no epoch)',
+      departures.every((e) => Object.keys(e.data).sort().join(',') === 'channelId,occupancyVersion,userId'),
+      'TAKEOVER: each departure is exactly { channelId, userId, occupancyVersion } (plaintext channel: no epoch)',
       JSON.stringify(departures.map((e) => e.data)));
     assert(
       bobSawCarol && iLeft >= 0 && iJoined > iLeft,
       'TAKEOVER: the dead session\'s departure reaches the viewer BEFORE the same user\'s new arrival',
       `left@${iLeft} joined@${iJoined}`);
+    // One reap, one version, above everything the dead owner gave; the new
+    // owner's next change goes on above it
+    const reapVersions = departures.map((e) => e.data.occupancyVersion);
+    const carolVersion = iJoined >= 0 ? seen[iJoined].data.occupancyVersion : undefined;
+    assert(
+      reapVersions.length > 0 && reapVersions.every((v) => Number.isSafeInteger(v) && v === reapVersions[0] && v > preCrash),
+      'TAKEOVER: the reap\'s departures carry one version, above every version the dead owner gave',
+      `preCrash=${preCrash} departures=${reapVersions.join(',')}`);
+    assert(
+      Number.isSafeInteger(carolVersion) && carolVersion > reapVersions[0],
+      'TAKEOVER: the arrival through the surviving node carries a higher version than the reap',
+      `reap=${reapVersions[0]} arrival=${carolVersion}`);
 
     const newOwner = await redis.get(ownerKey);
     assert(newOwner === 'node-2', 'TAKEOVER: surviving node claimed the dead owner\'s channel', `owner=${newOwner}`);

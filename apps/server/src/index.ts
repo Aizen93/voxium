@@ -50,6 +50,7 @@ import { startKeyShareCleanup, stopKeyShareCleanup } from './utils/keyShareClean
 import { startSessionSweep, stopSessionSweep } from './utils/sessionSweep';
 import { startOrphanCleanup, stopOrphanCleanup } from './utils/orphanCleanup';
 import { startReportRetention, stopReportRetention } from './utils/reportRetention';
+import { startUnreachableRows, stopUnreachableRows } from './utils/unreachableRows';
 import { startDiscoveryStats, stopDiscoveryStats } from './utils/discoveryStats';
 import { prisma } from './utils/prisma';
 import { setJobStore } from './utils/jobs';
@@ -247,6 +248,11 @@ async function main() {
   // Registration hygiene: unverified-account TTL + IP-record retention (GDPR)
   startRegistrationHygiene();
 
+  // Messages of direct conversations nobody can reach any more, and history-key
+  // backups of scopes that no longer exist (nightly, in the job's mode) —
+  // leader-locked via withClusterLock, see utils/unreachableRows.ts
+  startUnreachableRows();
+
   // Backstop for S3 objects whose DB row went without them. Age-gated and
   // leader-locked — see the header of utils/orphanCleanup.ts for why both
   // matter more than the sweep itself.
@@ -279,6 +285,7 @@ async function main() {
     stopKeyShareCleanup();
     stopSessionSweep();
     stopRegistrationHygiene();
+    stopUnreachableRows();
     stopOrphanCleanup();
     stopReportRetention();
     stopDiscoveryStats();

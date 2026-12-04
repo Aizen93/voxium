@@ -2553,34 +2553,37 @@ adminRouter.put('/jobs/:name', requireSuperAdmin, async (req: Request<{ name: st
 // ─── Data Export ─────────────────────────────────────────────────────────────
 
 // Exports read whole tables. Fetching them as one statement pins Postgres and
-// can exceed statement timeouts at scale (MED-12) — page through with a stable
-// id cursor in fixed-size batches instead. The response still contains the
-// full dataset (that's what an export is), but each query stays bounded.
+// can exceed statement timeouts at scale (MED-12) — page through by id in
+// fixed-size batches instead. A page is the rows whose id is GREATER than the
+// last id of the page before (a keyset: the helper hands each caller that
+// `where` fragment, never a cursor row), so a row deleted at a page boundary
+// cannot end the export early. The response still contains the full dataset
+// (that's what an export is), but each query stays bounded.
 const EXPORT_BATCH_SIZE = 1000;
 
 async function collectInBatches<T extends { id: string }>(
-  fetchPage: (cursor: string | undefined, take: number) => Promise<T[]>,
+  fetchPage: (after: { id?: { gt: string } }, take: number) => Promise<T[]>,
 ): Promise<T[]> {
   const all: T[] = [];
-  let cursor: string | undefined;
+  let after: { id?: { gt: string } } = {};
   for (;;) {
-    const page = await fetchPage(cursor, EXPORT_BATCH_SIZE);
+    const page = await fetchPage(after, EXPORT_BATCH_SIZE);
     all.push(...page);
     if (page.length < EXPORT_BATCH_SIZE) return all;
-    cursor = page[page.length - 1].id;
+    after = { id: { gt: page[page.length - 1].id } };
   }
 }
 
 adminRouter.get('/export/users', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const users = await collectInBatches((cursor, take) => prisma.user.findMany({
+    const users = await collectInBatches((after, take) => prisma.user.findMany({
+      where: after,
       select: {
         id: true, username: true, displayName: true, email: true, avatarUrl: true,
         role: true, status: true, isSupporter: true, supporterTier: true, bannedAt: true, banReason: true, createdAt: true,
       },
       orderBy: { id: 'asc' },
       take,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     }));
     res.json({ success: true, data: users });
   } catch (err) {
@@ -2590,7 +2593,8 @@ adminRouter.get('/export/users', async (_req: Request, res: Response, next: Next
 
 adminRouter.get('/export/servers', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const servers = await collectInBatches((cursor, take) => prisma.server.findMany({
+    const servers = await collectInBatches((after, take) => prisma.server.findMany({
+      where: after,
       select: {
         id: true, name: true, iconUrl: true, ownerId: true, createdAt: true,
         owner: { select: { username: true } },
@@ -2598,7 +2602,6 @@ adminRouter.get('/export/servers', async (_req: Request, res: Response, next: Ne
       },
       orderBy: { id: 'asc' },
       take,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     }));
 
     // Per-server message counts in ONE grouped query. The old code grouped ALL
@@ -2631,12 +2634,11 @@ adminRouter.get('/export/servers', async (_req: Request, res: Response, next: Ne
 
 adminRouter.get('/export/bans', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const bans = await collectInBatches((cursor, take) => prisma.user.findMany({
-      where: { bannedAt: { not: null } },
+    const bans = await collectInBatches((after, take) => prisma.user.findMany({
+      where: { bannedAt: { not: null }, ...after },
       select: { id: true, username: true, displayName: true, email: true, bannedAt: true, banReason: true },
       orderBy: { id: 'asc' },
       take,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     }));
     res.json({ success: true, data: bans });
   } catch (err) {
@@ -2646,11 +2648,11 @@ adminRouter.get('/export/bans', async (_req: Request, res: Response, next: NextF
 
 adminRouter.get('/export/ip-bans', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const ipBans = await collectInBatches((cursor, take) => prisma.ipBan.findMany({
+    const ipBans = await collectInBatches((after, take) => prisma.ipBan.findMany({
+      where: after,
       select: { id: true, ip: true, reason: true, bannedBy: true, createdAt: true, creator: { select: { username: true } } },
       orderBy: { id: 'asc' },
       take,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     }));
 
     const data = ipBans.map((b) => ({

@@ -10,7 +10,12 @@ import { getOrCreateRouter, createWebRtcTransport, releaseRouter, releaseServerR
 import { RECV_TRANSPORT_MAX_BITRATE, SCREEN_SHARE_RECV_MAX_BITRATE } from '../mediasoup/mediasoupConfig';
 import { getEffectiveLimits } from '../utils/serverLimits';
 import { getRedis, NODE_ID, isNodeAlive, socketExistsInCluster, liveNodeCounts, liveClusterSocketIds } from '../utils/redis';
-import { reapVoiceChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures } from '../utils/voiceMirror';
+import {
+  reapVoiceChannelMirror, reapDeadOwnerChannelMirror, announceReapedDepartures,
+  OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs, occupancyVersionKey, occupancyVersionOf, occupancyVersionWithin,
+  occupancyWriteReplies,
+} from '../utils/voiceMirror';
+import { describeCaughtError } from '../utils/loggableError';
 import { annotationKey, deleteAnnotationState, getAnnotationState, initAnnotationState } from '../utils/annotationState';
 import type { JobRun } from '../utils/jobs';
 import {
@@ -141,18 +146,29 @@ function findUserVoiceChannel(userId: string): string | undefined {
 // voice:user:{userId}              — String: channelId (reverse lookup)
 // voice:screen:{channelId}         — String: userId (screen sharer)
 // voice:active                     — Set of channelIds with active voice users
+// voice:channel:version:{channelId} — String: occupancy version (utils/voiceMirror.ts;
+//                                     outlives the channel's state, never deleted here)
 
-function mirrorVoiceJoin(channelId: string, serverId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted = false, serverDeafened = false, e2e?: E2EAnnouncement): void {
-  getRedis().multi()
+function mirrorFailed(err: unknown): void {
+  console.warn('[Redis] Voice mirror failed:', describeCaughtError(err));
+}
+
+/** Mirror a join; resolves with the occupancy version it was given (see
+ *  occupancyVersionWithin), in the same MULTI as the write. */
+function mirrorVoiceJoin(channelId: string, serverId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted = false, serverDeafened = false, e2e?: E2EAnnouncement): Promise<number | undefined> {
+  return occupancyVersionWithin(occupancyWriteReplies(getRedis().multi()
     .hSet(`voice:channel:users:${channelId}`, userId, JSON.stringify({ selfMute, selfDeaf, serverMuted, serverDeafened, nodeId: NODE_ID(), ...e2eMirrorFields(e2e) }))
     .set(`voice:channel:server:${channelId}`, serverId)
     .set(`voice:channel:node:${channelId}`, NODE_ID())
     .set(`voice:user:${userId}`, channelId)
     .sAdd('voice:active', channelId)
-    .exec().catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    .eval(OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs(channelId))
+    .exec(), channelId), mirrorFailed);
 }
 
-function mirrorVoiceLeave(channelId: string, userId: string, channelEmpty: boolean): void {
+/** Mirror a leave; resolves with the occupancy version it was given. An
+ *  empty channel's state goes, its version key stays. */
+function mirrorVoiceLeave(channelId: string, userId: string, channelEmpty: boolean): Promise<number | undefined> {
   const redis = getRedis();
   const pipeline = redis.multi()
     .hDel(`voice:channel:users:${channelId}`, userId)
@@ -166,7 +182,9 @@ function mirrorVoiceLeave(channelId: string, userId: string, channelEmpty: boole
       .del(`voice:screen:${channelId}`)
       .del(annotationKey(channelId));
   }
-  pipeline.exec().catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+  // Last, so its reply is the MULTI's last
+  pipeline.eval(OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs(channelId));
+  return occupancyVersionWithin(occupancyWriteReplies(pipeline.exec(), channelId), mirrorFailed);
 }
 
 function mirrorVoiceStateUpdate(channelId: string, userId: string, selfMute: boolean, selfDeaf: boolean, serverMuted = false, serverDeafened = false, e2e?: E2EAnnouncement): void {
@@ -540,14 +558,16 @@ export function createVoiceHandlers(
       userMedia.selfDeaf = true;
     }
 
-    // Mirror to Redis for cross-node visibility
-    mirrorVoiceJoin(channelId, channel.serverId, userId, userMedia.selfMute, userMedia.selfDeaf, userMedia.serverMuted, userMedia.serverDeafened, userMedia);
+    // Mirror to Redis for cross-node visibility; the write's occupancy version
+    // is what this join's events carry
+    const joinVersion = mirrorVoiceJoin(channelId, channel.serverId, userId, userMedia.selfMute, userMedia.selfDeaf, userMedia.serverMuted, userMedia.serverDeafened, userMedia);
 
     // Fetch user info
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: { id: true, username: true, displayName: true, avatarUrl: true },
     });
+    const occupancyVersion = await joinVersion;
 
     // Same ghost guard after the user-info await: if the user left during it,
     // the leave already mirrored the departure — don't broadcast a join.
@@ -556,7 +576,18 @@ export function createVoiceHandlers(
     }
 
     if (user) {
-      // Send existing users in the channel to the joiner
+      // Send existing users in the channel to the joiner. Their ids are read
+      // from this owner node's memory once the join's write answered, and
+      // every change is made here before its own write is issued: the list
+      // holds at least every change Redis ordered before this join, so it
+      // carries the version just below the join's (the joiner's own
+      // voice:user_joined, at the join's version, then still applies). Each
+      // row is read again once the user rows are fetched: an occupant who
+      // left meanwhile is left out (their departure has gone out, and a row
+      // without their session would name nobody), one who left and came back
+      // is listed as the session they hold now. A change the list holds that
+      // came after the join carries a higher version and applies again,
+      // harmlessly.
       const existingUsers = voiceChannelUsers.get(channelId)!;
       const existingUserIds = Array.from(existingUsers.keys()).filter((id) => id !== userId);
 
@@ -566,21 +597,33 @@ export function createVoiceHandlers(
           select: { id: true, username: true, displayName: true, avatarUrl: true },
         });
 
-        const voiceUsers = existingUserInfos.map((u) => {
-          const uState = existingUsers.get(u.id);
-          return {
+        // The ghost guard after this read too: a session that ended meanwhile
+        // (a leave, an eviction, a re-join of the same socket, its space
+        // deleted) is sent nothing more, the occupants' list first of all.
+        if (!isCurrentSession(channelId, userMedia)) return;
+
+        const occupantsNow = voiceChannelUsers.get(channelId);
+        const voiceUsers = existingUserInfos.flatMap((u) => {
+          const uState = occupantsNow?.get(u.id);
+          if (!uState) return [];
+          return [{
             ...u,
-            selfMute: uState?.selfMute ?? false,
-            selfDeaf: uState?.selfDeaf ?? false,
-            serverMuted: uState?.serverMuted ?? false,
-            serverDeafened: uState?.serverDeafened ?? false,
+            selfMute: uState.selfMute,
+            selfDeaf: uState.selfDeaf,
+            serverMuted: uState.serverMuted,
+            serverDeafened: uState.serverDeafened,
             speaking: false,
-            ...(uState?.e2eDeviceId && { deviceId: uState.e2eDeviceId }),
-            ...(uState?.e2eEpoch && { epoch: uState.e2eEpoch }),
-          };
+            ...(uState.e2eDeviceId && { deviceId: uState.e2eDeviceId }),
+            ...(uState.e2eEpoch && { epoch: uState.e2eEpoch }),
+          }];
         });
 
-        socket.emit('voice:channel_users', { channelId, serverId: channel.serverId, users: voiceUsers });
+        socket.emit('voice:channel_users', {
+          channelId,
+          serverId: channel.serverId,
+          users: voiceUsers,
+          ...(occupancyVersion !== undefined && { occupancyVersion: occupancyVersion - 1 }),
+        });
       }
 
       // Send current screen share state to the joiner
@@ -594,13 +637,20 @@ export function createVoiceHandlers(
           // The sharerUserId check guards the sharer-handoff race: the fire-and-
           // forget DEL of the previous sharer's scene may not have landed yet,
           // and a stale scene must never be attributed to the new sharer.
-          if (ann && ann.sharerUserId === currentSharer) {
+          // (and a session that ended during the read is not sent the scene)
+          if (ann && ann.sharerUserId === currentSharer && isCurrentSession(channelId, userMedia)) {
             socket.emit('voice:annotation:state', { channelId, sharingUserId: currentSharer, rev: ann.rev, scene: ann.scene });
           }
         } catch (err) {
           console.warn('[Annotations] Late-join hydration failed:', err instanceof Error ? err.message : err);
         }
       }
+
+      // The ghost guard again, after the annotation hydration: a session that
+      // ended meanwhile (a leave, an eviction, a re-join, its space deleted)
+      // is not announced as arriving after its end, and nothing more is sent
+      // for it.
+      if (!isCurrentSession(channelId, userMedia)) return;
 
       // Broadcast to the channel's visibility room — every member whose socket
       // can VIEW this channel is subscribed to it (see socketServer connect +
@@ -611,6 +661,7 @@ export function createVoiceHandlers(
         channelId,
         serverId: channel.serverId,
         user: voiceUser,
+        ...(occupancyVersion !== undefined && { occupancyVersion }),
       });
 
       // If server-muted/deafened (persisted), notify the joining user so their UI updates
@@ -1953,8 +2004,8 @@ export function leaveCurrentVoiceChannel(
     }
   }
 
-  // Mirror leave to Redis
-  mirrorVoiceLeave(channelId, userId, channelEmpty);
+  // Mirror leave to Redis; the departure below carries the write's version
+  const leaveVersion = mirrorVoiceLeave(channelId, userId, channelEmpty);
 
   socket.leave(`voice:${channelId}`);
   socket.data.voiceChannelId = undefined;
@@ -1976,11 +2027,21 @@ export function leaveCurrentVoiceChannel(
   // Broadcast to the channel's visibility room (VIEW_CHANNEL-scoped), with the
   // E2E epoch of the session that left when it announced one (secure voice):
   // a client already holding a newer session of this participant ignores it.
-  io.to(`channel:${channelId}`).emit('voice:user_left', {
-    channelId,
-    userId,
-    ...(userMedia?.e2eEpoch && { epoch: userMedia.e2eEpoch }),
-  });
+  // It goes out once the write answered, with its occupancy version, or
+  // without one at the latest OCCUPANCY_VERSION_WAIT_MS after the write was
+  // issued. Only the channel's later OCCUPANCY events wait behind it (their
+  // writes are issued after this one, and each waits for its own); the
+  // channel's state, speaking and screen-share events go out at once and can
+  // precede it (the screen-share stop above does).
+  const epoch = userMedia?.e2eEpoch;
+  void leaveVersion.then((occupancyVersion) => {
+    io.to(`channel:${channelId}`).emit('voice:user_left', {
+      channelId,
+      userId,
+      ...(epoch && { epoch }),
+      ...(occupancyVersion !== undefined && { occupancyVersion }),
+    });
+  }).catch((err: unknown) => console.warn(`[Voice] Announcing the departure of ${userId} from ${channelId} failed:`, describeCaughtError(err)));
 }
 
 /**
@@ -2148,13 +2209,27 @@ export function getVoiceDiagnostics(): {
   return result;
 }
 
+/** One channel's occupancy as a snapshot read it. `occupancyVersion` (absent
+ *  when the key held none, or no well-formed one) was read with the occupants
+ *  in one MULTI: the list holds exactly the changes up to it, plus any write
+ *  whose version script alone failed (utils/voiceMirror.ts). */
+export interface VoiceChannelSnapshot {
+  channelId: string;
+  serverId: string;
+  userIds: string[];
+  userStates: Map<string, MirroredVoiceState>;
+  occupancyVersion?: number;
+}
+
 /**
  * Batched variant for the socket-connect hot path: active voice state for MANY
  * servers in 3 Redis round-trips total. The old per-membership loop called
  * getVoiceStateForServer once per server, and each call scanned EVERY globally
  * active channel — a user in 20 servers burned thousands of Redis ops per connect.
+ * The third round trip is ONE MULTI reading the channels' occupants and their
+ * occupancy versions together.
  */
-export async function getVoiceStateForServers(serverIds: string[]): Promise<{ channelId: string; serverId: string; userIds: string[]; userStates: Map<string, MirroredVoiceState> }[]> {
+export async function getVoiceStateForServers(serverIds: string[]): Promise<VoiceChannelSnapshot[]> {
   if (serverIds.length === 0) return [];
   const redis = getRedis();
   const activeChannels = await redis.sMembers('voice:active');
@@ -2174,16 +2249,26 @@ export async function getVoiceStateForServers(serverIds: string[]): Promise<{ ch
   });
   if (matching.length === 0) return [];
 
+  // Every channel's occupants, then every channel's version, in one
+  // transaction: a list holds what its version says (utils/voiceMirror.ts)
   const usersPipeline = redis.multi();
   for (const { channelId } of matching) {
     usersPipeline.hGetAll(`voice:channel:users:${channelId}`);
   }
+  for (const { channelId } of matching) {
+    usersPipeline.get(occupancyVersionKey(channelId));
+  }
   const usersResultsRaw = await usersPipeline.exec();
 
-  const result: { channelId: string; serverId: string; userIds: string[]; userStates: Map<string, MirroredVoiceState> }[] = [];
+  const result: VoiceChannelSnapshot[] = [];
   for (let i = 0; i < matching.length; i++) {
     const usersData = usersResultsRaw[i] as unknown as Record<string, string>;
     if (!usersData || typeof usersData !== 'object') continue;
+    // Stored as decimal text; anything that does not read back as a version is none
+    const storedVersion: unknown = usersResultsRaw[matching.length + i];
+    const occupancyVersion = typeof storedVersion === 'string' && /^[0-9]{1,16}$/.test(storedVersion)
+      ? occupancyVersionOf(Number(storedVersion))
+      : undefined;
 
     const userStates = new Map<string, MirroredVoiceState>();
     for (const [uid, json] of Object.entries(usersData)) {
@@ -2222,7 +2307,13 @@ export async function getVoiceStateForServers(serverIds: string[]): Promise<{ ch
     // entry would otherwise be replayed with no state at all.
     const userIds = [...userStates.keys()];
     if (userIds.length === 0) continue;
-    result.push({ channelId: matching[i].channelId, serverId: matching[i].serverId, userIds, userStates });
+    result.push({
+      channelId: matching[i].channelId,
+      serverId: matching[i].serverId,
+      userIds,
+      userStates,
+      ...(occupancyVersion !== undefined && { occupancyVersion }),
+    });
   }
   return result;
 }
@@ -2259,6 +2350,10 @@ export interface VoiceReplayTarget {
  * reconnect ignores the snapshot for that channel, because its join's own
  * replay is fresher and this one can land after it — with the client's old
  * session, and peers who left, back in the list.
+ *
+ * Each list carries the occupancy version its occupants were read at (one
+ * MULTI): a voice:user_joined or voice:user_left the socket received during
+ * that window carries a higher version, and the client keeps it over the list.
  */
 export async function replayVoiceState(
   target: VoiceReplayTarget,
@@ -2284,7 +2379,7 @@ export async function replayVoiceState(
   ]);
   const userInfoById = new Map(userInfos.map((u) => [u.id, u]));
 
-  for (const [i, { channelId, serverId, userIds, userStates }] of voiceStates.entries()) {
+  for (const [i, { channelId, serverId, userIds, userStates, occupancyVersion }] of voiceStates.entries()) {
     const voiceUsers = userIds
       .map((uid) => userInfoById.get(uid))
       .filter((u): u is NonNullable<typeof u> => !!u)
@@ -2306,7 +2401,15 @@ export async function replayVoiceState(
           ...(state?.e2eEpoch && { epoch: state.e2eEpoch }),
         };
       });
-    target.emit('voice:channel_users', { channelId, serverId, users: voiceUsers, ...(opts.source && { source: opts.source }) });
+    // The version the occupants were read at: a join or a leave this list
+    // predates carries a higher one, and the client keeps it over the list
+    target.emit('voice:channel_users', {
+      channelId,
+      serverId,
+      users: voiceUsers,
+      ...(opts.source && { source: opts.source }),
+      ...(occupancyVersion !== undefined && { occupancyVersion }),
+    });
 
     // Send screen share state if someone is sharing in this channel (the
     // pipeline's reply type is opaque; a sharer is a non-empty user id)

@@ -272,16 +272,17 @@ async function referencedKeys(): Promise<Set<string>> {
   for (const u of users) if (u.avatarUrl) keys.add(u.avatarUrl);
   for (const s of servers) if (s.iconUrl) keys.add(s.iconUrl);
 
-  // Attachments are the unbounded one — page by id cursor rather than reading
-  // the whole table into memory.
+  // Attachments are the unbounded one — page rather than reading the whole
+  // table into memory. A page is the rows whose id is GREATER than the last id
+  // of the page before, never a Prisma cursor row: a row deleted at a page
+  // boundary would end the walk early and leave live keys out of the set.
   let cursor: string | undefined;
   for (;;) {
     const page = await prisma.messageAttachment.findMany({
-      where: { expired: false },
+      where: { expired: false, ...(cursor ? { id: { gt: cursor } } : {}) },
       select: { id: true, s3Key: true },
       orderBy: { id: 'asc' },
       take: PAGE_SIZE,
-      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
     for (const a of page) keys.add(a.s3Key);
     if (page.length < PAGE_SIZE) break;

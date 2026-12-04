@@ -43,6 +43,7 @@ const prismaMock: Record<string, any> = {
     findMany: vi.fn().mockResolvedValue([]),
   },
   ipBan: {
+    findMany: vi.fn().mockResolvedValue([]),
     createMany: vi.fn().mockResolvedValue({ count: 0 }),
     deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
     upsert: vi.fn(),
@@ -767,7 +768,7 @@ describe('POST /admin/users/:userId/unban — shared-IP-aware release (MED-13)',
   });
 });
 
-describe('GET /admin/export/users — cursor batching (MED-12)', () => {
+describe('admin exports page by position (MED-12)', () => {
   let app: express.Express;
 
   beforeEach(() => {
@@ -775,13 +776,66 @@ describe('GET /admin/export/users — cursor batching (MED-12)', () => {
     app = createApp();
   });
 
-  it('pages through users in 1000-row batches and returns the full dataset', async () => {
-    mockUsers({ 'admin-1': { role: 'admin' } });
+  const idOf = (i: number) => `r${String(i).padStart(5, '0')}`;
 
-    const page1 = Array.from({ length: 1000 }, (_, i) => ({ id: `u${i}`, username: `user${i}` }));
-    const page2 = [{ id: 'z1' }, { id: 'z2' }, { id: 'z3' }];
-    prismaMock.user.findMany.mockImplementation((args: any) =>
-      Promise.resolve(args.cursor ? page2 : page1));
+  /**
+   * Answers `where.id.gt` like PostgreSQL and, like Prisma 7, answers NOTHING
+   * for a `cursor` naming a row that is gone. `afterFirst` runs once the
+   * first page was served.
+   */
+  function answer(rows: any[], afterFirst?: () => void) {
+    let calls = 0;
+    return (args: any) => {
+      calls++;
+      let found = rows.filter((r) => !args.where?.bannedAt || r.bannedAt);
+      if (args.cursor) {
+        const at = found.findIndex((r) => r.id === args.cursor.id);
+        found = at < 0 ? [] : found.slice(at + (args.skip ?? 0));
+      }
+      const gt = args.where?.id?.gt;
+      if (gt !== undefined) found = found.filter((r) => r.id > gt);
+      const page = found.slice(0, args.take);
+      if (calls === 1) afterFirst?.();
+      return Promise.resolve(page);
+    };
+  }
+
+  const table = (n: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: n }, (_, i) => ({ id: idOf(i), username: `user${i}`, ...extra }));
+
+  const exportCases: Array<{ path: string; model: string; extra: Record<string, unknown>; where: Record<string, unknown> }> = [
+    { path: 'users', model: 'user', extra: {}, where: {} },
+    { path: 'servers', model: 'server', extra: { owner: { username: 'o' }, _count: { members: 0, channels: 0 } }, where: {} },
+    { path: 'bans', model: 'user', extra: { bannedAt: new Date(0) }, where: { bannedAt: { not: null } } },
+    { path: 'ip-bans', model: 'ipBan', extra: { creator: { username: 'a' } }, where: {} },
+  ];
+
+  it.each(exportCases)('pages /export/$path by id and sends no cursor', async ({ path, model, extra, where }) => {
+    mockUsers({ 'admin-1': { role: 'admin' } });
+    prismaMock[model].findMany.mockImplementation(answer(table(1003, extra)));
+
+    const res = await request(app)
+      .get(`/api/v1/admin/export/${path}`)
+      .set('Authorization', `Bearer ${makeToken()}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1003);
+    const calls = prismaMock[model].findMany.mock.calls.map((c: any[]) => c[0]);
+    expect(calls).toHaveLength(2);
+    // its own filter on every page, the position only from the second
+    expect(calls[0].where ?? {}).toEqual(where);
+    expect(calls[1].where).toEqual({ ...where, id: { gt: idOf(999) } });
+    for (const c of calls) {
+      expect(c).not.toHaveProperty('cursor');
+      expect(c).not.toHaveProperty('skip');
+      expect(c).toMatchObject({ orderBy: { id: 'asc' }, take: 1000 });
+    }
+  });
+
+  it('keeps the rows after a page boundary whose row was deleted meanwhile', async () => {
+    mockUsers({ 'admin-1': { role: 'admin' } });
+    const rows = table(1003);
+    prismaMock.user.findMany.mockImplementation(answer(rows, () => rows.splice(999, 1)));
 
     const res = await request(app)
       .get('/api/v1/admin/export/users')
@@ -789,21 +843,19 @@ describe('GET /admin/export/users — cursor batching (MED-12)', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1003);
+    expect(res.body.data.map((r: any) => r.id).slice(-3)).toEqual([idOf(1000), idOf(1001), idOf(1002)]);
+  });
 
-    expect(prismaMock.user.findMany).toHaveBeenCalledTimes(2);
-    // First page: stable id ordering, bounded batch, no cursor
-    expect(prismaMock.user.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      orderBy: { id: 'asc' },
-      take: 1000,
-    }));
-    expect(prismaMock.user.findMany.mock.calls[0][0].cursor).toBeUndefined();
-    // Second page: cursor on the last id of page 1, skipping the cursor row
-    expect(prismaMock.user.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      orderBy: { id: 'asc' },
-      take: 1000,
-      cursor: { id: 'u999' },
-      skip: 1,
-    }));
+  it('answers one short page with one request', async () => {
+    mockUsers({ 'admin-1': { role: 'admin' } });
+    prismaMock.user.findMany.mockImplementation(answer(table(3)));
+
+    const res = await request(app)
+      .get('/api/v1/admin/export/users')
+      .set('Authorization', `Bearer ${makeToken()}`);
+
+    expect(res.body.data).toHaveLength(3);
+    expect(prismaMock.user.findMany).toHaveBeenCalledTimes(1);
   });
 });
 

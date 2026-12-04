@@ -147,6 +147,19 @@ export const JOBS = [
     counts: ['deletedUsers', 'deletedAvatars', 'deletedIpRecords', 'purgedPendingRegistrations', 'purgedMailLedger', 'trigger'],
   },
   {
+    name: 'unreachable-rows',
+    title: 'Unreachable messages',
+    description: 'Deletes the messages of a direct conversation that nobody can see any more (every remaining participant removed the conversation with its history cleared, and the messages are at or before the earliest of their clearing points), with their reactions and attachment files, and the history-key backups that name no existing conversation, or a channel that no longer exists or is not a secure channel. When the job is On, the same deletion of messages also runs right after the removal or the account deletion that made them unreachable, and this nightly pass deletes whatever that step left, for instance what was there before the job was switched On, or what a failed step or a restart left. In Count only, the mode it starts in, nothing is deleted anywhere: this pass records how many messages, files and backups it would delete, and the step after a removal reads and deletes no message. Switched off, neither deletes nor counts anything; a night deletes, or counts, at most 50,000 messages and 20,000 backups, and when the job is On the rest is deleted on the following nights, while in Count only each night counts the same first ones again.',
+    schedule: { kind: 'daily', hour: 4, minute: 45 },
+    scheduleText: 'Daily at 04:45 (server time)',
+    switchable: true,
+    notSwitchableReason: null,
+    supportsCountOnly: true,
+    defaultMode: 'count',
+    recording: 'every-run',
+    counts: ['conversations', 'messages', 'files', 'skippedLocked', 'backups', 'backupScopes', 'otherShape', 'capped'],
+  },
+  {
     name: 'orphan-cleanup',
     title: 'Object-store orphan sweep',
     description: `Deletes the files of the object store that nothing in the database points at and that are older than ${ORPHAN_GRACE_DAYS} days, and refuses the whole run when the number looks wrong (over 50,000, or over a quarter of the store once it has more than 200 candidates). It is the backstop of the delete paths. Switched off, such files stay in the store.`,
@@ -489,6 +502,29 @@ export async function runJobWith<T>(definition: JobDefinition, body: (run: JobRu
     return { ran: false };
   }
   return execute(definition, decision.mode, body, {});
+}
+
+/**
+ * The mode the work a job does OUTSIDE its ticks runs in, read now by the
+ * rule of a tick (decideMode): from the database at each call, never cached;
+ * the job's default mode when no store is set or the settings table does not
+ * exist. Null when that work must not run: the job is off, its stored mode is
+ * not one it runs in on this server, or the mode could not be read (one error
+ * line per job per hour). Never throws and records no run: the work it
+ * guards is not a run (the purge right after a removal, utils/unreachableRows.ts).
+ */
+export async function jobModeNow(name: JobName): Promise<RunMode | null> {
+  let decision: ModeDecision;
+  try {
+    decision = await decideMode(jobDefinition(name)!);
+  } catch (err) {
+    decision = { kind: 'unreadable', err };
+  }
+  if (decision.kind === 'run') return decision.mode;
+  if (decision.kind === 'unreadable') {
+    warnHourly(name, 'unreadable-now', `[Jobs] The mode of ${name} could not be read; the work it does outside its runs is not done: ${describeCaughtError(decision.err)}`, 'error');
+  }
+  return null;
 }
 
 /**
