@@ -95,7 +95,7 @@ jobs:
 
       # What ships to users must have no high or critical advisory: this step fails
       # the job. An advisory reviewed as not applicable goes into
-      # pnpm.auditConfig.ignoreGhsas in package.json, with the reason next to it.
+      # auditConfig.ignoreGhsas in pnpm-workspace.yaml, with the reason above it.
       # A registry error fails it too (re-run the job): no answer is not a pass.
       - name: Security audit (production dependencies)
         if: matrix.node == 26
