@@ -1793,6 +1793,8 @@
     "linkConfirmExplainer": "Approving hands this device your account key: it will be able to read your encrypted conversations and approve further devices. Only continue if this is the device in front of you.",
     "linkConfirmAction": "Approve device",
     "devicesNotReady": "Encryption is still setting up on this device, so your devices can't be listed yet. Check back in a moment.",
+    "startFailed": "Encryption could not be set up on this device.",
+    "startFailedDeviceLimitWhere": "On a device where encryption is already set up, open {{settings}}, {{security}}, “{{devices}}”, and use “{{revoke}}” on a device you no longer use. Then come back here and try again.",
     "identityAcceptFailed": "Could not accept the new keys",
     "callLocked": "End-to-end encrypted call",
     "callAbortIdentityChanged": "Call ended: {{name}}'s security keys changed. Verify their new safety number before calling again.",
