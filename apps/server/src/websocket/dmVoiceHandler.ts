@@ -12,7 +12,7 @@ import { writeConversationMessage } from '../utils/conversationLifecycle';
 import { viewersRoom } from '../utils/conversationAudience';
 import { isReadOnlyConversation } from '../utils/conversationVisibility';
 import { ForbiddenError, NotFoundError } from '../utils/errors';
-import { describeCaughtError } from '../utils/loggableError';
+import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
 
 const authorSelect = {
   select: { id: true, username: true, displayName: true, avatarUrl: true },
@@ -74,10 +74,10 @@ async function createSystemMessage(
     // the notice's author is no longer one of its sides (403: their account
     // was deleted meanwhile). The sentence is the writer's own, never a value.
     if (err instanceof NotFoundError || err instanceof ForbiddenError) {
-      console.warn(`[DMVoice] No call notice in conversation ${conversationId}: ${err.message}`);
+      console.warn(`[DMVoice] No call notice in conversation ${conversationId}: ${describeCaughtError(err)}`);
       return;
     }
-    console.error('[DMVoice] Failed to create system message:', err);
+    console.error('[DMVoice] Failed to create system message:', describeCaughtErrorWithStack(err));
   }
 }
 
@@ -168,7 +168,7 @@ async function updateDMVoiceUserSocket(
         if (current.deviceId) effectiveDeviceId = current.deviceId;
       }
     } catch (err) {
-      console.warn(`[DMVoice] Could not read call state for deviceId merge (rebind proceeds without it):`, err);
+      console.warn(`[DMVoice] Could not read call state for deviceId merge (rebind proceeds without it):`, describeCaughtError(err));
     }
   }
   const state: DMVoiceUserState = { socketId, selfMute, selfDeaf, ...(effectiveDeviceId && { deviceId: effectiveDeviceId }) };
@@ -232,7 +232,7 @@ export async function clearDMVoiceState(
     try {
       live = await liveClusterSocketIds(io, peers);
     } catch (err) {
-      console.warn('[DMVoice] Cluster socket snapshot unusable — skipping the participant reap:', err instanceof Error ? err.message : err);
+      console.warn('[DMVoice] Cluster socket snapshot unusable — skipping the participant reap:', describeCaughtError(err));
       snapshotFailed = true;
     }
 
@@ -247,7 +247,7 @@ export async function clearDMVoiceState(
           try {
             stillConnected = !!socketId && await socketExistsInCluster(io, socketId);
           } catch (err) {
-            console.warn('[DMVoice] Cluster socket lookup failed, skipping reap for', userId, err);
+            console.warn('[DMVoice] Cluster socket lookup failed, skipping reap for', userId, describeCaughtError(err));
             continue;
           }
         }
@@ -342,7 +342,7 @@ function armCallTimeout(
         createSystemMessage(io, conversationId, ringingUserId, DM_NOTICE_CALL_ENDED);
       }
     } catch (err) {
-      console.error(`[DMVoice] Redis error during call timeout cleanup:`, err);
+      console.error(`[DMVoice] Redis error during call timeout cleanup:`, describeCaughtErrorWithStack(err));
     }
   }, DM_CALL_TIMEOUT_MS));
 }
@@ -648,7 +648,7 @@ export function handleDMVoiceEvents(
     try {
       existingUsers = await getDMVoiceUsers(conversationId);
     } catch (err) {
-      console.error(`[DMVoice] Redis error checking call capacity:`, err);
+      console.error(`[DMVoice] Redis error checking call capacity:`, describeCaughtErrorWithStack(err));
       socket.emit('voice:error', { message: 'Voice service temporarily unavailable.' });
       return;
     }
@@ -670,7 +670,7 @@ export function handleDMVoiceEvents(
         ...(deviceId && { deviceId }),
       });
     } catch (err) {
-      console.error(`[DMVoice] Redis error adding user to call:`, err);
+      console.error(`[DMVoice] Redis error adding user to call:`, describeCaughtErrorWithStack(err));
       socket.leave(`dm:voice:${conversationId}`);
       socket.data.dmCallConversationId = undefined;
       socket.emit('voice:error', { message: 'Voice service temporarily unavailable.' });

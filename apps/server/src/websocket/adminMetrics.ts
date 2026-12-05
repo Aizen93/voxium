@@ -4,6 +4,7 @@ import { getOnlineUsers } from '../utils/redis';
 import { getActiveVoiceChannelCount, getTotalVoiceUsers } from './voiceHandler';
 import { getActiveDMCallCount, getTotalDMVoiceUsers } from './dmVoiceHandler';
 import { prisma } from '../utils/prisma';
+import { describeCaughtErrorWithStack } from '../utils/loggableError';
 
 let timeoutId: ReturnType<typeof setTimeout> | null = null;
 let stopped = true;
@@ -43,7 +44,7 @@ export function startAdminMetricsEmitter(
 
         io.to('admin:metrics').emit('admin:metrics', snapshot);
       } catch (err) {
-        console.error('[AdminMetrics] Error emitting metrics:', err);
+        console.error('[AdminMetrics] Error emitting metrics:', describeCaughtErrorWithStack(err));
       }
     }
 

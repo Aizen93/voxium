@@ -38,17 +38,7 @@ function walk(dir: string, out: string[] = []): string[] {
 
 /** Not yet described: the next batch. Each entry names the NUMBER of calls. */
 const NOT_YET_DESCRIBED: Array<{ file: string; count: number; reason: string }> = [
-  { file: 'index.ts', count: 9, reason: 'boot code, moves to the helper with the socket and voice code' },
-  { file: 'mediasoup/mediasoupManager.ts', count: 4, reason: 'media code, moves to the helper with the socket and voice code' },
-  { file: 'utils/channelVisibilityRooms.ts', count: 8, reason: 'room resync, moves to the helper with the socket and voice code' },
   { file: 'utils/redis.ts', count: 10, reason: 'Redis plumbing, moves to the helper with the socket and voice code' },
-  { file: 'utils/registrationHygiene.ts', count: 11, reason: 'nightly sweep, moves to the helper with the socket and voice code' },
-  { file: 'websocket/adminMetrics.ts', count: 1, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/adminSubscriptions.ts', count: 1, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/annotationHandler.ts', count: 2, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/dmVoiceHandler.ts', count: 8, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/latestStateLimit.ts', count: 1, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/socketServer.ts', count: 16, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceCluster.ts', count: 6, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceHandler.ts', count: 28, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceRelay.ts', count: 6, reason: 'socket code, moves to the helper next' },
