@@ -15,6 +15,12 @@ export interface LoggableError {
   stack: string | undefined;
 }
 
+/** What stands in for the message of a value that cannot be read. */
+const UNREADABLE_ERROR = 'Unreadable error value';
+
+/** What a Prisma error is called when neither its operation nor its model can be read. */
+const PRISMA_UNDESCRIBED = 'Prisma query failed (arguments not logged)';
+
 /**
  * The frame lines of an error's stack, taken from AFTER the message the
  * engine repeats at its top: a message that holds a line looking like a frame
@@ -25,18 +31,30 @@ export interface LoggableError {
  * character shown as an escape (a stack can be set by hand).
  */
 export function framesOf(err: unknown): string | undefined {
+  try {
+    return readFrames(err);
+  } catch {
+    return undefined;
+  }
+}
+
+function readFrames(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null) return undefined;
   const f = err as { name?: unknown; message?: unknown; stack?: unknown };
-  if (typeof f.stack !== 'string') return undefined;
-  const message = typeof f.message === 'string' ? f.message : '';
-  const name = typeof f.name === 'string' ? f.name : '';
+  // each property is read once: a getter may answer differently the next time
+  const stack = f.stack;
+  if (typeof stack !== 'string') return undefined;
+  const ownMessage = f.message;
+  const ownName = f.name;
+  const message = typeof ownMessage === 'string' ? ownMessage : '';
+  const name = typeof ownName === 'string' ? ownName : '';
   const header = message === '' ? name : `${name}: ${message}`;
   let lines: string[];
-  if (f.stack.startsWith(header)) {
+  if (stack.startsWith(header)) {
     // what follows the header's last line is empty or the start of the frames
-    lines = f.stack.slice(header.length).split('\n').slice(1);
+    lines = stack.slice(header.length).split('\n').slice(1);
   } else {
-    lines = f.stack.split('\n').slice(message.split('\n').length);
+    lines = stack.split('\n').slice(message.split('\n').length);
   }
   return lines
     .map((line) => line.replace(/\r$/, ''))
@@ -66,17 +84,34 @@ const PRISMA_ARGUMENT_ERRORS = new Set([
  * A Prisma error described without its arguments: the operation from the
  * message's first line (`Invalid \`prisma.user.update()\` invocation`, only
  * identifier characters kept) and the model Prisma names in `meta.modelName`.
+ * A model name that cannot be read is left out, like one that is absent.
  */
 export function describePrismaError(message: unknown, meta: unknown): string {
+  try {
+    return readPrismaError(message, meta);
+  } catch {
+    return PRISMA_UNDESCRIBED;
+  }
+}
+
+/** `meta.modelName` when it is a string, read once; nothing when the read throws. */
+function modelNameOf(meta: unknown): string | undefined {
+  try {
+    const value = typeof meta === 'object' && meta !== null ? (meta as { modelName?: unknown }).modelName : undefined;
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readPrismaError(message: unknown, meta: unknown): string {
   const call = typeof message === 'string' ? /Invalid `[\w$]+\.([\w$.]+)\(\)` invocation/.exec(message)?.[1] : undefined;
-  const modelName = typeof meta === 'object' && meta !== null && typeof (meta as { modelName?: unknown }).modelName === 'string'
-    ? (meta as { modelName: string }).modelName
-    : undefined;
+  const modelName = modelNameOf(meta);
   const parts = [
     call ? `${call}()` : undefined,
     modelName && /^\w+$/.test(modelName) ? `model ${modelName}` : undefined,
   ].filter(Boolean);
-  return parts.length > 0 ? `${parts.join(', ')} failed (arguments not logged)` : 'Prisma query failed (arguments not logged)';
+  return parts.length > 0 ? `${parts.join(', ')} failed (arguments not logged)` : PRISMA_UNDESCRIBED;
 }
 
 /**
@@ -89,27 +124,58 @@ export function describePrismaError(message: unknown, meta: unknown): string {
  * whose first line would repeat that message. A Prisma validation or request
  * error prints the call's arguments in both: it is described by its name,
  * code, operation and model (describePrismaError), with the frames only.
+ *
+ * It never throws on the value it is given. A describer runs inside catch
+ * blocks, rejection handlers and `'error'` listeners, where a throw of its
+ * own would turn a handled failure into an unhandled one: a value whose
+ * name, code, message or stack cannot be read (a getter that throws, a
+ * revoked proxy) is described as UNREADABLE_ERROR, with no name, code or
+ * stack. Only a Prisma error's `meta` is read apart, so that one keeps the
+ * rest when its `meta` cannot be read.
  */
 export function loggableError(err: unknown): LoggableError {
+  try {
+    return readLoggableError(err);
+  } catch {
+    return { name: undefined, code: undefined, message: UNREADABLE_ERROR, stack: undefined };
+  }
+}
+
+function readLoggableError(err: unknown): LoggableError {
   const fields = typeof err === 'object' && err !== null
     ? err as { name?: unknown; code?: unknown; message?: unknown; stack?: unknown; command?: unknown; responseCode?: unknown; meta?: unknown }
     : {};
-  const name = typeof fields.name === 'string' ? fields.name : undefined;
-  const code = typeof fields.code === 'string' ? fields.code : undefined;
-  const stack = typeof fields.stack === 'string' ? fields.stack : undefined;
+  // each property is read once: a getter may answer differently the next
+  // time, and a type checked on one read says nothing about the next
+  const ownName = fields.name;
+  const ownCode = fields.code;
+  const ownMessage = fields.message;
+  const ownStack = fields.stack;
+  const name = typeof ownName === 'string' ? ownName : undefined;
+  const code = typeof ownCode === 'string' ? ownCode : undefined;
+  const stack = typeof ownStack === 'string' ? ownStack : undefined;
   const framesOnly = framesOf(err);
   // nodemailer's own shapes only: a `command` string or a `responseCode` number
   if (typeof fields.command === 'string' || typeof fields.responseCode === 'number') {
-    return { name, code, message: describeEmailError(err), stack: framesOnly };
+    // describeEmailError reads the error again, so its answer is checked
+    const described: unknown = describeEmailError(err);
+    return { name, code, message: typeof described === 'string' ? described : UNREADABLE_ERROR, stack: framesOnly };
   }
   if (name !== undefined && PRISMA_ARGUMENT_ERRORS.has(name)) {
+    let meta: unknown;
+    try {
+      meta = fields.meta;
+    } catch {
+      // a `meta` that cannot be read is no model name; the name, code and operation stay
+      meta = undefined;
+    }
     const described = name === 'PrismaClientInitializationError'
       ? 'Prisma client could not connect or initialise (message not logged)'
-      : describePrismaError(fields.message, fields.meta);
+      : describePrismaError(ownMessage, meta);
     return { name, code, message: described, stack: framesOnly };
   }
-  const message = typeof fields.message === 'string'
-    ? fields.message
+  const message = typeof ownMessage === 'string'
+    ? ownMessage
     : typeof err === 'string' ? err : `Non-error value thrown (${err === null ? 'null' : typeof err})`;
   return { name, code, message, stack };
 }
@@ -152,16 +218,21 @@ export function errorLabel(err: unknown): string {
  * What stands in for an empty message (an AggregateError from a failed
  * connect has one): the error's name and string code and, for an
  * AggregateError, the names and codes of its first inner errors, then a count.
+ * Inner errors that cannot be read leave the name and the code.
  */
 function emptyMessageFallback(err: unknown, name: string | undefined, code: string | undefined): string {
-  const inner = typeof err === 'object' && err !== null ? (err as { errors?: unknown }).errors : undefined;
-  if (!Array.isArray(inner) || inner.length === 0) return labelOf(name, code);
-  const named = inner.slice(0, AGGREGATE_NAMED_MAX).map((e) => {
-    const l = loggableError(e);
-    return labelOf(l.name, l.code);
-  });
-  const more = inner.length > AGGREGATE_NAMED_MAX ? `, and ${inner.length - AGGREGATE_NAMED_MAX} more` : '';
-  return `${labelOf(name, code)} of ${named.join(', ')}${more}`;
+  try {
+    const inner = typeof err === 'object' && err !== null ? (err as { errors?: unknown }).errors : undefined;
+    if (!Array.isArray(inner) || inner.length === 0) return labelOf(name, code);
+    const named = inner.slice(0, AGGREGATE_NAMED_MAX).map((e) => {
+      const l = loggableError(e);
+      return labelOf(l.name, l.code);
+    });
+    const more = inner.length > AGGREGATE_NAMED_MAX ? `, and ${inner.length - AGGREGATE_NAMED_MAX} more` : '';
+    return `${labelOf(name, code)} of ${named.join(', ')}${more}`;
+  } catch {
+    return labelOf(name, code);
+  }
 }
 
 function messageOf(err: unknown): string {
@@ -206,9 +277,19 @@ const ERROR_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
  * in `cause`, which is read the same way, and the SDK's HTTP handler wraps an
  * abort as an `AbortError` whose `cause` is the signal's reason: that name is
  * appended as `cause <name>` (a timeout reads `AbortError, cause TimeoutError`).
- * A cause that is a plain `Error` says nothing and is left out.
+ * A cause that is a plain `Error` says nothing and is left out. Like the
+ * other describers it never throws: a value that cannot be read is
+ * `unknown error`.
  */
 export function describeStoreError(err: unknown): string {
+  try {
+    return readStoreError(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function readStoreError(err: unknown): string {
   const e = (err ?? {}) as {
     name?: unknown; code?: unknown; Code?: unknown;
     cause?: { code?: unknown; name?: unknown } | null;
