@@ -1467,6 +1467,169 @@ describe('voiceHandler — "speaking" is broadcast only for a session holding a 
   });
 });
 
+describe('voiceHandler — the self-mute and the speaking ring agree', () => {
+  // What the server holds as a session's self-mute is the person's own state:
+  // the mute flag, or push-to-talk with its key up (a push-to-talk join states
+  // itself muted, the key's press and release send voice:mute). A session it
+  // holds self-muted is never shown speaking, and the ring follows a change of
+  // that state at once.
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockVoiceRedis.get.mockResolvedValue(null);
+  });
+
+  const speakingBroadcasts = (io: ReturnType<typeof createMockIO>) =>
+    io._emit.mock.calls.filter(([event]) => event === 'voice:speaking').map(([, payload]) => payload);
+  const stateUpdates = (io: ReturnType<typeof createMockIO>) =>
+    io._emit.mock.calls.filter(([event]) => event === 'voice:state_update').map(([, payload]) => payload);
+  const ring = (id: string, speaking: boolean) => ({ channelId: `ch-${id}`, userId: id, speaking });
+
+  /** A joined participant holding a microphone producer, joined with `state`. */
+  async function inCall(id: string, state?: { selfMute: boolean; selfDeaf: boolean }) {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket(id, `sock-${id}`);
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!(`ch-${id}`, state);
+    await handlers.get('voice:produce')!({ kind: 'audio', rtpParameters: {} }, vi.fn());
+    const transports = await getCreatedTransports();
+    const mic = await transports[transports.length - 2].produce.mock.results[0].value;
+    io._emit.mockClear();
+    io.to.mockClear();
+    return { io, socket, handlers, mic };
+  }
+
+  it('a deafen, then the push-to-talk key: deafened and not muted, the microphone producer live and its ring shown', async () => {
+    const { io, handlers, mic } = await inCall('sm-0');
+    handlers.get('voice:deaf')!(true);
+    expect(stateUpdates(io).at(-1)).toMatchObject({ selfMute: true, selfDeaf: true });
+    expect(mic.paused).toBe(true);
+
+    handlers.get('voice:mute')!(false);
+    expect(stateUpdates(io).at(-1)).toMatchObject({ selfMute: false, selfDeaf: true });
+    expect(mic.paused).toBe(false);
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io).at(-1)).toEqual(ring('sm-0', true));
+  });
+
+  it('a session joined self-muted (push-to-talk, the key up) is never shown speaking; "not speaking" still goes out', async () => {
+    const { io, handlers } = await inCall('sm-1', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    handlers.get('voice:speaking')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-1', false)]);
+  });
+
+  it('a "speaking" sent before the producer of a self-muted session gets no replay at the producer', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('sm-1b', 'sock-sm-1b');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-sm-1b', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true);
+    io._emit.mockClear();
+    await handlers.get('voice:produce')!({ kind: 'audio', rtpParameters: {} }, vi.fn());
+    expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a self-mute switched on while shown speaking turns the ring off at once, to the channel room only', async () => {
+    const { io, handlers } = await inCall('sm-2');
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-2', true)]);
+    io._emit.mockClear();
+    io.to.mockClear();
+
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-2', false)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-2']));
+  });
+
+  it('a self-mute switched on while not speaking, or sent again while muted, adds nothing to the ring', async () => {
+    const { io, handlers } = await inCall('sm-3');
+    handlers.get('voice:speaking')!(true);
+    handlers.get('voice:speaking')!(false);
+    io._emit.mockClear();
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([]);
+
+    handlers.get('voice:speaking')!(true); // refused: muted
+    handlers.get('voice:mute')!(true); // no change
+    expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('the deafen that implies the mute turns the ring off the same way', async () => {
+    const { io, handlers } = await inCall('sm-4');
+    handlers.get('voice:speaking')!(true);
+    io._emit.mockClear();
+    handlers.get('voice:deaf')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-4', false)]);
+  });
+
+  it('un-muted while its latest state is "speaking": the ring is shown once (the key\'s un-mute may arrive after the detector\'s "speaking")', async () => {
+    const { io, handlers } = await inCall('sm-5', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true); // refused while muted, recorded
+    expect(speakingBroadcasts(io)).toEqual([]);
+
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-5', true)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-5']));
+    // Once: an un-mute that changes nothing shows nothing more
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-5', true)]);
+  });
+
+  it('un-muted first, then "speaking": the ring is shown once, at the speaking', async () => {
+    const { io, handlers } = await inCall('sm-6', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-6', true)]);
+  });
+
+  it('un-muted with its latest state "not speaking", with no microphone producer, or under a server mute: nothing is shown', async () => {
+    const quiet = await inCall('sm-7', { selfMute: true, selfDeaf: false });
+    quiet.handlers.get('voice:speaking')!(true);
+    quiet.handlers.get('voice:speaking')!(false);
+    quiet.io._emit.mockClear();
+    quiet.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(quiet.io)).toEqual([]);
+
+    const closed = await inCall('sm-8', { selfMute: true, selfDeaf: false });
+    closed.handlers.get('voice:speaking')!(true);
+    closed.handlers.get('voice:producer:close')!({ producerId: closed.mic.id });
+    closed.io._emit.mockClear();
+    closed.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(closed.io)).toEqual([]);
+
+    // Server-muted before the join: the un-mute itself is refused
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:server_muted:s1:sm-9' ? '1' : null));
+    const moderated = await inCall('sm-9', { selfMute: true, selfDeaf: false });
+    moderated.handlers.get('voice:speaking')!(true);
+    moderated.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(moderated.io)).toEqual([]);
+    expect(stateUpdates(moderated.io)).toEqual([]);
+  });
+
+  it('on the owner node, a relayed participant behind a shim gets the same treatment', async () => {
+    const io = createMockIO();
+    const shim = { id: 'shim-sm-10', data: { userId: 'sm-10' }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-sm-10', { selfMute: true, selfDeaf: false }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:produce', [{ kind: 'audio', rtpParameters: {} }], vi.fn());
+    io._emit.mockClear();
+
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [false]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-10', true)]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [true]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-10', true), ring('sm-10', false)]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    expect(speakingBroadcasts(io)).toHaveLength(2);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
+  });
+});
+
 describe('voiceHandler — screen share slot protocol (HIGH-1)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -3408,6 +3571,16 @@ describe('voiceHandler — voice:speaking keeps the latest state over the rate l
     handleVoiceEvents(io as any, moderator.socket as any);
     await moderator.handlers.get('voice:join')!('ch-sp-7');
     await moderator.handlers.get('voice:server_mute')!({ userId: 'sp-7', muted: true });
+    io._emit.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a held "speaking" applied after a self-mute is not broadcast', async () => {
+    const { io, handlers } = await joinedSpeaker('sp-7a');
+    toggles((s) => handlers.get('voice:speaking')!(s), 360); // the indicator budget is spent, ends on false
+    handlers.get('voice:speaking')!(true); // held
+    handlers.get('voice:mute')!(true);
     io._emit.mockClear();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(speakingBroadcasts(io)).toEqual([]);

@@ -433,10 +433,27 @@ export function createVoiceHandlers(
     socket.data.voiceChannelId === channelId && voiceChannelUsers.get(channelId)?.get(userId) === media;
 
   /** THE gate of a "speaking" broadcast, for the state applied at event time
-   *  and for the replay at voice:produce: the session is current, not
-   *  server-muted, and holds an open microphone producer. */
+   *  and for the replays at voice:produce and at an un-mute: the session is
+   *  current, neither self-muted (the mute flag, or push-to-talk with its key
+   *  up) nor server-muted, and holds an open microphone producer. */
   const mayShowSpeaking = (channelId: string, media: UserMediaState): boolean =>
-    isCurrentSession(channelId, media) && !media.serverMuted && holdsMicProducer(media);
+    isCurrentSession(channelId, media) && !media.selfMute && !media.serverMuted && holdsMicProducer(media);
+
+  /** The ring follows a change of the session's self-mute at once. Switched
+   *  on, a session whose latest state is "speaking" is shown not speaking, as
+   *  a server mute does. Switched off, that recorded "speaking" is shown once,
+   *  through the gate: the un-mute and the detector's "speaking" that follows
+   *  a push-to-talk press can arrive in either order (a press made while the
+   *  join was answered, a relay from another node), and the ring must not be
+   *  lost to the order. */
+  function showSelfMuteChange(channelId: string, media: UserMediaState, wasMuted: boolean) {
+    if (media.selfMute === wasMuted || media.speakingRequested !== true) return;
+    if (media.selfMute) {
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: false });
+    } else if (mayShowSpeaking(channelId, media)) {
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: true });
+    }
+  }
 
   // ── voice:join ────────────────────────────────────────────────────────
   on('voice:join', async (channelId: string, state?: { selfMute: boolean; selfDeaf: boolean; deviceId?: string; epoch?: string }) => {
@@ -1113,6 +1130,7 @@ export function createVoiceHandlers(
     // If server-muted, user cannot unmute themselves
     if (!muted && userMedia.serverMuted) return;
 
+    const wasMuted = userMedia.selfMute;
     userMedia.selfMute = muted;
 
     if (muted) {
@@ -1123,6 +1141,7 @@ export function createVoiceHandlers(
 
     mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
+    showSelfMuteChange(channelId, userMedia, wasMuted);
   });
 
   // ── voice:deaf ────────────────────────────────────────────────────────
@@ -1138,6 +1157,7 @@ export function createVoiceHandlers(
     // If server-deafened, user cannot undeafen themselves
     if (!deafened && userMedia.serverDeafened) return;
 
+    const wasMuted = userMedia.selfMute;
     userMedia.selfDeaf = deafened;
 
     // Deafen implies mute — if deafening, also mute
@@ -1148,6 +1168,7 @@ export function createVoiceHandlers(
 
     mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
+    showSelfMuteChange(channelId, userMedia, wasMuted);
   });
 
   // ── voice:speaking ────────────────────────────────────────────────────
@@ -1183,10 +1204,10 @@ export function createVoiceHandlers(
     applyLatestState(socket, 'voice:speaking', SPEAKING_INDICATOR_EVENTS_PER_MINUTE, () => {
       if (!userMedia || !sameSession()) return;
       // "Speaking" only for a session that can be heard: one holding a
-      // microphone producer (a member without SPEAK holds none) and not
-      // server-muted. Read when applied: a held state can run after the
-      // producer closed or a mute. "Not speaking" always goes out, or a ring
-      // shown earlier would stay on.
+      // microphone producer (a member without SPEAK holds none), neither
+      // self-muted nor server-muted. Read when applied: a held state can run
+      // after the producer closed or a mute. "Not speaking" always goes out,
+      // or a ring shown earlier would stay on.
       if (speaking && !mayShowSpeaking(channelId, userMedia)) return;
       // Channel visibility room — private voice channels must not leak activity server-wide
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking });
