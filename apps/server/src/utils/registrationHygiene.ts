@@ -29,7 +29,7 @@ import { settleReportsOfDeletedAccounts } from './reportSettlement';
 import { announceConversationsOfDeletedAccount } from './accountDeletion';
 import { deleteAttachmentBlobs } from './attachmentBlobs';
 import { purgeUnreachableAfterEvent } from './unreachableRows';
-import { describeCaughtError } from './loggableError';
+import { describeCaughtError, describeCaughtErrorWithStack, describeStoreError } from './loggableError';
 import { IP_RECORD_RETENTION_DAYS } from '@voxium/shared';
 import { runJob, resultOf, type JobRun } from './jobs';
 
@@ -91,7 +91,7 @@ export function startRegistrationHygiene() {
   stopped = false;
   scheduleNext(false);
   spikeIntervalId = setInterval(() => {
-    checkRegistrationSpike().catch((err) => console.warn('[RegHygiene] Spike check failed:', err));
+    checkRegistrationSpike().catch((err) => console.warn('[RegHygiene] Spike check failed:', describeCaughtError(err)));
   }, SPIKE_CHECK_INTERVAL_MS);
 }
 
@@ -116,7 +116,7 @@ function scheduleNext(afterRun: boolean) {
     // switched off, nothing runs and the next slot is taken as after a run
     runJob('registration-hygiene', (run) => runRegistrationHygieneLocked({ trigger: 'scheduled', run }))
       .then(resultOf)
-      .catch((err) => console.error('[RegHygiene] Sweep failed:', err))
+      .catch((err) => console.error('[RegHygiene] Sweep failed:', describeCaughtErrorWithStack(err)))
       .finally(() => scheduleNext(true));
   }, delay);
 }
@@ -144,7 +144,7 @@ export async function runRegistrationHygiene(opts: { dryRun?: boolean; run?: Job
         console.log(`[RegHygiene] Purged ${purged.pending} expired pending registration(s) and ${purged.ledger} sign-up mail ledger row(s)`);
       }
     } catch (err) {
-      console.error('[RegHygiene] Sign-up state purge failed:', err instanceof Error ? err.message : err);
+      console.error('[RegHygiene] Sign-up state purge failed:', describeCaughtError(err));
     }
   }
 
@@ -199,7 +199,7 @@ export async function runRegistrationHygiene(opts: { dryRun?: boolean; run?: Job
       // count — reporting the candidate count instead would put a clean number
       // in the durable audit row while nothing moved.
       deletedAvatars = await deleteMultipleFromS3(avatarKeys).catch((err) => {
-        console.warn('[RegHygiene] Avatar cleanup failed (the orphan sweep will reclaim them):', err instanceof Error ? err.message : err);
+        console.warn('[RegHygiene] Avatar cleanup failed (the orphan sweep will reclaim them):', describeStoreError(err));
         return 0;
       });
       if (deletedAvatars < avatarKeys.length) {
@@ -370,12 +370,12 @@ async function deleteStaleUnverifiedAccounts(
     try {
       deleteAttachmentBlobs([...new Set(committed.conversations.attachmentKeys)], '[RegHygiene]', 'the conversations of swept accounts');
     } catch (err) {
-      console.warn('[RegHygiene] After a batch of the unverified-account deletion, the attachment file cleanup failed:', err instanceof Error ? err.message : err);
+      console.warn('[RegHygiene] After a batch of the unverified-account deletion, the attachment file cleanup failed:', describeCaughtError(err));
     }
     try {
       await announceConversationsOfDeletedAccount(committed.conversations, '[RegHygiene]');
     } catch (err) {
-      console.warn('[RegHygiene] After a batch of the unverified-account deletion, the notices of its direct conversations failed:', err instanceof Error ? err.message : err);
+      console.warn('[RegHygiene] After a batch of the unverified-account deletion, the notices of its direct conversations failed:', describeCaughtError(err));
     }
     // The conversations kept for the other person: what lies at or below
     // that person's floor, when they have one, now reaches nobody, and is
@@ -434,7 +434,7 @@ export async function runRegistrationHygieneLocked(
     // Fail CLOSED. Skipping a night costs nothing — the accounts are still
     // there tomorrow — whereas racing a peer produces the confusing
     // guard-mismatch warning this lock exists to prevent.
-    console.warn('[RegHygiene] Could not claim the sweep lock — skipping this run:', err instanceof Error ? err.message : err);
+    console.warn('[RegHygiene] Could not claim the sweep lock — skipping this run:', describeCaughtError(err));
     opts.run?.skip('store-unavailable');
     return { skipped: 'locked' };
   }
@@ -484,7 +484,7 @@ export async function runRegistrationHygieneLocked(
     // Only if we still own it: a large backlog can outrun the 15-minute TTL,
     // and a blind DEL would then release a lock another runner now holds.
     await releaseLockIfOwned(getRedis(), HYGIENE_LOCK_KEY, owner).catch((err) =>
-      console.warn('[RegHygiene] Lock release failed (it expires on its own):', err instanceof Error ? err.message : err));
+      console.warn('[RegHygiene] Lock release failed (it expires on its own):', describeCaughtError(err)));
   }
 }
 
@@ -497,7 +497,7 @@ async function recordHygieneRun(run: HygieneRun): Promise<void> {
     await redis.lPush(HYGIENE_HISTORY_KEY, json);
     await redis.lTrim(HYGIENE_HISTORY_KEY, 0, HYGIENE_HISTORY_MAX - 1);
   } catch (err) {
-    console.warn('[RegHygiene] Could not record the run:', err instanceof Error ? err.message : err);
+    console.warn('[RegHygiene] Could not record the run:', describeCaughtError(err));
   }
 }
 
@@ -521,7 +521,7 @@ export async function getHygieneHistory(): Promise<{ lastRun: HygieneRun | null;
       history: (historyRaw ?? []).map(parse).filter((r): r is HygieneRun => r !== null),
     };
   } catch (err) {
-    console.warn('[RegHygiene] Could not read the run history:', err instanceof Error ? err.message : err);
+    console.warn('[RegHygiene] Could not read the run history:', describeCaughtError(err));
     return { lastRun: null, history: [] };
   }
 }
@@ -544,7 +544,7 @@ export async function checkRegistrationSpike(): Promise<void> {
     const claimed = await getRedis().set('alert:regspike', '1', { NX: true, EX: SPIKE_ALERT_DEDUPE_SECONDS });
     if (claimed === null) return; // already alerted this window (any node)
   } catch (err) {
-    console.warn('[RegHygiene] Spike-alert dedupe failed (sending anyway):', err);
+    console.warn('[RegHygiene] Spike-alert dedupe failed (sending anyway):', describeCaughtError(err));
   }
 
   console.warn(`[RegHygiene] Registration spike: ${lastHour} signups in the last hour`);

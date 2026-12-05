@@ -1069,7 +1069,7 @@ describe('registration hygiene sweep — the job registry', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(jobs.runs[0]).toMatchObject({ outcome: 'failed', summary: { deletedUsers: 0, deletedIpRecords: 7 } });
     expect(jobs.runs[0].error).toMatch(/^HygieneBatchFailedError: The hygiene sweep stopped at a failed batch/);
-    expect(error).toHaveBeenCalledWith('[RegHygiene] Sweep failed:', expect.any(HygieneBatchFailedError));
+    expect(error).toHaveBeenCalledWith('[RegHygiene] Sweep failed:', expect.stringContaining('HygieneBatchFailedError: The hygiene sweep stopped at a failed batch'));
   });
 
   it('the locked sweep called without a run handle is neither switched nor recorded', async () => {

@@ -2423,7 +2423,7 @@ describe('dmVoiceHandler — call notices', () => {
 
     await endDMCall(io as any, 'conv-1', { notice: true });
 
-    await vi.waitFor(() => expect(errorLog).toHaveBeenCalledWith('[DMVoice] Failed to create system message:', failure));
+    await vi.waitFor(() => expect(errorLog).toHaveBeenCalledWith('[DMVoice] Failed to create system message:', expect.stringContaining('Error [P1017]: the statement failed')));
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('No call notice'));
     expect(io._emit).not.toHaveBeenCalledWith('dm:message:new', expect.anything());
     errorLog.mockRestore();

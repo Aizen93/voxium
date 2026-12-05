@@ -320,7 +320,7 @@ describe('syncChannelVisibilityRooms — this node\'s sockets', () => {
 
       await expect(syncChannelVisibilityRooms('server-1')).resolves.toBeUndefined();
 
-      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('[Visibility] Failed to resync this node\'s channel rooms for server server-1'), expect.any(Error));
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('[Visibility] Failed to resync this node\'s channel rooms for server server-1'), expect.stringContaining('db down'));
       expect(m.publish).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
@@ -1015,7 +1015,7 @@ describe('syncChannelVisibilityRooms — telling the other nodes', () => {
 
     expect(error).toHaveBeenLastCalledWith(
       expect.stringContaining('Fail-closed fallback for server server-1 failed; revoked members on unconfirmed nodes keep their rooms until they reconnect'),
-      expect.any(Error),
+      expect.stringContaining('db down'),
     );
   });
 });
@@ -1462,7 +1462,7 @@ describe('a node receiving a peer\'s resync request', () => {
 
       expect(() => deliver(message({}))).not.toThrow();
 
-      await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining('Failed to resync this node\'s channel rooms for server server-1'), expect.any(Error)));
+      await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining('Failed to resync this node\'s channel rooms for server server-1'), expect.stringContaining('adapter gone')));
     } finally {
       vi.useRealTimers();
     }

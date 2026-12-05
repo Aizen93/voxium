@@ -21,6 +21,7 @@ import { dmListedSql, dmUnreadSinceSql } from '../utils/conversationVisibility';
 import { loadAccessState, readAccessSessionId } from '../services/sessionService';
 import { hasAccessTokenShape } from '../utils/tokenShapes';
 import { sessionRoom, legacySocketsRoom } from '../utils/sessionRooms';
+import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
 
 let io: SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
@@ -149,7 +150,7 @@ export function initSocketServer(httpServer: HttpServer) {
       // during a reconnect storm signed everyone out. Named so the client
       // tries the handshake again later instead (a middleware refusal closes
       // its manager: nothing else would retry).
-      console.error('[WS] Handshake could not be verified:', err instanceof Error ? err.message : err);
+      console.error('[WS] Handshake could not be verified:', describeCaughtError(err));
       next(new Error('Authentication unavailable'));
     }
   });
@@ -220,7 +221,7 @@ export function initSocketServer(httpServer: HttpServer) {
         resyncAfterJoins(visibilityMark, userId, [channel.serverId], channelId);
         console.log(`[WS] ${userId} (${socket.id}) joined room channel:${channelId}`);
       } catch (err) {
-        console.error(`[WS] channel:join auth check failed for ${userId}:`, err);
+        console.error(`[WS] channel:join auth check failed for ${userId}:`, describeCaughtErrorWithStack(err));
       }
     });
 
@@ -244,7 +245,7 @@ export function initSocketServer(httpServer: HttpServer) {
         const canSend = await hasChannelPermission(userId, channelId, ch.serverId, Permissions.SEND_MESSAGES);
         if (!canSend) return;
       } catch (err) {
-        console.warn('[Socket] typing:start permission check failed:', err instanceof Error ? err.message : err);
+        console.warn('[Socket] typing:start permission check failed:', describeCaughtError(err));
         return;
       }
       socket.to(`channel:${channelId}`).emit('typing:start', {
@@ -270,7 +271,7 @@ export function initSocketServer(httpServer: HttpServer) {
         if (!conv || (conv.user1Id !== userId && conv.user2Id !== userId)) return;
         socket.join(`dm:${conversationId}`);
       } catch (err) {
-        console.error(`[WS] dm:join auth check failed for ${userId}:`, err);
+        console.error(`[WS] dm:join auth check failed for ${userId}:`, describeCaughtErrorWithStack(err));
       }
     });
 
@@ -377,7 +378,7 @@ export function initSocketServer(httpServer: HttpServer) {
           }
         }
       } catch (err) {
-        console.error(`[WS] Error during disconnect cleanup for ${userId}:`, err);
+        console.error(`[WS] Error during disconnect cleanup for ${userId}:`, describeCaughtErrorWithStack(err));
       }
     });
 
@@ -407,7 +408,7 @@ export function initSocketServer(httpServer: HttpServer) {
         await setUserOnline(userId, socket.id);
         registered = true;
       } catch (err) {
-        console.error(`[WS] Presence registration failed for ${userId} (attempt ${attempt + 1}):`, err);
+        console.error(`[WS] Presence registration failed for ${userId} (attempt ${attempt + 1}):`, describeCaughtErrorWithStack(err));
       }
     }
     if (registered) {
@@ -418,7 +419,7 @@ export function initSocketServer(httpServer: HttpServer) {
       } catch (err) {
         // Redis holds the truth; the reaper's column reconciliation and the
         // next presence transition put the column right
-        console.error(`[WS] Presence column write failed for ${userId}:`, err);
+        console.error(`[WS] Presence column write failed for ${userId}:`, describeCaughtErrorWithStack(err));
       }
     }
     presenceRegistered();
@@ -452,7 +453,7 @@ export function initSocketServer(httpServer: HttpServer) {
         return;
       }
     } catch (err) {
-      console.error(`[WS] Session re-check failed for ${userId}:`, err instanceof Error ? err.message : err);
+      console.error(`[WS] Session re-check failed for ${userId}:`, describeCaughtError(err));
     }
     if (socket.disconnected) return;
 
@@ -463,7 +464,7 @@ export function initSocketServer(httpServer: HttpServer) {
         where: { userId_ip: { userId, ip: connectIp } },
         update: { lastSeenAt: new Date() },
         create: { userId, ip: connectIp },
-      }).catch((err) => console.warn('[WS] IP record upsert failed:', err));
+      }).catch((err) => console.warn('[WS] IP record upsert failed:', describeCaughtError(err)));
     }
 
     // The rooms, then the replays and broadcasts that depend on them. Each
@@ -508,7 +509,7 @@ export function initSocketServer(httpServer: HttpServer) {
       }
       resyncAfterJoins(visibilityMark, userId, memberships.map((m) => m.serverId));
     } catch (err) {
-      console.error(`[WS] Error joining server/channel rooms for ${userId}:`, err);
+      console.error(`[WS] Error joining server/channel rooms for ${userId}:`, describeCaughtErrorWithStack(err));
     }
     if (socket.disconnected) return;
 
@@ -526,7 +527,7 @@ export function initSocketServer(httpServer: HttpServer) {
       const visibleChannelIds = new Set(visibleChannels.map((ch) => ch.id));
       await replayVoiceState(socket, memberships.map((m) => m.serverId), visibleChannelIds, { source: 'connect' });
     } catch (err) {
-      console.error(`[WS] Error replaying voice state for ${userId}:`, err);
+      console.error(`[WS] Error replaying voice state for ${userId}:`, describeCaughtErrorWithStack(err));
     }
     if (socket.disconnected) return;
 
@@ -542,7 +543,7 @@ export function initSocketServer(httpServer: HttpServer) {
         socket.join(`dm:${conv.id}`);
       }
     } catch (err) {
-      console.error(`[WS] Error joining DM rooms for ${userId}:`, err);
+      console.error(`[WS] Error joining DM rooms for ${userId}:`, describeCaughtErrorWithStack(err));
     }
 
     // Broadcast online status to all servers and DM conversation rooms (the
@@ -604,7 +605,7 @@ export function initSocketServer(httpServer: HttpServer) {
         }
       }
     } catch (err) {
-      console.error(`[WS] Error computing channel unread counts for ${userId}:`, err);
+      console.error(`[WS] Error computing channel unread counts for ${userId}:`, describeCaughtErrorWithStack(err));
     }
 
     // Compute DM unread counts — same LATERAL + LIMIT 100 optimization as channels.
@@ -650,7 +651,7 @@ export function initSocketServer(httpServer: HttpServer) {
         }
       }
     } catch (err) {
-      console.error(`[WS] Error computing DM unread counts for ${userId}:`, err);
+      console.error(`[WS] Error computing DM unread counts for ${userId}:`, describeCaughtErrorWithStack(err));
     }
 
     // Auto-join support ticket room if user has an open/claimed ticket
@@ -663,7 +664,7 @@ export function initSocketServer(httpServer: HttpServer) {
         socket.join(`support:${supportTicket.id}`);
       }
     } catch (supportErr) {
-      console.error(`[WS] Error joining support room for ${userId}:`, supportErr);
+      console.error(`[WS] Error joining support room for ${userId}:`, describeCaughtErrorWithStack(supportErr));
     }
 
     // Send active announcements
@@ -707,7 +708,7 @@ export function initSocketServer(httpServer: HttpServer) {
         });
       }
     } catch (annErr) {
-      console.error(`[WS] Error fetching announcements for ${userId}:`, annErr);
+      console.error(`[WS] Error fetching announcements for ${userId}:`, describeCaughtErrorWithStack(annErr));
     }
   });
 

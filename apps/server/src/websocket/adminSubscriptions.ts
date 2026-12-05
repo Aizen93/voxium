@@ -1,6 +1,7 @@
 import type { Socket } from 'socket.io';
 import type { ClientToServerEvents, ServerToClientEvents } from '@voxium/shared';
 import { prisma } from '../utils/prisma';
+import { describeCaughtError } from '../utils/loggableError';
 import { socketRateLimit } from '../middleware/rateLimiter';
 
 type AdminSocket = Pick<Socket<ClientToServerEvents, ServerToClientEvents>, 'on' | 'join' | 'leave' | 'data'>;
@@ -44,7 +45,7 @@ export function registerAdminSubscriptionHandlers(socket: AdminSocket): void {
         if (!(await isPlatformStaff(userId))) socket.leave(room);
       } catch (err) {
         socket.leave(room);
-        console.error(`[WS] Could not check the role for ${subscribe} (user ${String(userId)}):`, err instanceof Error ? err.message : err);
+        console.error(`[WS] Could not check the role for ${subscribe} (user ${String(userId)}):`, describeCaughtError(err));
       }
     });
 
