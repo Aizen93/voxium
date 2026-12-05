@@ -40,7 +40,7 @@ function walk(dir: string, out: string[] = []): string[] {
 const NOT_YET_DESCRIBED: Array<{ file: string; count: number; reason: string }> = [
   { file: 'utils/redis.ts', count: 10, reason: 'Redis plumbing, moves to the helper with the socket and voice code' },
   { file: 'websocket/voiceCluster.ts', count: 6, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/voiceHandler.ts', count: 31, reason: 'socket code, moves to the helper next' },
+  { file: 'websocket/voiceHandler.ts', count: 28, reason: 'socket code, moves to the helper next' },
   { file: 'websocket/voiceRelay.ts', count: 6, reason: 'socket code, moves to the helper next' },
 ];
 

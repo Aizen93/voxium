@@ -275,7 +275,9 @@ export function PrivacyContentEn() {
               <strong className="text-vox-text-primary">A direct conversation you remove</strong> leaves your own
               list, and its history up to that moment is no longer shown to you; the other participant keeps the
               conversation and its messages. It is deleted from our servers once neither participant can reach any
-              of it
+              of it. Messages that neither participant can reach any more, because both have removed that part of the
+              history or because one has and the other&apos;s account is deleted, can be deleted from our servers
+              before the rest of the conversation, with their attachments and the reactions on them
             </li>
             <li>
               <strong className="text-vox-text-primary">Everything else</strong> is kept for as long as your account
