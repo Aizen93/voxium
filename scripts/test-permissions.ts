@@ -666,26 +666,44 @@ async function run() {
 
   // Test 23b: ADD_REACTIONS permission enforcement
   try {
-    // user3 (Restricted = VIEW_CHANNEL only, @everyone has ADD_REACTIONS) — can react
+    // @everyone was just reset to VIEW_CHANNEL|CONNECT|SPEAK, so user3 (Restricted =
+    // VIEW_CHANNEL only) has no ADD_REACTIONS until a channel override allows it.
     // First, send a message as alice in the default channel
     const { data: reactMsg } = await axios.post(
       `${API}/channels/${defaultTextChannelId}/messages`,
       { content: 'React test message' },
       h(alice.token),
     );
-    // Set channel override: deny ADD_REACTIONS for Restricted role
-    await axios.put(
-      `${API}/servers/${serverId}/roles/channels/${defaultTextChannelId}/permissions/${restrictedRoleId}`,
-      { allow: '0', deny: permStr(Permissions.ADD_REACTIONS) },
-      h(alice.token),
-    );
-    // user3 (Restricted) should NOT be able to add reactions
+    const reactUrl = `${API}/channels/${defaultTextChannelId}/messages/${reactMsg.data.id}/reactions/${encodeURIComponent('👍')}`;
+    const overrideUrl = `${API}/servers/${serverId}/roles/channels/${defaultTextChannelId}/permissions/${restrictedRoleId}`;
+    // Allow ADD_REACTIONS for the Restricted role in this channel: user3 can add
+    await axios.put(overrideUrl, { allow: permStr(Permissions.ADD_REACTIONS), deny: '0' }, h(alice.token));
     try {
-      await axios.put(
-        `${API}/channels/${defaultTextChannelId}/messages/${reactMsg.data.id}/reactions/${encodeURIComponent('👍')}`,
-        {},
-        h(user3.token),
-      );
+      const { data: added } = await axios.put(reactUrl, {}, h(user3.token));
+      if (added.data?.action === 'add') {
+        pass('ADD_REACTIONS allowed via channel override: user3 adds a reaction (action add)');
+      } else {
+        fail('ADD_REACTIONS allowed via channel override', `Unexpected action ${added.data?.action}`);
+      }
+    } catch (reactErr) {
+      fail('ADD_REACTIONS allowed via channel override', reactErr);
+    }
+    // Set channel override: deny ADD_REACTIONS for Restricted role
+    await axios.put(overrideUrl, { allow: '0', deny: permStr(Permissions.ADD_REACTIONS) }, h(alice.token));
+    // user3 still sees the channel, so the same request takes their own reaction back (no ADD_REACTIONS needed)
+    try {
+      const { data: removed } = await axios.put(reactUrl, {}, h(user3.token));
+      if (removed.data?.action === 'remove') {
+        pass('Own reaction removable without ADD_REACTIONS (action remove)');
+      } else {
+        fail('Own reaction removable without ADD_REACTIONS', `Unexpected action ${removed.data?.action}`);
+      }
+    } catch (reactErr) {
+      fail('Own reaction removable without ADD_REACTIONS', reactErr);
+    }
+    // user3 (Restricted) should NOT be able to add reactions again
+    try {
+      await axios.put(reactUrl, {}, h(user3.token));
       fail('ADD_REACTIONS denied via channel override', 'No error thrown');
     } catch (reactErr) {
       const status = (reactErr as AxiosError)?.response?.status;
@@ -696,10 +714,7 @@ async function run() {
       }
     }
     // Clean up the override
-    await axios.delete(
-      `${API}/servers/${serverId}/roles/channels/${defaultTextChannelId}/permissions/${restrictedRoleId}`,
-      h(alice.token),
-    );
+    await axios.delete(overrideUrl, h(alice.token));
   } catch (err) {
     fail('ADD_REACTIONS permission enforcement', err);
   }

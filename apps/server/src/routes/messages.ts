@@ -462,11 +462,12 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
       throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('Not a member of this server');
     }
 
-    // Check ADD_REACTIONS permission
-    const canReact = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.ADD_REACTIONS);
-    if (!canReact) {
-      throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('You do not have permission to add reactions in this channel');
-    }
+    // A person who cannot see the channel learns nothing about reactions in
+    // it: this comes before the lookup of their own reaction, so no status or
+    // sentence tells "your reaction is there" from "it is not". For a secure
+    // channel the permission IS the channel membership.
+    const canView = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.VIEW_CHANNEL);
+    if (!canView) throw new NotFoundError('Message');
 
     const existing = await prisma.messageReaction.findUnique({
       where: { messageId_userId_emoji: { messageId, userId, emoji } },
@@ -480,6 +481,14 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
       await prisma.messageReaction.deleteMany({ where: { messageId, userId, emoji } });
       action = 'remove';
     } else {
+      // Taking back one's own reaction needs no ADD_REACTIONS (a member whose
+      // permission was removed can still remove what they added earlier);
+      // only an ADD asks for it
+      const canReact = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.ADD_REACTIONS);
+      if (!canReact) {
+        throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('You do not have permission to add reactions in this channel');
+      }
+
       // Check distinct emoji count limit
       const distinctCount = await prisma.messageReaction.groupBy({
         by: ['emoji'],

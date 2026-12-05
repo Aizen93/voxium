@@ -901,6 +901,155 @@ describe('Message Routes', () => {
         where: { messageId: 'msg-1', userId: 'user-1', emoji: EMOJI },
       });
     });
+
+    // The permissions a test grants: every flag except the ones named
+    function grantAllBut(...denied: bigint[]) {
+      mockHasChannelPermission.mockImplementation(
+        async (_u: string, _c: string, _s: string, perm: bigint) => !denied.includes(perm),
+      );
+    }
+    function askedPermissions() {
+      return mockHasChannelPermission.mock.calls.map((c) => c[3]);
+    }
+    const NO_ADD_SENTENCE = 'You do not have permission to add reactions in this channel';
+
+    it('takes back one\'s own reaction without ADD_REACTIONS (VIEW held): removes, emits, never asks ADD_REACTIONS', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      grantAllBut(Permissions.ADD_REACTIONS);
+      prismaMock.messageReaction.findUnique.mockResolvedValue({ messageId: 'msg-1', userId: 'user-1', emoji: EMOJI });
+      prismaMock.messageReaction.deleteMany.mockResolvedValue({ count: 1 });
+      prismaMock.messageReaction.findMany.mockResolvedValue([]);
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.action).toBe('remove');
+      expect(prismaMock.messageReaction.deleteMany).toHaveBeenCalledTimes(1);
+      expect(mockEmit).toHaveBeenCalledWith('message:reaction_update', expect.objectContaining({ action: 'remove', emoji: EMOJI, userId: 'user-1' }));
+      // One permission read for a removal: VIEW_CHANNEL only
+      expect(askedPermissions()).toEqual([Permissions.VIEW_CHANNEL]);
+    });
+
+    it('a remove whose row is already gone (deleteMany count 0) still answers "remove" without ADD_REACTIONS', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      grantAllBut(Permissions.ADD_REACTIONS);
+      prismaMock.messageReaction.findUnique.mockResolvedValue({ messageId: 'msg-1', userId: 'user-1', emoji: EMOJI });
+      prismaMock.messageReaction.deleteMany.mockResolvedValue({ count: 0 });
+      prismaMock.messageReaction.findMany.mockResolvedValue([]);
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.action).toBe('remove');
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+    });
+
+    it('without VIEW_CHANNEL and without ADD_REACTIONS answers 404 Message; no reaction lookup, write or emit', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      grantAllBut(Permissions.VIEW_CHANNEL, Permissions.ADD_REACTIONS);
+      prismaMock.messageReaction.findUnique.mockResolvedValue({ messageId: 'msg-1', userId: 'user-1', emoji: EMOJI });
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+      expect(askedPermissions()).toEqual([Permissions.VIEW_CHANNEL]);
+      expect(prismaMock.messageReaction.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.deleteMany).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
+    it('without ADD_REACTIONS and no reaction of one\'s own, the click is an ADD and is refused with the unchanged 403; nothing written or emitted', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      grantAllBut(Permissions.ADD_REACTIONS);
+      prismaMock.messageReaction.findUnique.mockResolvedValue(null);
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe(NO_ADD_SENTENCE);
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.deleteMany).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+      // VIEW first, ADD only on the add branch: two reads for an add
+      expect(askedPermissions()).toEqual([Permissions.VIEW_CHANNEL, Permissions.ADD_REACTIONS]);
+    });
+
+    it('in a secure channel the same refusal answers 404 Message', async () => {
+      const token = makeToken();
+      prismaMock.message.findUnique.mockResolvedValue({ id: 'msg-1', channelId: 'ch-1', channel: { serverId: 'srv-1', secure: true } });
+      prismaMock.serverMember.findUnique.mockResolvedValue({ userId: 'user-1', serverId: 'srv-1', role: 'member' });
+      grantAllBut(Permissions.ADD_REACTIONS);
+      prismaMock.messageReaction.findUnique.mockResolvedValue(null);
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a reaction of the caller exists', { messageId: 'msg-1', userId: 'user-1', emoji: '👍' }],
+      ['none exists', null],
+    ])('without VIEW_CHANNEL answers 404 Message when %s, and looks nothing up about reactions', async (_name, existing) => {
+      const token = makeToken();
+      mockReactableMessage();
+      grantAllBut(Permissions.VIEW_CHANNEL);
+      prismaMock.messageReaction.findUnique.mockResolvedValue(existing);
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+      expect(prismaMock.messageReaction.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.deleteMany).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
+    it('with both permissions an add and a remove behave as before', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      prismaMock.messageReaction.findUnique.mockResolvedValueOnce(null);
+      prismaMock.messageReaction.groupBy.mockResolvedValue([]);
+      prismaMock.messageReaction.create.mockResolvedValue({});
+      prismaMock.messageReaction.findMany.mockResolvedValue([{ emoji: EMOJI, userId: 'user-1' }]);
+
+      const added = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+      expect(added.body.data.action).toBe('add');
+      expect(askedPermissions()).toEqual([Permissions.VIEW_CHANNEL, Permissions.ADD_REACTIONS]);
+
+      mockHasChannelPermission.mockClear();
+      prismaMock.messageReaction.findUnique.mockResolvedValueOnce({ messageId: 'msg-1', userId: 'user-1', emoji: EMOJI });
+      prismaMock.messageReaction.deleteMany.mockResolvedValue({ count: 1 });
+      const removed = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+      expect(removed.body.data.action).toBe('remove');
+      expect(askedPermissions()).toEqual([Permissions.VIEW_CHANNEL]);
+    });
+
+    it('a non-member keeps the unchanged answers (403 plain, 404 secure) before any permission is read', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      prismaMock.serverMember.findUnique.mockResolvedValue(null);
+
+      const plain = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+      expect(plain.status).toBe(403);
+      expect(plain.body.error).toBe('Not a member of this server');
+
+      prismaMock.message.findUnique.mockResolvedValue({ id: 'msg-1', channelId: 'ch-1', channel: { serverId: 'srv-1', secure: true } });
+      const secure = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+      expect(secure.status).toBe(404);
+      expect(secure.body.error).toBe('Message not found');
+      expect(mockHasChannelPermission).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.findUnique).not.toHaveBeenCalled();
+    });
   });
 
   // ── DELETE /api/v1/channels/:channelId/messages/:messageId ─────────────

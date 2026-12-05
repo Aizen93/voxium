@@ -15,24 +15,41 @@ interface Props {
   conversationId?: string;
   /** A read-only DM (the other side's account was deleted): the reactions are shown, never toggled or added. */
   readOnly?: boolean;
+  /**
+   * False when the viewer may not ADD reactions here (no ADD_REACTIONS): the add control and its picker
+   * are absent and only the chips of reactions the viewer made stay active (a click takes them back);
+   * every other chip is inert, since a click on it would add. `readOnly` still means nothing at all.
+   */
+  canAdd?: boolean;
 }
 
-export function ReactionDisplay({ reactions, messageId, channelId, conversationId, readOnly = false }: Props) {
+export function ReactionDisplay({ reactions, messageId, channelId, conversationId, readOnly = false, canAdd = true }: Props) {
   const { t } = useTranslation();
   const [showPicker, setShowPicker] = useState(false);
   const userId = useAuthStore((s) => s.user?.id);
   const addBtnRef = useRef<HTMLButtonElement>(null);
+  // emoji whose toggle this component sent and the server has not answered:
+  // a second click on one would send the opposite action for the same reaction
+  const pendingToggles = useRef<Set<string>>(new Set());
 
   // the add control goes away (read-only, or no ADD_REACTIONS): its picker
   // state goes with it, so it does not reopen when the control comes back
   useEffect(() => {
-    if (readOnly) setShowPicker(false);
-  }, [readOnly]);
+    if (readOnly || !canAdd) setShowPicker(false);
+  }, [readOnly, canAdd]);
 
-  if (reactions.length === 0 && (!showPicker || readOnly)) return null;
+  if (reactions.length === 0 && (!showPicker || readOnly || !canAdd)) return null;
+
+  // A chip the viewer may not act on: everything in a read-only view; without
+  // the right to add, every chip but one of the viewer's own reactions
+  const isInert = (group: ReactionGroup) => readOnly || (!canAdd && !(userId && group.userIds.includes(userId)));
 
   const handleToggle = async (emoji: string) => {
-    if (readOnly) return;
+    const group = reactions.find((r) => r.emoji === emoji);
+    // an emoji from the picker is an add: only reached while adding is allowed
+    if (readOnly || (group ? isInert(group) : !canAdd)) return;
+    if (pendingToggles.current.has(emoji)) return;
+    pendingToggles.current.add(emoji);
     try {
       if (conversationId) {
         await useChatStore.getState().toggleDMReaction(conversationId, messageId, emoji);
@@ -41,6 +58,8 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
       }
     } catch (err) {
       toast.error(getTranslatedError(err, t, 'messageItem.failedToToggleReaction'));
+    } finally {
+      pendingToggles.current.delete(emoji);
     }
   };
 
@@ -57,7 +76,7 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
           <button
             key={r.emoji}
             onClick={() => handleToggle(r.emoji)}
-            disabled={readOnly}
+            disabled={isInert(r)}
             className={`flex h-[26px] items-center gap-1.5 rounded-full border px-2.5 text-xs transition-colors disabled:cursor-default ${
               isOwn
                 ? 'border-vox-accent-primary/40 bg-vox-accent-tint text-vox-text-primary'
@@ -69,7 +88,7 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
           </button>
         );
       })}
-      {!readOnly && (
+      {!readOnly && canAdd && (
         <button
           ref={addBtnRef}
           onClick={() => setShowPicker(!showPicker)}
@@ -80,7 +99,7 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
           <Plus size={12} />
         </button>
       )}
-      {!readOnly && showPicker && (
+      {!readOnly && canAdd && showPicker && (
         <EmojiPicker
           anchorRef={addBtnRef}
           onEmojiSelect={handlePickerSelect}
