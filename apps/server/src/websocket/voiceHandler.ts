@@ -16,7 +16,7 @@ import {
   writeJoinMirror, writeLeaveMirror, writeStateMirror, writeScreenMirror, ownerKey,
   type OwnerWriteOutcome,
 } from '../utils/voiceMirror';
-import { describeCaughtError } from '../utils/loggableError';
+import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
 import { deleteAnnotationState, getAnnotationState } from '../utils/annotationState';
 import type { JobRun } from '../utils/jobs';
 import {
@@ -41,11 +41,10 @@ function isString(v: unknown): v is string {
 /** Run a mediasoup producer pause/resume, logging a refusal (a producer closed
  *  under the call) instead of leaving an unhandled rejection. */
 function runProducerOp(op: () => Promise<void> | void, what: string): void {
-  const reason = (err: unknown) => (err instanceof Error ? err.message : err);
   try {
-    Promise.resolve(op()).catch((err) => console.warn(`[Voice] Mic producer ${what} failed:`, reason(err)));
+    Promise.resolve(op()).catch((err) => console.warn(`[Voice] Mic producer ${what} failed:`, describeCaughtError(err)));
   } catch (err) {
-    console.warn(`[Voice] Mic producer ${what} failed:`, reason(err));
+    console.warn(`[Voice] Mic producer ${what} failed:`, describeCaughtError(err));
   }
 }
 
@@ -271,18 +270,18 @@ function mirrorVoiceStateUpdate(
 async function setServerMutePersist(serverId: string, userId: string, muted: boolean): Promise<void> {
   const redis = getRedis();
   if (muted) {
-    await redis.set(`voice:server_muted:${serverId}:${userId}`, '1').catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    await redis.set(`voice:server_muted:${serverId}:${userId}`, '1').catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
   } else {
-    await redis.del(`voice:server_muted:${serverId}:${userId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    await redis.del(`voice:server_muted:${serverId}:${userId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
   }
 }
 
 async function setServerDeafenPersist(serverId: string, userId: string, deafened: boolean): Promise<void> {
   const redis = getRedis();
   if (deafened) {
-    await redis.set(`voice:server_deafened:${serverId}:${userId}`, '1').catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    await redis.set(`voice:server_deafened:${serverId}:${userId}`, '1').catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
   } else {
-    await redis.del(`voice:server_deafened:${serverId}:${userId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    await redis.del(`voice:server_deafened:${serverId}:${userId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
   }
 }
 
@@ -546,7 +545,7 @@ export function createVoiceHandlers(
     try {
       router = await getOrCreateRouter(channelId);
     } catch (err) {
-      console.error(`[Voice] Failed to get Router for channel ${channelId}:`, err);
+      console.error(`[Voice] Failed to get Router for channel ${channelId}:`, describeCaughtErrorWithStack(err));
       socket.emit('voice:error', { message: 'Voice server unavailable. Please try again later.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
@@ -564,7 +563,7 @@ export function createVoiceHandlers(
       // Cap downstream bandwidth per consumer for fair distribution
       await recvTransport.setMaxOutgoingBitrate(RECV_TRANSPORT_MAX_BITRATE);
     } catch (err) {
-      console.error(`[Voice] Failed to create transports for ${userId}:`, err);
+      console.error(`[Voice] Failed to create transports for ${userId}:`, describeCaughtErrorWithStack(err));
       socket.emit('voice:error', { message: 'Failed to create voice connection.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
@@ -758,7 +757,7 @@ export function createVoiceHandlers(
             socket.emit('voice:annotation:state', { channelId, sharingUserId: currentSharer, rev: ann.rev, scene: ann.scene });
           }
         } catch (err) {
-          console.warn('[Annotations] Late-join hydration failed:', err instanceof Error ? err.message : err);
+          console.warn('[Annotations] Late-join hydration failed:', describeCaughtError(err));
         }
       }
 
@@ -858,7 +857,7 @@ export function createVoiceHandlers(
       await transport.connect({ dtlsParameters: data.dtlsParameters as DtlsParameters });
       if (typeof ackCallback === 'function') ackCallback({});
     } catch (err) {
-      console.error(`[Voice] transport.connect failed for ${userId}:`, err);
+      console.error(`[Voice] transport.connect failed for ${userId}:`, describeCaughtErrorWithStack(err));
       if (typeof ackCallback === 'function') ackCallback({ error: 'DTLS connect failed' });
     }
   });
@@ -988,7 +987,7 @@ export function createVoiceHandlers(
         }
       }
     } catch (err) {
-      console.error(`[Voice] produce failed for ${userId}:`, err);
+      console.error(`[Voice] produce failed for ${userId}:`, describeCaughtErrorWithStack(err));
       ack({ error: 'Failed to create producer' });
     }
   });
@@ -1061,7 +1060,7 @@ export function createVoiceHandlers(
       try {
         await consumer.resume();
       } catch (err) {
-        console.error(`[Voice] consumer.resume failed for ${userId}:`, err);
+        console.error(`[Voice] consumer.resume failed for ${userId}:`, describeCaughtErrorWithStack(err));
       }
     }
   });
@@ -1281,7 +1280,7 @@ export function createVoiceHandlers(
     for (const consumer of targetMedia.consumers.values()) {
       if (consumer.kind !== 'audio') continue;
       const op = deafened ? consumer.pause() : consumer.resume();
-      op.catch((err) => console.warn(`[Voice] Failed to ${deafened ? 'pause' : 'resume'} consumer on server-deafen:`, err));
+      op.catch((err) => console.warn(`[Voice] Failed to ${deafened ? 'pause' : 'resume'} consumer on server-deafen:`, describeCaughtError(err)));
     }
 
     // Deafen implies mute — if deafening, also server-mute
@@ -1604,7 +1603,7 @@ export function handleVoiceEvents(
         },
       );
     } catch (err) {
-      console.error(`[Voice] Channel ownership resolution failed for ${channelId}:`, err);
+      console.error(`[Voice] Channel ownership resolution failed for ${channelId}:`, describeCaughtErrorWithStack(err));
       socket.emit('voice:error', { message: 'Voice server unavailable. Please try again later.' });
       return;
     }
@@ -1694,7 +1693,7 @@ export function handleVoiceEvents(
         const targetChannelId = await redis.get(`voice:user:${targetId}`);
         if (targetChannelId) ownerNodeId = await redis.get(`voice:channel:node:${targetChannelId}`);
       } catch (err) {
-        console.warn('[Voice] force_move target owner lookup failed:', err);
+        console.warn('[Voice] force_move target owner lookup failed:', describeCaughtError(err));
       }
     }
     if (ownerNodeId && ownerNodeId !== NODE_ID()) {
@@ -2039,7 +2038,7 @@ export async function reapOrphanedRemoteParticipants(
     const { peers } = await liveNodeCounts();
     live = await liveClusterSocketIds(io, peers);
   } catch (err) {
-    console.warn('[Voice] Cluster socket snapshot unusable — skipping this orphan sweep:', err instanceof Error ? err.message : err);
+    console.warn('[Voice] Cluster socket snapshot unusable — skipping this orphan sweep:', describeCaughtError(err));
     return;
   }
 
@@ -2052,7 +2051,7 @@ export async function reapOrphanedRemoteParticipants(
       try {
         exists = await socketExistsInCluster(io, media.socketId);
       } catch (err) {
-        console.warn('[Voice] Cluster socket lookup failed during orphan sweep:', err);
+        console.warn('[Voice] Cluster socket lookup failed during orphan sweep:', describeCaughtError(err));
         continue;
       }
     }
@@ -2085,7 +2084,7 @@ function restoreRecvBitrateIfNoVideo(media: UserMediaState): void {
     if (c.kind === 'video' && !c.closed) return;
   }
   media.recvTransport.setMaxOutgoingBitrate(RECV_TRANSPORT_MAX_BITRATE)
-    .catch((err) => console.warn('[Voice] Failed to restore recv bitrate cap:', err));
+    .catch((err) => console.warn('[Voice] Failed to restore recv bitrate cap:', describeCaughtError(err)));
 }
 
 async function createConsumerForUser(
@@ -2121,7 +2120,7 @@ async function createConsumerForUser(
     // exists; restored when the last one closes.
     if (consumer.kind === 'video') {
       consumerMedia.recvTransport.setMaxOutgoingBitrate(SCREEN_SHARE_RECV_MAX_BITRATE)
-        .catch((err) => console.warn(`[Voice] Failed to raise recv bitrate cap for ${consumerUserId}:`, err));
+        .catch((err) => console.warn(`[Voice] Failed to raise recv bitrate cap for ${consumerUserId}:`, describeCaughtError(err)));
     }
 
     consumer.on('transportclose', () => {
@@ -2152,7 +2151,7 @@ async function createConsumerForUser(
       appData: producer.appData as Record<string, unknown>,
     });
   } catch (err) {
-    console.error(`[Voice] Failed to create Consumer for ${consumerUserId}:`, err);
+    console.error(`[Voice] Failed to create Consumer for ${consumerUserId}:`, describeCaughtErrorWithStack(err));
   }
 }
 
@@ -2293,7 +2292,7 @@ export function leaveCurrentVoiceChannel(
       .then((canView) => {
         if (!canView) socket.leave(`channel:${channelId}`);
       })
-      .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, err));
+      .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, describeCaughtError(err)));
   }
 
   // Broadcast to the channel's visibility room (VIEW_CHANNEL-scoped), with the
@@ -2438,7 +2437,7 @@ export function cleanupServerVoice(
         }
 
         // Clean up Redis mirror for this user
-        getRedis().del(`voice:user:${uid}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+        getRedis().del(`voice:user:${uid}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
       }
       voiceChannelUsers.delete(channelId);
     }
@@ -2449,11 +2448,11 @@ export function cleanupServerVoice(
     // Clean up Redis mirror for the entire channel (not fenced: the space is
     // gone, and every node clears what it holds of it)
     const redis = getRedis();
-    redis.del(`voice:channel:users:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-    redis.del(`voice:channel:server:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-    redis.del(`voice:channel:node:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-    redis.sRem('voice:active', channelId).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
-    redis.del(`voice:screen:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', err));
+    redis.del(`voice:channel:users:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
+    redis.del(`voice:channel:server:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
+    redis.del(`voice:channel:node:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
+    redis.sRem('voice:active', channelId).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
+    redis.del(`voice:screen:${channelId}`).catch((err) => console.warn('[Redis] Voice mirror failed:', describeCaughtError(err)));
     deleteAnnotationState(channelId);
   }
 
@@ -2655,7 +2654,7 @@ async function readVoiceChannelSnapshots(
         // connection handler's outer catch then abandoned everything after
         // this call — unread counts, the DM presence broadcast, the
         // status:'online' write — for EVERY user connecting to that server.
-        console.warn(`[Voice] Skipping unparseable mirror entry for ${uid} in ${matching[i].channelId}:`, err instanceof Error ? err.message : err);
+        console.warn(`[Voice] Skipping unparseable mirror entry for ${uid} in ${matching[i].channelId}:`, describeCaughtError(err));
         continue;
       }
       userStates.set(uid, {
