@@ -549,7 +549,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await api.put(`/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}`);
     } catch (err) {
-      console.error('Failed to toggle reaction:', err);
+      console.error('Failed to toggle reaction:', err instanceof Error ? err.message : String(err));
       throw err;
     }
   },
@@ -722,7 +722,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await api.put(`/dm/${conversationId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}`);
     } catch (err) {
-      console.error('Failed to toggle DM reaction:', err);
+      console.error('Failed to toggle DM reaction:', err instanceof Error ? err.message : String(err));
       throw err;
     }
   },
