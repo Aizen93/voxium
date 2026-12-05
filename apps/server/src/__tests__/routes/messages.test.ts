@@ -878,15 +878,24 @@ describe('Message Routes', () => {
       expect(mockEmit).not.toHaveBeenCalled();
     });
 
+    /** A refused foreign key, in the shape Prisma 7 and its pg adapter raise it. */
+    const foreignKeyRefused = (constraint: string) => Object.assign(
+      new Error(`Foreign key constraint violated on the constraint: \`${constraint}\``),
+      {
+        code: 'P2003',
+        meta: {
+          modelName: 'MessageReaction',
+          driverAdapterError: { name: 'DriverAdapterError', cause: { originalCode: '23503', kind: 'ForeignKeyConstraintViolation', constraint: { index: constraint } } },
+        },
+      },
+    );
+
     it('a message deleted after the lookup (P2003 on create) answers 404 Message, nothing read back or emitted', async () => {
       const token = makeToken();
       mockReactableMessage();
       prismaMock.messageReaction.findUnique.mockResolvedValue(null);
       prismaMock.messageReaction.groupBy.mockResolvedValue([]);
-      prismaMock.messageReaction.create.mockRejectedValue({
-        code: 'P2003',
-        message: 'Foreign key constraint violated on the constraint: `message_reactions_message_id_fkey`',
-      });
+      prismaMock.messageReaction.create.mockRejectedValue(foreignKeyRefused('message_reactions_message_id_fkey'));
 
       const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
 
@@ -901,10 +910,7 @@ describe('Message Routes', () => {
       mockReactableMessage();
       prismaMock.messageReaction.findUnique.mockResolvedValue(null);
       prismaMock.messageReaction.groupBy.mockResolvedValue([]);
-      prismaMock.messageReaction.create.mockRejectedValue({
-        code: 'P2003',
-        message: 'Foreign key constraint violated on the constraint: `message_reactions_user_id_fkey`',
-      });
+      prismaMock.messageReaction.create.mockRejectedValue(foreignKeyRefused('message_reactions_user_id_fkey'));
 
       const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
 
