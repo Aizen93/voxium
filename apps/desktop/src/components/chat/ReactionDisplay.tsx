@@ -6,7 +6,16 @@ import { useChatStore } from '../../stores/chatStore';
 import { useAuthStore } from '../../stores/authStore';
 import { toast } from '../../stores/toastStore';
 import { EmojiPicker } from '../common/EmojiPicker';
+import { isYoungerThan } from '../../utils/age';
 import type { ReactionGroup } from '@voxium/shared';
+
+/**
+ * How long a toggle that has no answer yet holds its emoji back on this
+ * message. Past it the chip takes a click again: a request that never
+ * answers must not leave a reaction unusable for as long as its row stays
+ * mounted.
+ */
+export const REACTION_TOGGLE_HOLD_MS = 10_000;
 
 interface Props {
   reactions: ReactionGroup[];
@@ -28,9 +37,10 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
   const [showPicker, setShowPicker] = useState(false);
   const userId = useAuthStore((s) => s.user?.id);
   const addBtnRef = useRef<HTMLButtonElement>(null);
-  // emoji whose toggle this component sent and the server has not answered:
-  // a second click on one would send the opposite action for the same reaction
-  const pendingToggles = useRef<Set<string>>(new Set());
+  // emoji whose toggle this component sent and the server has not answered,
+  // with the time each was sent: a second click on one would send the
+  // opposite action for the same reaction
+  const pendingToggles = useRef<Map<string, number>>(new Map());
 
   // the add control goes away (read-only, or no ADD_REACTIONS): its picker
   // state goes with it, so it does not reopen when the control comes back
@@ -48,8 +58,9 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
     const group = reactions.find((r) => r.emoji === emoji);
     // an emoji from the picker is an add: only reached while adding is allowed
     if (readOnly || (group ? isInert(group) : !canAdd)) return;
-    if (pendingToggles.current.has(emoji)) return;
-    pendingToggles.current.add(emoji);
+    if (isYoungerThan(pendingToggles.current.get(emoji), REACTION_TOGGLE_HOLD_MS)) return;
+    const sentAt = Date.now();
+    pendingToggles.current.set(emoji, sentAt);
     try {
       if (conversationId) {
         await useChatStore.getState().toggleDMReaction(conversationId, messageId, emoji);
@@ -59,7 +70,8 @@ export function ReactionDisplay({ reactions, messageId, channelId, conversationI
     } catch (err) {
       toast.error(getTranslatedError(err, t, 'messageItem.failedToToggleReaction'));
     } finally {
-      pendingToggles.current.delete(emoji);
+      // a toggle sent after this one's hold ran out keeps its own mark
+      if (pendingToggles.current.get(emoji) === sentAt) pendingToggles.current.delete(emoji);
     }
   };
 

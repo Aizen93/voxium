@@ -25,7 +25,7 @@ vi.mock('../../components/common/EmojiPicker', () => ({
   ),
 }));
 
-import { ReactionDisplay } from '../../components/chat/ReactionDisplay';
+import { ReactionDisplay, REACTION_TOGGLE_HOLD_MS } from '../../components/chat/ReactionDisplay';
 
 /**
  * Without the right to add (no ADD_REACTIONS) the viewer can still take back
@@ -148,6 +148,49 @@ describe('ReactionDisplay: a toggle in flight', () => {
     expect(chat.toggleReaction).toHaveBeenCalledTimes(2);
     expect(chat.toggleReaction).toHaveBeenLastCalledWith('ch-1', 'm-1', '🎉');
     await act(async () => { d.resolve(); await d.promise; });
+  });
+
+  describe('a toggle that never answers', () => {
+    const never = () => new Promise<void>(() => undefined);
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => {
+      vi.useRealTimers();
+      chat.toggleReaction.mockReset();
+    });
+
+    it('holds its emoji back until the hold has run out, then a click goes out again', () => {
+      chat.toggleReaction.mockReturnValue(never());
+      render({});
+      act(() => chipOf('👍').click());
+      act(() => { vi.advanceTimersByTime(REACTION_TOGGLE_HOLD_MS - 1); });
+      act(() => chipOf('👍').click());
+      expect(chat.toggleReaction).toHaveBeenCalledTimes(1);
+      act(() => { vi.advanceTimersByTime(1); });
+      act(() => chipOf('👍').click());
+      expect(chat.toggleReaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('the late answer of the first toggle does not free the mark of the one sent after it', async () => {
+      const first = deferred();
+      chat.toggleReaction.mockReturnValueOnce(first.promise).mockReturnValue(never());
+      render({});
+      act(() => chipOf('👍').click());
+      act(() => { vi.advanceTimersByTime(REACTION_TOGGLE_HOLD_MS); });
+      act(() => chipOf('👍').click());
+      expect(chat.toggleReaction).toHaveBeenCalledTimes(2);
+      await act(async () => { first.resolve(); await first.promise; });
+      act(() => chipOf('👍').click());
+      expect(chat.toggleReaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('a clock set back while a toggle is unanswered lets the next click through', () => {
+      chat.toggleReaction.mockReturnValue(never());
+      render({});
+      act(() => chipOf('👍').click());
+      vi.setSystemTime(Date.now() - 60_000);
+      act(() => chipOf('👍').click());
+      expect(chat.toggleReaction).toHaveBeenCalledTimes(2);
+    });
   });
 });
 
