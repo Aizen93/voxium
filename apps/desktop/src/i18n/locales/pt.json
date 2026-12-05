@@ -1840,6 +1840,8 @@
     "linkConfirmExplainer": "Aprovar entrega a chave da sua conta a este dispositivo: passará a poder ler as suas conversas cifradas e a aprovar outros dispositivos. Continue apenas se for o dispositivo à sua frente.",
     "linkConfirmAction": "Aprovar dispositivo",
     "devicesNotReady": "A criptografia ainda está sendo configurada neste dispositivo, então seus dispositivos ainda não podem ser listados. Volte em instantes.",
+    "startFailed": "Não foi possível configurar a criptografia neste dispositivo.",
+    "startFailedDeviceLimitWhere": "Em um dispositivo onde a criptografia já esteja configurada, abra {{settings}}, {{security}}, “{{devices}}” e use “{{revoke}}” em um dispositivo que você não usa mais. Depois volte aqui e tente novamente.",
     "identityAcceptFailed": "Não foi possível aceitar as novas chaves",
     "callLocked": "Chamada criptografada de ponta a ponta",
     "callAbortIdentityChanged": "Chamada encerrada: as chaves de segurança de {{name}} mudaram. Verifique o novo número de segurança antes de ligar novamente.",
