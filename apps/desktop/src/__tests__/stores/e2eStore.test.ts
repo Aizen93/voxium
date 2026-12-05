@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { AxiosError, type AxiosResponse } from 'axios';
 
 // The store between the crypto service and the badge. Everything here is state
 // the user reads as a security signal, and most of it is computed at moments
@@ -1300,5 +1301,139 @@ describe('e2eStore actions across a logout', () => {
     await settle();
 
     expect(JSON.stringify(data())).toBe(before);
+  });
+});
+
+describe('e2eStore start failure record', () => {
+  const refused = (status: number, data: unknown) =>
+    new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', undefined, undefined, {
+      status,
+      data,
+    } as AxiosResponse);
+  const LIMIT = 'Device limit reached (5) — revoke a device first';
+
+  it('records the failure with the server’s sentence for a refused request', async () => {
+    service.initialize.mockRejectedValueOnce(refused(409, { success: false, error: LIMIT }));
+    await useE2EStore.getState().initialize(USER);
+
+    const state = useE2EStore.getState();
+    expect(state.startFailed).toBe(true);
+    expect(state.startFailureServerMessage).toBe(LIMIT);
+    // the log keeps the client's own text; the panel never reads it
+    expect(state.error).toBe('Request failed with status code 409');
+  });
+
+  it('records a failure with no server sentence when there was no answer', async () => {
+    service.initialize.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+
+    useE2EStore.setState(pristine, true);
+    service.initialize.mockRejectedValueOnce(new Error('vault locked'));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it('keeps no sentence that is not text', async () => {
+    service.initialize.mockRejectedValueOnce(refused(500, { error: { nested: true } }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it('records no failure when the tab does not own the vault', async () => {
+    const notOwned = new Error('another tab owns the vault');
+    notOwned.name = 'E2EVaultNotOwnedError';
+    service.initialize.mockRejectedValueOnce(notOwned);
+    await useE2EStore.getState().initialize(USER);
+
+    expect(useE2EStore.getState().startFailed).toBe(false);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+    expect(useE2EStore.getState().error).toBeNull();
+  });
+
+  it('records no failure for a start that a logout overtook', async () => {
+    let fail!: (err: unknown) => void;
+    service.initialize.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (fail = reject)));
+    const pending = useE2EStore.getState().initialize(USER);
+    stopE2EDeviceListWatch();
+    useE2EStore.setState(pristine, true);
+    fail(refused(409, { error: LIMIT }));
+    await pending;
+
+    expect(useE2EStore.getState().startFailed).toBe(false);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it('clears the failure when a new start begins, and after it succeeds', async () => {
+    service.initialize.mockRejectedValueOnce(refused(409, { error: LIMIT }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+
+    let finish!: () => void;
+    service.initialize.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)));
+    const pending = useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(false);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+    finish();
+    await pending;
+    expect(useE2EStore.getState().ready).toBe(true);
+    expect(useE2EStore.getState().startFailed).toBe(false);
+  });
+
+  it('keeps a sentence of 300 characters and drops one of 301', async () => {
+    service.initialize.mockRejectedValueOnce(refused(400, { error: 'a'.repeat(300) }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailureServerMessage).toBe('a'.repeat(300));
+
+    useE2EStore.setState(pristine, true);
+    service.initialize.mockRejectedValueOnce(refused(400, { error: 'a'.repeat(301) }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it('records no sentence for whitespace only, and trims a padded one', async () => {
+    service.initialize.mockRejectedValueOnce(refused(400, { error: '   \n ' }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+
+    useE2EStore.setState(pristine, true);
+    service.initialize.mockRejectedValueOnce(refused(400, { error: '  Device limit reached  ' }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailureServerMessage).toBe('Device limit reached');
+  });
+
+  it('records no sentence from an error that is not the HTTP client\u2019s', async () => {
+    const lookalike = Object.assign(new Error('boom'), { response: { data: { error: 'Sneaky sentence' } } });
+    service.initialize.mockRejectedValueOnce(lookalike);
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it.each([
+    ['a string', 'Bad Gateway'],
+    ['null', null],
+  ])('records no sentence when the response data is %s', async (_name, data) => {
+    service.initialize.mockRejectedValueOnce(refused(502, data));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+
+  it('starts without a recorded failure, and the real logout reset clears it', async () => {
+    expect(pristine.startFailed).toBe(false);
+    expect(pristine.startFailureServerMessage).toBeNull();
+
+    service.initialize.mockRejectedValueOnce(refused(409, { error: LIMIT }));
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState().startFailed).toBe(true);
+
+    const { resetAccountStores } = await import('../../stores/resetStores');
+    resetAccountStores();
+    expect(useE2EStore.getState().startFailed).toBe(false);
+    expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
   });
 });

@@ -6,7 +6,8 @@ name: Integration scripts
 # visibility resyncs, an owner-node crash). Both exit non-zero on a failed
 # check, and until this workflow nothing ran them but a developer by hand
 # (#73). They run on what they exercise: the server, the shared package, the
-# scripts, the dependencies; and once a week whatever changed, which catches
+# scripts (and the one desktop file test-multi-node.ts imports), the
+# dependencies; and once a week whatever changed, which catches
 # what moves outside the repository (the runner image, the service images'
 # floating tags, prebuilt binaries such as mediasoup's worker and wrtc's).
 # GitHub runs a schedule from the default branch's copy of this file, against
@@ -23,6 +24,8 @@ on:
       - '!apps/server/src/__tests__/**'
       - packages/shared/**
       - scripts/**
+      # test-multi-node.ts reads a viewer's list through the desktop's own rule
+      - apps/desktop/src/stores/voiceOccupancy.ts
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
@@ -34,6 +37,8 @@ on:
       - '!apps/server/src/__tests__/**'
       - packages/shared/**
       - scripts/**
+      # test-multi-node.ts reads a viewer's list through the desktop's own rule
+      - apps/desktop/src/stores/voiceOccupancy.ts
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml

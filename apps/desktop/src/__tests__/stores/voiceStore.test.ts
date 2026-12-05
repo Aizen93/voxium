@@ -191,6 +191,7 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { toast } from '../../stores/toastStore';
 import i18n from '../../i18n';
 import { getSocket, onSocketReconnect } from '../../services/socket';
+import { Device } from 'mediasoup-client';
 import type { VoiceUser } from '@voxium/shared';
 
 // Captured at import, before any beforeEach clears the mock: voiceStore
@@ -2151,5 +2152,235 @@ describe('voiceStore — handleVoiceError (channel-scoped notices)', () => {
   it('an unscoped error with nothing active still reports acted (the message is shown)', () => {
     expect(useVoiceStore.getState().handleVoiceError({ message: 'Voice channels are currently disabled' })).toBe(true);
     expect(socket.emit).not.toHaveBeenCalledWith('voice:leave');
+  });
+});
+
+// The server's voice:rejoin: the node that held this client's session ended
+// it (the channel is no longer that node's, or the session's join failed
+// there). The store joins again through
+// the same body as a failed transport, its retry cap included, and only for
+// the session the event names by its send transport.
+
+/** mediasoup Devices whose transports are fakes carrying the ids the server
+ *  sent; `fail(id)` fails one's connection as a lost DTLS link does. */
+function fakeTransports() {
+  const made: Array<{ id: string; closed: boolean; close: ReturnType<typeof vi.fn> }> = [];
+  const onState = new Map<string, (state: string) => void>();
+  vi.mocked(Device).mockImplementation(function fakeDevice() {
+    const make = (options: { id: string }) => {
+      const transport = {
+        id: options.id,
+        closed: false,
+        on: vi.fn((event: string, handler: (state: string) => void) => {
+          if (event === 'connectionstatechange') onState.set(options.id, handler);
+        }),
+        close: vi.fn(() => { transport.closed = true; }),
+        produce: vi.fn(),
+      };
+      made.push(transport);
+      return transport;
+    };
+    return { load: vi.fn(async () => {}), rtpCapabilities: {}, canProduce: () => false, createSendTransport: make, createRecvTransport: make };
+  } as never);
+  const created = (sendId: string) => ({
+    routerRtpCapabilities: {},
+    sendTransport: { id: sendId, iceParameters: {}, iceCandidates: [], dtlsParameters: {} },
+    recvTransport: { id: `${sendId}-recv`, iceParameters: {}, iceCandidates: [], dtlsParameters: {} },
+  });
+  return {
+    made,
+    /** The server's voice:transport_created for a session whose send transport is `sendId`. */
+    connect: (sendId: string) => useVoiceStore.getState().handleTransportCreated(created(sendId) as never),
+    fail: (id: string) => onState.get(id)!('failed'),
+  };
+}
+
+describe('voiceStore — handleVoiceRejoin', () => {
+  const socket = { emit: vi.fn(), on: vi.fn(), off: vi.fn() };
+  let toastError: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    useVoiceStore.getState().leaveChannel();
+    vi.mocked(getSocket).mockReset();
+    vi.mocked(getSocket).mockReturnValue(socket as never);
+    const { toast } = await import('../../stores/toastStore');
+    toastError = vi.spyOn(toast, 'error');
+    svk.beginSecureVoiceSession.mockClear();
+    useVoiceStore.setState({ localUserId: 'me', activeChannelId: null, activeVoiceServerId: null, dmCallConversationId: null, selfMute: false, selfDeaf: false, channelUsers: new Map() });
+    // A plaintext session in ch-ok, with its retry count at 0
+    await useVoiceStore.getState().joinChannel('ch-ok', 'srv-1');
+    socket.emit.mockClear();
+  });
+
+  afterEach(() => {
+    toastError.mockRestore();
+    useVoiceStore.getState().leaveChannel();
+    vi.mocked(Device).mockReset();
+  });
+
+  const joinEmits = () => socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:join');
+
+  it('a notice about another channel, or a payload that is no channel id, changes nothing', () => {
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-other')).toBe(false);
+    expect(useVoiceStore.getState().handleVoiceRejoin(undefined as never)).toBe(false);
+    expect(useVoiceStore.getState().handleVoiceRejoin('')).toBe(false);
+    expect(socket.emit).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(useVoiceStore.getState().activeChannelId).toBe('ch-ok');
+  });
+
+  it('with nothing active it changes nothing', () => {
+    useVoiceStore.getState().leaveChannel();
+    socket.emit.mockClear();
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok')).toBe(false);
+    expect(socket.emit).not.toHaveBeenCalled();
+  });
+
+  it('for the channel this client is in, joins it again as a failed transport does: the light re-emit, the channel kept, the connection-lost notice', () => {
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok')).toBe(true);
+
+    expect(joinEmits()).toEqual([['voice:join', 'ch-ok', { selfMute: true, selfDeaf: false }]]);
+    expect(useVoiceStore.getState().activeChannelId).toBe('ch-ok');
+    expect(useVoiceStore.getState().activeVoiceServerId).toBe('srv-1');
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:leave');
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('1/3'));
+  });
+
+  it('shares the failed transport\'s retry cap: past it the client tells the user and leaves', () => {
+    for (let i = 0; i < 3; i++) expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok')).toBe(true);
+    expect(joinEmits()).toHaveLength(3);
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok')).toBe(true);
+    expect(joinEmits()).toHaveLength(3);
+    expect(socket.emit).toHaveBeenCalledWith('voice:leave');
+    expect(useVoiceStore.getState().activeChannelId).toBeNull();
+    expect(toastError).toHaveBeenLastCalledWith(expect.stringContaining('rejoin manually'));
+  });
+
+  it('naming the current send transport, it acts: that session\'s media goes and the join is sent again', async () => {
+    const t = fakeTransports();
+    await t.connect('tr-cur-1');
+    socket.emit.mockClear();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok', 'tr-cur-1')).toBe(true);
+
+    expect(joinEmits()).toHaveLength(1);
+    expect(t.made.find((x) => x.id === 'tr-cur-1')!.closed).toBe(true);
+    expect(useVoiceStore.getState().msSendTransport).toBeNull();
+  });
+
+  it('without an id while a send transport is held (an older server), it acts as before', async () => {
+    const t = fakeTransports();
+    await t.connect('tr-old-srv-1');
+    socket.emit.mockClear();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok')).toBe(true);
+    expect(joinEmits()).toHaveLength(1);
+  });
+
+  it('naming a send transport already replaced (the client joined again by itself), it is ignored: the new session untouched, no retry spent', async () => {
+    const debug = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const t = fakeTransports();
+    await t.connect('tr-rep-1');
+    t.fail('tr-rep-1'); // the transport fails: the client joins again (1/3)
+    await t.connect('tr-rep-2');
+    socket.emit.mockClear();
+    toastError.mockClear();
+
+    // The old owner's late notice about the first session
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok', 'tr-rep-1')).toBe(false);
+
+    expect(joinEmits()).toEqual([]);
+    expect(toastError).not.toHaveBeenCalled();
+    // One debug line (development builds only)
+    expect(debug).toHaveBeenCalledWith('[Voice] voice:rejoin about an earlier session ignored:', 'tr-rep-1');
+    const current = useVoiceStore.getState().msSendTransport as unknown as { id: string; closed: boolean };
+    expect(current.id).toBe('tr-rep-2');
+    expect(current.closed).toBe(false);
+    // The retry it did not spend: the next real loss is the second attempt
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok', 'tr-rep-2')).toBe(true);
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('2/3'));
+    debug.mockRestore();
+  });
+
+  it('still joining after its own transport failed, a notice naming that failed transport is ignored (one loss, one re-join)', async () => {
+    const debug = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const t = fakeTransports();
+    await t.connect('tr-fail-1');
+    t.fail('tr-fail-1'); // joining again: no send transport now
+    expect(joinEmits()).toHaveLength(1);
+    expect(useVoiceStore.getState().msSendTransport).toBeNull();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok', 'tr-fail-1')).toBe(false);
+    expect(joinEmits()).toHaveLength(1);
+    debug.mockRestore();
+  });
+
+  it('still joining, a notice naming a transport it never held (the join it is waiting for) acts', async () => {
+    const t = fakeTransports();
+    await t.connect('tr-held-1');
+    t.fail('tr-held-1');
+    socket.emit.mockClear();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-ok', 'tr-never-sent-1')).toBe(true);
+    expect(joinEmits()).toHaveLength(1);
+  });
+});
+
+describe('voiceStore — handleVoiceRejoin in a secure voice channel', () => {
+  const socket = { emit: vi.fn(), on: vi.fn(), off: vi.fn() };
+  const fixedEpoch = svk.beginSecureVoiceSession.getMockImplementation()!;
+
+  beforeEach(async () => {
+    useVoiceStore.getState().leaveChannel();
+    vi.mocked(getSocket).mockReset();
+    vi.mocked(getSocket).mockReturnValue(socket as never);
+    // A new epoch at each session start, as the real module mints one
+    let starts = 0;
+    svk.beginSecureVoiceSession.mockImplementation(async () => ({
+      frames: { onFatal: vi.fn() },
+      deviceId: 'device-me000001',
+      epoch: `epochME${String(++starts).padStart(6, '0')}`,
+    }));
+    useVoiceStore.setState({ localUserId: 'me', activeChannelId: null, selfMute: false, selfDeaf: false, channelUsers: new Map() });
+    await useVoiceStore.getState().joinChannel('ch-sec', 'srv-1', { secure: true });
+  });
+
+  afterEach(() => {
+    useVoiceStore.getState().leaveChannel();
+    svk.beginSecureVoiceSession.mockImplementation(fixedEpoch);
+    vi.mocked(Device).mockReset();
+  });
+
+  it('goes through a whole new join: a new secure session, with a fresh epoch, before the join is sent', async () => {
+    const firstJoin = socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:join').at(-1)!;
+    expect(firstJoin[2]).toMatchObject({ epoch: 'epochME000001' });
+    svk.beginSecureVoiceSession.mockClear();
+    socket.emit.mockClear();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-sec')).toBe(true);
+    await flushAsync();
+
+    expect(svk.beginSecureVoiceSession).toHaveBeenCalledTimes(1);
+    expect(svk.beginSecureVoiceSession.mock.calls[0][0]).toBe('ch-sec');
+    const joins = socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:join');
+    expect(joins).toHaveLength(1);
+    expect(joins[0][1]).toBe('ch-sec');
+    expect(joins[0][2]).toMatchObject({ deviceId: 'device-me000001', epoch: 'epochME000002' });
+    expect(useVoiceStore.getState().activeChannelId).toBe('ch-sec');
+  });
+
+  it('naming its current send transport, it starts the whole new session too', async () => {
+    const t = fakeTransports();
+    await t.connect('tr-sec-1');
+    svk.beginSecureVoiceSession.mockClear();
+    socket.emit.mockClear();
+
+    expect(useVoiceStore.getState().handleVoiceRejoin('ch-sec', 'tr-sec-1')).toBe(true);
+    await flushAsync();
+
+    expect(svk.beginSecureVoiceSession).toHaveBeenCalledTimes(1);
+    const joins = socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:join');
+    expect(joins.map((call: unknown[]) => (call[2] as { epoch: string }).epoch)).toEqual(['epochME000002']);
   });
 });
