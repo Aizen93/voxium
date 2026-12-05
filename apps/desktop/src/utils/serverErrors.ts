@@ -459,6 +459,12 @@ const ERROR_VARS: Record<string, Record<string, unknown>> = {
 };
 
 /**
+ * The server's refusal of a registration past the device cap. Shared with the
+ * devices panel, which tells this refusal from any other failed start.
+ */
+export const DEVICE_LIMIT_RE = /^Device limit reached \((\d+)\) — revoke a device first$/;
+
+/**
  * Messages that carry a value the SERVER picks at runtime (an admin-tunable
  * cap, a per-kind upload size, another package's constant), so no exact string
  * can be mapped: matched by pattern, anchored at both ends, and the captured
@@ -481,7 +487,7 @@ const ERROR_PATTERNS: ReadonlyArray<{
   { re: /^You can only create up to (\d+) servers$/, key: 'serverCap' },
   { re: /^This server has reached its member limit \((\d+)\)$/, key: 'memberCap' },
   { re: /^A secure channel can have at most (\d+) members$/, key: 'secureChannelMemberCap' },
-  { re: /^Device limit reached \((\d+)\) — revoke a device first$/, key: 'deviceLimit' },
+  { re: DEVICE_LIMIT_RE, key: 'deviceLimit' },
   // routes/uploads.ts: the cap depends on the kind of file (video or not, avatar, icon)
   { re: /^Invalid file size \(max (\d+(?:\.\d+)?)MB\)$/, key: 'fileTooLarge' },
   // validateSearchQuery (message search) and the directory search share the sentence, not the numbers

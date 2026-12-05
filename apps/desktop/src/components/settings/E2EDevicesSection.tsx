@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { ShieldCheck, ShieldAlert, Laptop2, Trash2, KeyRound, Copy, Check } from 'lucide-react';
 import { clsx } from 'clsx';
 import { useE2EStore, E2ELinkingCodeUnknownError, type E2ELinkableDevice } from '../../stores/e2eStore';
@@ -23,6 +23,7 @@ import { isE2ESessionEnded } from '../../services/e2e/session';
 import { shortDeviceId } from '../../utils/deviceId';
 import { copyToClipboard } from '../../utils/clipboard';
 import { formatDate } from '../../utils/formatDate';
+import { translateServerError, DEVICE_LIMIT_RE } from '../../utils/serverErrors';
 
 /**
  * Account-level encryption management: this account's devices, linking,
@@ -885,6 +886,9 @@ export function E2EDevicesSection() {
   const { t } = useTranslation();
   const user = useAuthStore((s) => s.user);
   const e2eReady = useE2EStore((s) => s.ready);
+  const initializing = useE2EStore((s) => s.initializing);
+  const startFailed = useE2EStore((s) => s.startFailed);
+  const startServerMessage = useE2EStore((s) => s.startFailureServerMessage);
   const ownDevices = useE2EStore((s) => s.ownDevices);
   const loading = useE2EStore((s) => s.ownDevicesLoading);
   const ownDevicesError = useE2EStore((s) => s.ownDevicesError);
@@ -898,6 +902,36 @@ export function E2EDevicesSection() {
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [linkingCode, setLinkingCode] = useState<string | null>(null);
+  // A start the person asked for again. While it runs the panel says encryption
+  // is setting up (a start IS running); this only keeps the button mounted.
+  const [retrying, setRetrying] = useState(false);
+  const retryingRef = useRef(false);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const retryButtonRef = useRef<HTMLButtonElement>(null);
+
+  const handleRetryStart = async () => {
+    if (!user?.id || retryingRef.current) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    try {
+      await useE2EStore.getState().initialize(user.id);
+    } catch (err) {
+      console.warn('e2e: starting again failed:', err instanceof Error ? err.message : err);
+    }
+    // The button goes away when the start ended ready, or ended without
+    // recording a failure. Focus then goes to the heading, but only when it was
+    // still on the button (or had fallen to the document): a person who moved
+    // on during the retry keeps their place. A recorded failure keeps the
+    // button, and its focus.
+    const after = useE2EStore.getState();
+    const active = document.activeElement;
+    const takeFocus =
+      (after.ready || !after.startFailed) &&
+      (active === retryButtonRef.current || active === document.body || active === null);
+    retryingRef.current = false;
+    flushSync(() => setRetrying(false));
+    if (takeFocus) headingRef.current?.focus();
+  };
 
   const linkingMode = deviceLinkingMode({ thisDeviceUnsigned, canApprove });
 
@@ -994,7 +1028,9 @@ export function E2EDevicesSection() {
     <>
       <div className="mb-4 flex items-center gap-2">
         <Laptop2 size={16} className="text-vox-text-muted" />
-        <h3 className="text-sm font-semibold text-vox-text-primary">{t('e2e.deviceManagerTitle')}</h3>
+        <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-vox-text-primary">
+          {t('e2e.deviceManagerTitle')}
+        </h3>
       </div>
     </>
   );
@@ -1004,12 +1040,51 @@ export function E2EDevicesSection() {
   // Without this the heading would sit over an empty device list, which reads
   // as "you have no devices" rather than "ask again in a moment".
   if (!e2eReady) {
+    // True in each state: a start running (or never recorded as failed) is
+    // "still setting up"; a recorded failure says so, with the server's own
+    // sentence when it answered one, and a button that is the only way to run
+    // the start again.
+    const failure = !retrying && startFailed && !initializing ? { serverMessage: startServerMessage } : null;
+    const deviceLimit = failure?.serverMessage != null && DEVICE_LIMIT_RE.test(failure.serverMessage);
+    const serverSentence = failure?.serverMessage ? translateServerError(failure.serverMessage, t) : null;
     return (
       <div className="border-t border-vox-border pt-5" data-testid="e2e-devices-section">
         {heading}
-        <p className="rounded-md bg-vox-bg-secondary p-2 text-xs text-vox-text-muted">
-          {t('e2e.devicesNotReady')}
-        </p>
+        <div role="status" data-testid="e2e-start-status" className="rounded-md bg-vox-bg-secondary p-2 text-xs text-vox-text-muted">
+          {failure ? (
+            <>
+              {!deviceLimit && <p>{t('e2e.startFailed')}</p>}
+              {serverSentence && <p>{serverSentence}</p>}
+              {deviceLimit && (
+                <p>
+                  {t('e2e.startFailedDeviceLimitWhere', {
+                    settings: t('settings.title'),
+                    security: t('settings.tabs.security'),
+                    devices: t('e2e.deviceManagerTitle'),
+                    revoke: t('e2e.revokeDevice'),
+                  })}
+                </p>
+              )}
+            </>
+          ) : (
+            <p>{t('e2e.devicesNotReady')}</p>
+          )}
+        </div>
+        {(failure || retrying) && (
+          <button
+            ref={retryButtonRef}
+            type="button"
+            data-testid="e2e-start-retry"
+            aria-disabled={retrying ? true : undefined}
+            onClick={() => void handleRetryStart()}
+            className={clsx(
+              'mt-2 rounded-md bg-vox-bg-secondary px-3 py-1.5 text-xs font-medium text-vox-text-primary',
+              retrying ? 'cursor-not-allowed opacity-60' : 'hover:bg-vox-bg-tertiary'
+            )}
+          >
+            {t('errorBoundary.tryAgain')}
+          </button>
+        )}
       </div>
     );
   }

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import axios from 'axios';
 import {
   getE2EService,
   E2EIdentityChangedError,
@@ -23,6 +24,22 @@ let unsubscribeDeviceListChanges: (() => void) | null = null;
  * active and its decrypts keep storing sessions), stopped only at logout.
  */
 let stopKeyArrivalWatch: (() => void) | null = null;
+
+/** The longest server sentence a failed start keeps (a real one is far shorter). */
+const SERVER_SENTENCE_MAX = 300;
+
+/**
+ * The sentence the server answered to a refused request, or null: an error
+ * with no response (offline, timeout) or one the client threw itself has none,
+ * and the HTTP client's own English text is never a sentence to show.
+ */
+function serverSentenceOf(err: unknown): string | null {
+  if (!axios.isAxiosError(err)) return null;
+  const sentence: unknown = err.response?.data?.error;
+  if (typeof sentence !== 'string') return null;
+  const trimmed = sentence.trim();
+  return trimmed.length > 0 && trimmed.length <= SERVER_SENTENCE_MAX ? trimmed : null;
+}
 
 /**
  * Advanced when a session's E2E watch ends (logout). Work an earlier session
@@ -147,6 +164,18 @@ interface E2EState {
   ready: boolean;
   initializing: boolean;
   error: string | null;
+  /**
+   * The last start FAILED (and nothing has started it again): what tells a
+   * panel "could not be set up" from "has not started yet". `error` is for
+   * the log (it can be the HTTP client's English text); a start that ended
+   * with its session or with the vault's ownership records no failure.
+   */
+  startFailed: boolean;
+  /**
+   * The sentence the server answered to the refused request, when it did
+   * (shown through the translator); null for a failure with no answer.
+   */
+  startFailureServerMessage: string | null;
   /** this device holds the account master key (spec §14) — it is cross-signed */
   masterReady: boolean;
   /** …and can therefore approve other devices of this account (D6) */
@@ -254,6 +283,8 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   ready: false,
   initializing: false,
   error: null,
+  startFailed: false,
+  startFailureServerMessage: null,
   masterReady: false,
   canApprove: false,
   identityWarnings: {},
@@ -273,7 +304,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
 
   initialize: async (userId: string) => {
     if (get().ready || get().initializing) return;
-    set({ initializing: true, error: null });
+    set({ initializing: true, error: null, startFailed: false, startFailureServerMessage: null });
     // A logout while this runs ends the session that asked for it: from then on
     // the store belongs to the next one, and nothing below may write to it.
     const current = sessionCheck();
@@ -377,7 +408,13 @@ export const useE2EStore = create<E2EState>((set, get) => ({
       // subscribes again. The key-arrival watch stays: the service stays
       // active, and a session its decrypts store meanwhile is announced once.
       unsubscribeDeviceList();
-      set({ ready: false, initializing: false, error: message });
+      set({
+        ready: false,
+        initializing: false,
+        error: message,
+        startFailed: true,
+        startFailureServerMessage: serverSentenceOf(err),
+      });
     }
   },
 
