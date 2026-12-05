@@ -864,6 +864,39 @@ describe('Message Routes', () => {
       expect(res.body.data.action).toBe('add');
     });
 
+    it('a message deleted after the lookup (P2003 on create) answers 404 Message, nothing read back or emitted', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      prismaMock.messageReaction.findUnique.mockResolvedValue(null);
+      prismaMock.messageReaction.groupBy.mockResolvedValue([]);
+      prismaMock.messageReaction.create.mockRejectedValue({
+        code: 'P2003',
+        message: 'Foreign key constraint violated on the constraint: `message_reactions_message_id_fkey`',
+      });
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+      expect(prismaMock.messageReaction.findMany).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
+    it('a P2003 naming another constraint still fails the request', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+      prismaMock.messageReaction.findUnique.mockResolvedValue(null);
+      prismaMock.messageReaction.groupBy.mockResolvedValue([]);
+      prismaMock.messageReaction.create.mockRejectedValue({
+        code: 'P2003',
+        message: 'Foreign key constraint violated on the constraint: `message_reactions_user_id_fkey`',
+      });
+
+      const res = await request(app).put(reactionUrl).set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(500);
+    });
+
     it('non-P2002 create errors still fail the request', async () => {
       const token = makeToken();
       mockReactableMessage();

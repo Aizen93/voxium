@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import { rateLimitMessageSend, rateLimitInteract } from '../middleware/rateLimiter';
 import { prisma } from '../utils/prisma';
-import { BadRequestError, ForbiddenError, NotFoundError, parseDateParam, prismaErrorCode } from '../utils/errors';
+import { BadRequestError, ForbiddenError, NotFoundError, parseDateParam, prismaErrorCode, violatesForeignKey } from '../utils/errors';
 import { validateMessageContent, validateEmoji, LIMITS, ALLOWED_ATTACHMENT_TYPES, getMaxAttachmentSize, Permissions, parseE2EEnvelope, E2E_ATTACHMENT_MIME, E2E_ATTACHMENT_NAME, E2E_GCM_TAG_BYTES, mentionsEveryone as contentMentionsEveryone, type Message } from '@voxium/shared';
 import { getIO } from '../websocket/socketServer';
 import { aggregateReactions, reactionInclude } from '../utils/reactions';
@@ -501,6 +501,8 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
         await prisma.messageReaction.create({ data: { messageId, userId, emoji } });
       } catch (err) {
         // P2002: the concurrent duplicate add won the race — same outcome
+        // P2003: the message was deleted after the lookup above (its key refused): a missing message
+        if (violatesForeignKey(err, 'message_reactions_message_id_fkey')) throw new NotFoundError('Message');
         if (!(err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'P2002')) throw err;
       }
       action = 'add';
