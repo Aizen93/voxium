@@ -864,6 +864,20 @@ describe('Message Routes', () => {
       expect(res.body.data.action).toBe('add');
     });
 
+    it('a malformed emoji parameter (a path ending in %25) answers 400, nothing looked up', async () => {
+      const token = makeToken();
+      mockReactableMessage();
+
+      const res = await request(app)
+        .put('/api/v1/channels/ch-1/messages/msg-1/reactions/%25')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(400);
+      expect(prismaMock.message.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.messageReaction.create).not.toHaveBeenCalled();
+      expect(mockEmit).not.toHaveBeenCalled();
+    });
+
     it('a message deleted after the lookup (P2003 on create) answers 404 Message, nothing read back or emitted', async () => {
       const token = makeToken();
       mockReactableMessage();
