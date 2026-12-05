@@ -55,6 +55,9 @@ describe('the integration-scripts workflow', () => {
       'apps/server/**',
       'packages/shared/**',
       'scripts/**',
+      // The one desktop file test-multi-node.ts imports (a viewer's list is
+      // read through the desktop's own occupancy rule)
+      'apps/desktop/src/stores/voiceOccupancy.ts',
       'package.json',
       'pnpm-lock.yaml',
       'pnpm-workspace.yaml',

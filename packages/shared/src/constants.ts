@@ -566,6 +566,7 @@ export const WS_EVENTS = {
   VOICE_E2E_KEY: 'voice:e2e:key',
   VOICE_E2E_KEY_REQUEST: 'voice:e2e:key_request',
   VOICE_ERROR: 'voice:error',
+  VOICE_REJOIN: 'voice:rejoin',
   VOICE_TRANSPORT_CREATED: 'voice:transport_created',
   VOICE_TRANSPORT_CONNECT: 'voice:transport:connect',
   VOICE_PRODUCE: 'voice:produce',

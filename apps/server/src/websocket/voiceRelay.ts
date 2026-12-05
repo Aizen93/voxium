@@ -1,8 +1,9 @@
 import type { Server as SocketServer } from 'socket.io';
 import type { ClientToServerEvents, ServerToClientEvents } from '@voxium/shared';
 import { getRedis, getRedisPubSub, getRedisConfigSub, NODE_ID, isNodeAlive } from '../utils/redis';
-import { reapVoiceChannelMirror, announceReapedDepartures } from '../utils/voiceMirror';
+import { reapChannelMirror, announceReapedDepartures, ownerKey, OWNER_CLAIM_TTL_S } from '../utils/voiceMirror';
 import type { VoiceSocket } from './voiceHandler';
+import { describeCaughtError } from '../utils/loggableError';
 
 type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
@@ -25,7 +26,6 @@ type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
 const RELAY_CHANNEL_PREFIX = 'voice:relay:';
 const ACK_TIMEOUT_MS = 8_000;
-const OWNERSHIP_CLAIM_TTL_S = 90; // temporary — mirrorVoiceJoin persists it without TTL
 
 interface RemoteSession {
   userId: string;
@@ -125,54 +125,79 @@ export function dropShim(socketId: string): void {
  * departures go out ahead of the join that follows. `holdsSessionHere` names a
  * user who holds a session in the channel on THIS node already: that user has
  * not left, and nothing is announced for them.
+ *
+ * A claim that wins (an absent key, or a dead owner's) while this node still
+ * holds sessions of the channel it had mirrored proves those sessions are no
+ * longer this node's in Redis: the key can only have become another node's,
+ * or gone, through a peer's reap of this node's channel, or have gone through
+ * the expiry of this node's own claim after the channel's first join failed
+ * without landing (`mirroredChannels` in voiceHandler.ts; those sessions are
+ * then asked to join again, accepted). `priorSessionsHere`
+ * is read synchronously right before each claim is issued and answers how to
+ * end them (or nothing when there are none); that runs when the claim wins,
+ * before anything is announced, so the join that follows is the channel's
+ * only session here.
  */
 export async function resolveOrClaimChannelOwner(
   io: Pick<IO, 'to'>,
   channelId: string,
   holdsSessionHere: (userId: string) => boolean,
+  priorSessionsHere?: () => (() => void) | undefined,
 ): Promise<string> {
   const redis = getRedis();
-  const key = `voice:channel:node:${channelId}`;
+  const key = ownerKey(channelId);
 
   const existing = await redis.get(key);
   if (existing === NODE_ID()) return existing;
   if (existing) {
     if (await isNodeAlive(existing)) return existing;
-    // Dead owner — take over ATOMICALLY: CAS the key to ourselves only if it
-    // still records the dead node. Two nodes racing this takeover would
-    // otherwise both claim and create split-brain Routers for the channel.
-    const takeover = await redis.eval(
-      `if redis.call('get', KEYS[1]) == ARGV[1] then
-         redis.call('set', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
-         return 1
-       end
-       return 0`,
-      { keys: [key], arguments: [existing, NODE_ID(), String(OWNERSHIP_CLAIM_TTL_S)] },
-    ) as number;
-    if (takeover === 1) {
+    // Dead owner — take over ATOMICALLY: one script gives the key to this
+    // node only if it still records the dead node, and reaps the dead node's
+    // mirror in the same step. Two nodes racing this takeover would otherwise
+    // both claim and create split-brain Routers for the channel, and a join
+    // of the winner could land between a claim and its reap.
+    let endPriorSessions: (() => void) | undefined;
+    const takeover = await reapChannelMirror(channelId, existing, NODE_ID(), () => {
+      endPriorSessions = priorSessionsHere?.();
+    });
+    if (takeover.reaped) {
       console.warn(`[VoiceRelay] Took over channel ${channelId} from dead node ${existing}`);
-      // Reap the dead node's stale mirror — preserving the node key we just claimed
-      const occupants = await reapVoiceChannelMirror(channelId, { preserveNodeKey: true });
+      endPriorSessionsSafely(channelId, endPriorSessions);
       // The claim is won whatever the announcement does
       try {
-        announceReapedDepartures(io, channelId, occupants.filter(({ userId }) => !holdsSessionHere(userId)));
+        announceReapedDepartures(io, channelId, takeover.occupants.filter(({ userId }) => !holdsSessionHere(userId)));
       } catch (err) {
         console.warn(`[VoiceRelay] Announcing the departures from channel ${channelId} failed:`, err instanceof Error ? err.message : err);
       }
       return NODE_ID();
     }
-    // Lost the takeover race — use whatever the winner recorded.
-    return (await redis.get(key)) ?? NODE_ID();
+    // Lost the takeover race — use whatever the winner recorded. A key gone
+    // meanwhile is claimed like an unowned channel's.
+    if (takeover.owner) return takeover.owner;
   }
 
   // Unowned — atomic claim. NOTE: the claim happens before the join handler
   // validates membership/permission, so a rejected join leaves a short-lived
   // ownership tombstone; the TTL expires it and legitimate joins overwrite it
   // via mirrorVoiceJoin. Placement quirk, not a correctness issue.
-  const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNERSHIP_CLAIM_TTL_S });
-  if (claimed === 'OK') return NODE_ID();
+  const endPriorSessions = priorSessionsHere?.();
+  const claimed = await redis.set(key, NODE_ID(), { NX: true, EX: OWNER_CLAIM_TTL_S });
+  if (claimed === 'OK') {
+    endPriorSessionsSafely(channelId, endPriorSessions);
+    return NODE_ID();
+  }
   // Lost the race — someone else claimed between GET and SET NX.
   return (await redis.get(key)) ?? NODE_ID();
+}
+
+/** End this node's earlier sessions of a channel it just claimed: the claim
+ *  is won whatever that does (a failure is logged by its message). */
+function endPriorSessionsSafely(channelId: string, end: (() => void) | undefined): void {
+  try {
+    end?.();
+  } catch (err) {
+    console.warn(`[VoiceRelay] Ending this node's earlier sessions of channel ${channelId} failed:`, describeCaughtError(err));
+  }
 }
 
 // ─── Relay transport ─────────────────────────────────────────────────────────

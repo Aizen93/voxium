@@ -2,8 +2,9 @@ import type { Server as SocketServer } from 'socket.io';
 import type { ServerToClientEvents, ClientToServerEvents } from '@voxium/shared';
 import { getRedis, getRedisPubSub, getRedisConfigSub, NODE_ID, isNodeAlive } from '../utils/redis';
 import { reapDeadOwnerChannelMirror, announceReapedDepartures } from '../utils/voiceMirror';
-import { cleanupServerVoice, cleanupChannelVoice, evictUserFromChannelVoice, reapOrphanedRemoteParticipants } from './voiceHandler';
+import { cleanupServerVoice, cleanupChannelVoice, evictUserFromChannelVoice, reapOrphanedRemoteParticipants, checkChannelOwnership } from './voiceHandler';
 import { runJob, type JobRun } from '../utils/jobs';
+import { describeCaughtError } from '../utils/loggableError';
 
 type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
@@ -14,6 +15,15 @@ const CLUSTER_CHANNEL = 'voice:cluster';
 
 export const REAPER_INTERVAL_MS = 60_000;
 let reaperTimer: ReturnType<typeof setInterval> | null = null;
+
+/** How often a node checks that it still owns the voice channels it serves
+ *  (checkChannelOwnership: one MGET, none while it serves no channel). A
+ *  node learns it lost a channel at most this long, plus one round trip,
+ *  after the later of two moments: its Redis connection working again, and
+ *  the reap (a peer can reap just after the reconnect); a refused write
+ *  tells it sooner. */
+export const OWNERSHIP_CHECK_INTERVAL_MS = 5_000;
+let ownershipTimer: ReturnType<typeof setInterval> | null = null;
 
 type ClusterMessage =
   | { type: 'server_cleanup'; serverId: string; fromNode: string }
@@ -62,12 +72,22 @@ export async function initVoiceCluster(io: IO): Promise<void> {
     });
   }, REAPER_INTERVAL_MS);
   reaperTimer.unref?.();
+
+  // Per node, like the heartbeat: each node checks only its own channels
+  ownershipTimer = setInterval(() => {
+    checkChannelOwnership(io).catch((err) => console.warn('[VoiceCluster] Channel ownership check failed:', describeCaughtError(err)));
+  }, OWNERSHIP_CHECK_INTERVAL_MS);
+  ownershipTimer.unref?.();
 }
 
 export function stopVoiceCluster(): void {
   if (reaperTimer) {
     clearInterval(reaperTimer);
     reaperTimer = null;
+  }
+  if (ownershipTimer) {
+    clearInterval(ownershipTimer);
+    ownershipTimer = null;
   }
 }
 
@@ -143,8 +163,10 @@ export async function reapDeadNodeVoiceState(io: IO, run?: JobRun): Promise<void
     const owner = await redis.get(`voice:channel:node:${channelId}`);
     if (owner === NODE_ID()) continue;               // our own live channel
     if (owner && await isNodeAlive(owner)) continue; // healthy peer's channel
-    // Guarded reap (CAS on the recorded owner): if a peer took the channel
-    // over between our liveness check and now, its fresh mirror is untouched.
+    // Guarded reap, compared on the owner read (on its absence when none was
+    // recorded): a peer that claimed or took the channel over between our
+    // liveness check and now keeps its fresh mirror. The reaper only reaps:
+    // the channel is taken over by the next join through a live node.
     const occupants = await reapDeadOwnerChannelMirror(channelId, owner);
     if (occupants === null) continue; // ownership changed under us — hands off
     announceReapedDepartures(io, channelId, occupants);

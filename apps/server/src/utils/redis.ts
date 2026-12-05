@@ -104,18 +104,73 @@ export const NODE_HEARTBEAT_TTL_S = 30;
 const NODE_HEARTBEAT_INTERVAL_MS = 10_000;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
+/** How far under the heartbeat's TTL this node still counts its last
+ *  counted refresh as proof that its key lives (heartbeatProvablyFresh). */
+export const HEARTBEAT_FRESH_MARGIN_MS = 5_000;
+/**
+ * The longest a refresh's reply may take, from its issue, for the refresh to
+ * count. A command issued while Redis is away waits in the client's queue and
+ * succeeds at the reconnect: such a refresh is answered late, and the key may
+ * have expired during the outage (a peer may have seen this node dead and
+ * reaped its channels then), so it does not count, however recent its issue.
+ * Far above a healthy round trip (milliseconds), and short, because a refresh
+ * issued less than this before a reconnect still counts (the limit of the
+ * rule). A refresh that does not count costs nothing while the next one is
+ * prompt: two refresh intervals fit in the fresh window. No longer than
+ * HEARTBEAT_FRESH_MARGIN_MS.
+ */
+export const HEARTBEAT_PROMPT_REPLY_MS = 1_000;
+/** When the last refresh that counted (answered within
+ *  HEARTBEAT_PROMPT_REPLY_MS) was ISSUED, on a monotonic clock: the key it
+ *  wrote lives at least the TTL from then. */
+let lastHeartbeatIssuedAt: number | null = null;
+
 function heartbeatKey(nodeId: string): string {
   return `node:alive:${nodeId}`;
+}
+
+/** Write this node's liveness key, recording the refresh once it succeeded,
+ *  when its reply came back promptly. */
+function writeHeartbeat(redis: RedisClientType, key: string): Promise<void> {
+  const issuedAt = performance.now();
+  return redis.set(key, String(Date.now()), { EX: NODE_HEARTBEAT_TTL_S }).then(() => {
+    if (performance.now() - issuedAt > HEARTBEAT_PROMPT_REPLY_MS) return;
+    if (lastHeartbeatIssuedAt === null || issuedAt > lastHeartbeatIssuedAt) lastHeartbeatIssuedAt = issuedAt;
+  });
+}
+
+/**
+ * Whether this node's liveness key provably lives, with the margin to spare:
+ * the last refresh that counted (one answered within
+ * HEARTBEAT_PROMPT_REPLY_MS of its issue) was issued less than the TTL, minus
+ * HEARTBEAT_FRESH_MARGIN_MS, ago; while it reads true, a peer that looks sees
+ * this node alive. It says nothing of the time before that refresh: after an
+ * outage that let the key expire, it reads true again from the first prompt
+ * refresh, although a peer may have seen this node dead and reaped its
+ * channels meanwhile. Those are ended here by the ownership check
+ * (voiceCluster.ts) or by a write the fence refuses. When the connection was
+ * merely away, the check's read issued during the outage waits in the queue
+ * and is answered at the reconnect ahead of any refresh issued after it.
+ * When the connection was held open with nothing coming back until the
+ * client gave it up, that read is rejected instead, and the next one can be
+ * issued after the reconnect, after the first prompt refresh: the node then
+ * reads fresh for up to one check interval (OWNERSHIP_CHECK_INTERVAL_MS)
+ * before it learns of the loss. A refresh issued less than
+ * HEARTBEAT_PROMPT_REPLY_MS before a reconnect still counts. False before
+ * the first refresh counted and after the heartbeat stopped.
+ */
+export function heartbeatProvablyFresh(now: number = performance.now()): boolean {
+  return lastHeartbeatIssuedAt !== null && now < lastHeartbeatIssuedAt + NODE_HEARTBEAT_TTL_S * 1000 - HEARTBEAT_FRESH_MARGIN_MS;
 }
 
 /** Start refreshing this node's liveness key. Call once, right after initRedis(). */
 export async function startNodeHeartbeat(): Promise<void> {
   const redis = getRedis();
   const key = heartbeatKey(NODE_ID());
-  await redis.set(key, String(Date.now()), { EX: NODE_HEARTBEAT_TTL_S });
+  await writeHeartbeat(redis, key);
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(() => {
-    redis.set(key, String(Date.now()), { EX: NODE_HEARTBEAT_TTL_S })
+    writeHeartbeat(redis, key)
       .catch((err) => console.warn('[Redis] Node heartbeat refresh failed:', err));
   }, NODE_HEARTBEAT_INTERVAL_MS);
   // Don't keep the process alive just for the heartbeat
@@ -129,6 +184,7 @@ export async function stopNodeHeartbeat(): Promise<void> {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  lastHeartbeatIssuedAt = null;
   await getRedis().del(heartbeatKey(NODE_ID()))
     .catch((err) => console.warn('[Redis] Node heartbeat delete failed:', err));
 }
