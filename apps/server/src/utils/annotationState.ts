@@ -51,20 +51,20 @@ export function deleteAnnotationState(channelId: string): void {
 }
 
 /**
- * Seed a FRESH share's empty scene (rev 0) at claim time — a plain SET that
- * replaces whatever the previous share left (fire-and-forget, like the
- * delete it stands in for). Without the seed, the share's first ops batch
- * finds no stored scene and takes the RESTART path: harmless when the local
- * scene held one stroke, but a pre-flight full of image drafts would be
- * re-sent WHOLESALE by the restart resync — double the bytes against the
- * 2MB/min budget, deterministically dropping batches. If this write is lost,
- * the fallback IS the restart path: correct, just redundant.
+ * The stored value of a FRESH share's empty scene (rev 0), written at claim
+ * time with ANNOTATION_STATE_TTL_SECONDS, in the same owner script as the
+ * claim (voiceMirror.ts SCREEN_SCRIPT), replacing whatever the previous share
+ * left. Without the seed, the share's first ops batch finds no stored scene
+ * and takes the RESTART path: harmless when the local scene held one stroke,
+ * but a pre-flight full of image drafts would be re-sent WHOLESALE by the
+ * restart resync — double the bytes against the 2MB/min budget,
+ * deterministically dropping batches. If the write is lost, the fallback IS
+ * the restart path: correct, just redundant. Built here as the literal every
+ * scene is (`rev` first: casAnnotationState matches it by prefix).
  */
-export function initAnnotationState(channelId: string, sharerUserId: string): void {
+export function annotationSeed(sharerUserId: string): string {
   const seed: StoredAnnotationState = { rev: 0, sharerUserId, scene: { objects: [] } };
-  getRedis()
-    .set(annotationKey(channelId), JSON.stringify(seed), { EX: ANNOTATION_STATE_TTL_SECONDS })
-    .catch((err) => console.warn('[Annotations] State init failed:', describeCaughtErrorWithStack(err)));
+  return JSON.stringify(seed);
 }
 
 /**

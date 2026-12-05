@@ -758,6 +758,21 @@ export interface ServerToClientEvents {
   // the client acts on it only while that channel is its active one (a late
   // notice about a channel it has since left must not end its new call).
   'voice:error': (data: { message: string; channelId?: string }) => void;
+  // The node that held this socket's voice session in `channelId` ended it
+  // and asks the client to join again, through the owner as it is now: the
+  // channel is no longer that node's (another node took it over, or reaped
+  // it while that node could not reach Redis; the reap announced the
+  // departure, or the node does when no reap can have seen the session), or
+  // the session's join script failed (sent whether or not the node still
+  // owns the channel: the session is then undone through the ordinary
+  // leave, whose departure follows unless that leave is refused and no
+  // arrival was announced for the session).
+  // `transportId` is the id of the send transport of the session it ended:
+  // the client acts on the event only for that session (one whose current
+  // send transport is that one, or one still joining that did not hold that
+  // one last), and, without it (an older server), on its session in that
+  // channel, whichever it is.
+  'voice:rejoin': (data: { channelId: string; transportId?: string }) => void;
   'voice:transport_created': (data: {
     routerRtpCapabilities: unknown;
     sendTransport: TransportOptions;

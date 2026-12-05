@@ -292,6 +292,20 @@ interface VoiceState {
    * it acted (the caller toasts the message only then).
    */
   handleVoiceError: (data: { message: string; channelId?: string }) => boolean;
+  /**
+   * `voice:rejoin` from the server: the node that held this client's session
+   * in `channelId` ended it (the channel is no longer that node's, or the
+   * session's join failed there). Acted on only while that channel is the
+   * active one and only for the session `transportId` names (the send
+   * transport of the session the server ended): this client's current send
+   * transport, or, while it holds none (it is joining), any but the one it
+   * held last (the session it is joining again after); without
+   * `transportId` (an older server), whichever session it holds. Through the
+   * same re-join as a failed transport (its retry cap included; a secure
+   * channel goes through a whole new join, with a fresh epoch). Returns
+   * whether it acted.
+   */
+  handleVoiceRejoin: (channelId: string, transportId?: string) => boolean;
   /** Removes a participant's row; false when the departure was ignored (it named another E2E session than the listed one).
    *  `occupancyVersion`: a departure the list already reflects leaves the
    *  list as it is and still answers true (the answer is the epoch rule's). */
@@ -367,6 +381,11 @@ interface VoiceState {
 let latencyInterval: ReturnType<typeof setInterval> | null = null;
 let pongHandler: ((timestamp: number) => void) | null = null;
 let transportRejoinAttempts = 0;
+/** The id of the send transport this client last held for a space voice
+ *  session; kept when its media is torn down (cleanupSFU), so that a
+ *  voice:rejoin about that session is recognised while the client is joining
+ *  again (rejoinNamesThisSession). */
+let lastSendTransportId: string | null = null;
 
 // ─── Secure voice (spec §21) module state ───────────────────────────────────
 // The frame-crypto session handle lives OUTSIDE zustand (crypto bookkeeping
@@ -1935,45 +1954,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
             console.error(`[Voice SFU] ${label} transport DTLS connection failed`);
             if (transportFailureHandled) return;
             transportFailureHandled = true;
-
-            // Auto-rejoin with retry limit to prevent infinite loops
-            const currentChannelId = get().activeChannelId;
-            const currentServerId = get().activeVoiceServerId;
-            if (currentChannelId && transportRejoinAttempts < MAX_TRANSPORT_REJOIN_ATTEMPTS) {
-              transportRejoinAttempts++;
-              toast.error(i18n.t('voice.toasts.connectionLost', { attempt: transportRejoinAttempts, max: MAX_TRANSPORT_REJOIN_ATTEMPTS }));
-              // Screen share cannot survive the rejoin — release the capture stream
-              // and clear state so the share button doesn't stay stuck "on"
-              const { screenStream: staleScreenStream } = get();
-              if (staleScreenStream) {
-                staleScreenStream.getTracks().forEach((t) => t.stop());
-              }
-              set({ screenStream: null, isScreenSharing: false, screenSharingUserId: null, screenShareFrozen: false, screenShareSourceKey: null, shareKind: 'screen' });
-              get().cleanupSFU();
-              // Secure voice: a transport restart is a SESSION restart — the
-              // full join path re-begins with a fresh key + epoch (IV-reuse
-              // firewall). Plaintext channels keep the light re-emit.
-              if (activeSecureVoiceSession(currentChannelId)) {
-                void get().joinChannel(currentChannelId, currentServerId ?? undefined, { secure: true, keepRetryCount: true });
-                return;
-              }
-              // The mute flag wins at a re-join: the new producer starts
-              // paused under it, here and on the server. The raw track closes
-              // with it, as at a socket reconnect (the push-to-talk key may be
-              // holding it open under the flag), so speaking detection hears
-              // silence and no ring shows for a microphone nobody hears
-              if (get().selfMute) {
-                get().localStream?.getAudioTracks().forEach((track) => { track.enabled = false; });
-              }
-              const s = getSocket();
-              if (s) {
-                s.emit('voice:join', currentChannelId, { selfMute: rejoinSelfMute(), selfDeaf: get().selfDeaf });
-                set({ activeChannelId: currentChannelId, activeVoiceServerId: currentServerId });
-              }
-            } else if (currentChannelId) {
-              toast.error(i18n.t('voice.toasts.connectionFailedManual'));
-              get().leaveChannel();
-            }
+            rejoinAfterMediaLoss(get, set);
           } else if (state === 'connected') {
             // Reset retry counter on successful connection
             transportRejoinAttempts = 0;
@@ -1991,6 +1972,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         msSendTransport: sendTransport,
         msRecvTransport: recvTransport,
       });
+      lastSendTransportId = sendTransport.id;
 
       // 4. Tell the server our RTP capabilities so it can create consumers
       socket.emit('voice:rtp_capabilities', { rtpCapabilities: device.rtpCapabilities });
@@ -2433,6 +2415,20 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     if (data.channelId && data.channelId !== activeChannelId) return false;
     if (activeChannelId) get().leaveChannel();
     if (dmCallConversationId) get().leaveDMCall();
+    return true;
+  },
+
+  handleVoiceRejoin: (channelId, transportId) => {
+    // A notice about a channel this client has left (or never was in) changes nothing
+    if (typeof channelId !== 'string' || !channelId || channelId !== get().activeChannelId) return false;
+    // A notice about a session this client no longer holds (it joined again
+    // by itself already, or is joining again after that one) changes nothing:
+    // acting on it would end the new session and spend a retry
+    if (typeof transportId === 'string' && !rejoinNamesThisSession(transportId, get().msSendTransport)) {
+      debugLog('[Voice] voice:rejoin about an earlier session ignored:', transportId);
+      return false;
+    }
+    rejoinAfterMediaLoss(get, set);
     return true;
   },
 
@@ -3454,6 +3450,67 @@ function rejoinSelfMute(): boolean {
   const isPTT = useSettingsStore.getState().voiceMode === 'push_to_talk';
   const state = useVoiceStore.getState();
   return state.selfMute || !state.localStream || (isPTT && !state.pttActive);
+}
+
+/**
+ * Whether a voice:rejoin naming the send transport `transportId` is about
+ * the session this client holds: its current send transport is that one,
+ * or it holds none (it is joining) and that one is not the one it held last
+ * (the session it is joining again after, its transport having failed, or
+ * an earlier voice:rejoin acted on).
+ */
+function rejoinNamesThisSession(transportId: string, current: { id: string } | null): boolean {
+  if (current) return current.id === transportId;
+  return transportId !== lastSendTransportId;
+}
+
+/**
+ * Join the active voice channel again after its media session was lost: a
+ * transport whose connection failed, or the server's voice:rejoin about this
+ * session (the node that held it ended it: the channel is no longer that
+ * node's, or the session's join failed there). At most
+ * MAX_TRANSPORT_REJOIN_ATTEMPTS in a row (a transport that
+ * connects resets the count); past them the client tells the user and
+ * leaves.
+ */
+function rejoinAfterMediaLoss(get: () => VoiceState, set: (partial: Partial<VoiceState>) => void): void {
+  const currentChannelId = get().activeChannelId;
+  const currentServerId = get().activeVoiceServerId;
+  if (currentChannelId && transportRejoinAttempts < MAX_TRANSPORT_REJOIN_ATTEMPTS) {
+    transportRejoinAttempts++;
+    toast.error(i18n.t('voice.toasts.connectionLost', { attempt: transportRejoinAttempts, max: MAX_TRANSPORT_REJOIN_ATTEMPTS }));
+    // Screen share cannot survive the rejoin — release the capture stream
+    // and clear state so the share button doesn't stay stuck "on"
+    const { screenStream: staleScreenStream } = get();
+    if (staleScreenStream) {
+      staleScreenStream.getTracks().forEach((t) => t.stop());
+    }
+    set({ screenStream: null, isScreenSharing: false, screenSharingUserId: null, screenShareFrozen: false, screenShareSourceKey: null, shareKind: 'screen' });
+    get().cleanupSFU();
+    // Secure voice: a transport restart is a SESSION restart — the
+    // full join path re-begins with a fresh key + epoch (IV-reuse
+    // firewall). Plaintext channels keep the light re-emit.
+    if (activeSecureVoiceSession(currentChannelId)) {
+      void get().joinChannel(currentChannelId, currentServerId ?? undefined, { secure: true, keepRetryCount: true });
+      return;
+    }
+    // The mute flag wins at a re-join: the new producer starts
+    // paused under it, here and on the server. The raw track closes
+    // with it, as at a socket reconnect (the push-to-talk key may be
+    // holding it open under the flag), so speaking detection hears
+    // silence and no ring shows for a microphone nobody hears
+    if (get().selfMute) {
+      get().localStream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+    }
+    const s = getSocket();
+    if (s) {
+      s.emit('voice:join', currentChannelId, { selfMute: rejoinSelfMute(), selfDeaf: get().selfDeaf });
+      set({ activeChannelId: currentChannelId, activeVoiceServerId: currentServerId });
+    }
+  } else if (currentChannelId) {
+    toast.error(i18n.t('voice.toasts.connectionFailedManual'));
+    get().leaveChannel();
+  }
 }
 
 /** Whether a stream's microphone is open (an audio track of it is enabled). */

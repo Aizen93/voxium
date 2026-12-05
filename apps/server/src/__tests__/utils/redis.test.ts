@@ -217,6 +217,112 @@ describe('utils/redis — node heartbeat & cluster liveness', () => {
     expect(client.del).toHaveBeenCalledWith('node:alive:hb-node-1');
   });
 
+  it('the heartbeat is provably fresh only until the TTL minus the margin after the ISSUE of the last refresh that counted (one answered within the bound)', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'performance'] });
+    const mod = await import('../../utils/redis');
+    await mod.initRedis();
+    const client = mod.getRedis();
+    expect(mod.heartbeatProvablyFresh()).toBe(false); // no refresh yet
+    expect(mod.HEARTBEAT_FRESH_MARGIN_MS).toBe(5_000);
+    expect(mod.HEARTBEAT_PROMPT_REPLY_MS).toBeLessThanOrEqual(mod.HEARTBEAT_FRESH_MARGIN_MS);
+
+    await mod.startNodeHeartbeat(); // issued and answered at t = 0
+    expect(mod.heartbeatProvablyFresh()).toBe(true);
+
+    // The refresh issued at t = 10 s is answered at the bound, at t = 11 s
+    let answer!: (reply: string) => void;
+    vi.mocked(client.set)
+      .mockImplementationOnce(() => new Promise((resolve) => { answer = resolve as (reply: string) => void; }) as never)
+      .mockImplementation(() => new Promise(() => { /* Redis away from here on */ }) as never);
+    try {
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(mod.HEARTBEAT_PROMPT_REPLY_MS);
+      answer('OK');
+      await vi.advanceTimersByTimeAsync(0);
+      // Counted from its issue (10 s), not its answer (11 s): fresh until 35 s
+      await vi.advanceTimersByTimeAsync(35_000 - 11_000 - 1);
+      expect(mod.heartbeatProvablyFresh()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mod.heartbeatProvablyFresh()).toBe(false);
+    } finally {
+      // The mocked client is shared by every test of the file
+      vi.mocked(client.set).mockReset().mockResolvedValue('OK' as never);
+      await mod.stopNodeHeartbeat();
+    }
+  });
+
+  it('refreshes that waited out an outage in the client\'s queue do not count: the node is not fresh until its next prompt refresh', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'performance'] });
+    const mod = await import('../../utils/redis');
+    await mod.initRedis();
+    const client = mod.getRedis();
+    await mod.startNodeHeartbeat(); // t = 0, prompt
+
+    // Redis away from t = 0 to t = 55 s: the refreshes of 10, 20, 30, 40 and
+    // 50 s wait in the queue and all succeed at the reconnect
+    const parked: Array<() => void> = [];
+    vi.mocked(client.set).mockImplementation(() => new Promise((resolve) => { parked.push(() => resolve('OK' as never)); }) as never);
+    try {
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(mod.heartbeatProvablyFresh()).toBe(false); // the refresh of t = 0 has run out
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(parked).toHaveLength(5);
+      vi.mocked(client.set).mockResolvedValue('OK' as never); // connected again
+      for (const reply of parked) reply();
+      await vi.advanceTimersByTimeAsync(0);
+      // The key was absent from 30 s to 55 s: the late replies prove nothing,
+      // the newest of them issued 5 s ago included
+      expect(mod.heartbeatProvablyFresh()).toBe(false);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(mod.heartbeatProvablyFresh()).toBe(false);
+      // t = 60 s: the next refresh, answered at once, counts
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mod.heartbeatProvablyFresh()).toBe(true);
+    } finally {
+      vi.mocked(client.set).mockReset().mockResolvedValue('OK' as never);
+      await mod.stopNodeHeartbeat();
+    }
+  });
+
+  it('a refresh answered one millisecond past the bound does not count', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'performance'] });
+    const mod = await import('../../utils/redis');
+    await mod.initRedis();
+    const client = mod.getRedis();
+    let answer!: (reply: string) => void;
+    vi.mocked(client.set).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve as (reply: string) => void; }) as never);
+    try {
+      const starting = mod.startNodeHeartbeat();
+      await vi.advanceTimersByTimeAsync(mod.HEARTBEAT_PROMPT_REPLY_MS + 1);
+      answer('OK');
+      await starting;
+      expect(mod.heartbeatProvablyFresh()).toBe(false);
+    } finally {
+      vi.mocked(client.set).mockReset().mockResolvedValue('OK' as never);
+      await mod.stopNodeHeartbeat();
+    }
+  });
+
+  it('a refresh that fails moves nothing, and the heartbeat stopped is never fresh', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'performance'] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const mod = await import('../../utils/redis');
+    await mod.initRedis();
+    const client = mod.getRedis();
+    await mod.startNodeHeartbeat();
+    vi.mocked(client.set).mockRejectedValueOnce(new Error('connection lost')).mockRejectedValueOnce(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(mod.heartbeatProvablyFresh()).toBe(true); // from t = 0, until 25 s
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(mod.heartbeatProvablyFresh()).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(5_000); // t = 30 s: a refresh succeeds again
+    expect(mod.heartbeatProvablyFresh()).toBe(true);
+    await mod.stopNodeHeartbeat();
+    expect(mod.heartbeatProvablyFresh()).toBe(false);
+    warn.mockRestore();
+  });
+
   it('isNodeAlive reflects heartbeat key existence', async () => {
     const mod = await import('../../utils/redis');
     await mod.initRedis();

@@ -94,8 +94,6 @@ const mockVoiceRedis = vi.hoisted(() => ({
     sRem: vi.fn().mockReturnThis(),
     get: vi.fn().mockReturnThis(),
     hGetAll: vi.fn().mockReturnThis(),
-    // The occupancy version script, last in every occupancy write
-    eval: vi.fn().mockReturnThis(),
     exec: vi.fn().mockResolvedValue([]),
   }),
   hSet: vi.fn().mockResolvedValue(1),
@@ -106,8 +104,10 @@ const mockVoiceRedis = vi.hoisted(() => ({
   sCard: vi.fn().mockResolvedValue(0),
   sMembers: vi.fn().mockResolvedValue([]),
   get: vi.fn().mockResolvedValue(null),
+  mGet: vi.fn().mockResolvedValue([]),
   exists: vi.fn().mockResolvedValue(0),
-  eval: vi.fn().mockResolvedValue(1),
+  // Every owner script: answered by answerScript (set up below the imports)
+  eval: vi.fn(),
   // eslint-disable-next-line require-yield
   scanIterator: vi.fn().mockImplementation(async function* () { /* default: no keys */ }),
 }));
@@ -120,6 +120,9 @@ vi.mock('../../utils/redis', () => ({
   // Mirrors the real contract: null when the io has no adapter snapshot
   // (the test io has no of()), a Set when it does, a throw when it is partial
   liveClusterSocketIds: vi.fn().mockResolvedValue(null),
+  // No peer can have seen this node dead: occupancy events may go out without
+  // a version after the bound, as before (the gate's own tests turn it off)
+  heartbeatProvablyFresh: vi.fn().mockReturnValue(true),
 }));
 
 // Mock the relay layer — routing decisions are tested here; the relay transport
@@ -192,14 +195,56 @@ vi.mock('../../utils/serverLimits', () => ({
   }),
 }));
 
-import { handleVoiceEvents, leaveCurrentVoiceChannel, clearVoiceState, reapOrphanedRemoteParticipants, dispatchVoiceEvent, handleWorkerDeath, getVoiceDiagnostics, cleanupChannelVoice, cleanupServerVoice, evictUserFromChannelVoice, getVoiceStateForServers, replayVoiceState, VOICE_SESSION_TAKEN_OVER } from '../../websocket/voiceHandler';
+import { handleVoiceEvents, leaveCurrentVoiceChannel, clearVoiceState, reapOrphanedRemoteParticipants, dispatchVoiceEvent, handleWorkerDeath, getVoiceDiagnostics, cleanupChannelVoice, cleanupServerVoice, evictUserFromChannelVoice, getVoiceStateForServers, replayVoiceState, VOICE_SESSION_TAKEN_OVER, checkChannelOwnership } from '../../websocket/voiceHandler';
 import { VOICE_SPEAK_REFUSED_MESSAGE } from '@voxium/shared';
-import { MultiErrorReply, SimpleError } from 'redis';
-import { OCCUPANCY_VERSION_SCRIPT, OCCUPANCY_VERSION_WAIT_MS, occupancyVersionKey, occupancyVersionScriptArgs } from '../../utils/voiceMirror';
+import {
+  OCCUPANCY_VERSION_WAIT_MS, occupancyVersionKey, REAP_SCRIPT, reapScriptArgs,
+  JOIN_SCRIPT, LEAVE_SCRIPT, STATE_SCRIPT, SCREEN_SCRIPT, joinScriptArgs, leaveScriptArgs, stateScriptArgs, screenScriptArgs,
+} from '../../utils/voiceMirror';
 import { prisma } from '../../utils/prisma';
 import { socketRateLimit } from '../../middleware/rateLimiter';
 import { isFeatureEnabled } from '../../utils/featureFlags';
 import { getEffectiveLimits } from '../../utils/serverLimits';
+
+// ─── Owner scripts ──────────────────────────────────────────────────────────
+// Every write of a channel's mirror is one owner script (utils/voiceMirror.ts).
+// The mocked Redis cannot run Lua: by default each script answers what a
+// healthy owner's would, without a version; a test queues the answers it
+// needs (a reply, an Error to reject with, or a promise it settles itself).
+
+type ScriptArgs = { keys: string[]; arguments: string[] };
+const scriptAnswers = new Map<string, Array<unknown>>();
+const DEFAULT_SCRIPT_REPLY = new Map<string, unknown>([
+  [JOIN_SCRIPT, [1, null]],
+  [LEAVE_SCRIPT, [1, null]],
+  [STATE_SCRIPT, [1]],
+  [SCREEN_SCRIPT, [1]],
+]);
+
+function answerScript(script: string): Promise<unknown> {
+  const queued = scriptAnswers.get(script);
+  if (queued && queued.length > 0) {
+    const answer = queued.shift();
+    if (answer instanceof Error) return Promise.reject(answer);
+    return Promise.resolve(answer);
+  }
+  return Promise.resolve(DEFAULT_SCRIPT_REPLY.has(script) ? DEFAULT_SCRIPT_REPLY.get(script) : 1);
+}
+
+/** The next answers of `script`, in the order its calls are issued. */
+function queueScript(script: string, ...answers: unknown[]): void {
+  scriptAnswers.set(script, [...(scriptAnswers.get(script) ?? []), ...answers]);
+}
+
+/** The arguments of every call of `script`, in order. */
+function scriptCalls(script: string): ScriptArgs[] {
+  return mockVoiceRedis.eval.mock.calls.filter((call: unknown[]) => call[0] === script).map((call: unknown[]) => call[1] as ScriptArgs);
+}
+
+beforeEach(() => {
+  scriptAnswers.clear();
+  mockVoiceRedis.eval.mockImplementation(answerScript);
+});
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -221,15 +266,19 @@ function createMockSocket(userId = 'user-1', socketId = 'socket-1') {
 
 function createMockIO() {
   const emitFn = vi.fn();
+  const localEmitFn = vi.fn();
   const socketsJoinFn = vi.fn();
   const socketsLeaveFn = vi.fn();
   return {
     to: vi.fn().mockReturnValue({ emit: emitFn }),
     in: vi.fn().mockReturnValue({ socketsJoin: socketsJoinFn, socketsLeave: socketsLeaveFn }),
+    // This node's own sockets only (io.local)
+    local: { to: vi.fn().mockReturnValue({ emit: localEmitFn }) },
     sockets: {
       sockets: new Map(),
     },
     _emit: emitFn,
+    _localEmit: localEmitFn,
     _socketsJoin: socketsJoinFn,
     _socketsLeave: socketsLeaveFn,
   };
@@ -646,20 +695,47 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:users:ch-own' ? { 'u-1': '{}' } : {}));
 
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-1', '{}']]);
+
     await clearVoiceState();
 
-    const chain = mockVoiceRedis.multi();
-    // Own channel reaped, including the participant's reverse-lookup key
-    expect(chain.del).toHaveBeenCalledWith('voice:channel:users:ch-own');
-    expect(chain.del).toHaveBeenCalledWith('voice:screen:ch-own');
-    expect(chain.del).toHaveBeenCalledWith('voice:user:u-1');
-    expect(chain.sRem).toHaveBeenCalledWith('voice:active', 'ch-own');
+    // Own channel reaped in one script, compared on THIS node's id, with the
+    // participant's reverse-lookup key declared
+    expect(mockVoiceRedis.eval).toHaveBeenCalledTimes(1);
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-own', 'test-node-1', null, ['u-1']));
     // Live peer's channel untouched
-    expect(chain.del).not.toHaveBeenCalledWith('voice:channel:users:ch-peer');
-    expect(chain.sRem).not.toHaveBeenCalledWith('voice:active', 'ch-peer');
+    const touched = mockVoiceRedis.eval.mock.calls.flatMap((call: unknown[]) => (call[1] as { keys: string[] }).keys);
+    expect(touched).not.toContain('voice:channel:users:ch-peer');
     // Persistent moderation keys never deleted
-    const allDeleted = [...chain.del.mock.calls, ...mockVoiceRedis.del.mock.calls].flat();
+    const allDeleted = [...touched, ...mockVoiceRedis.del.mock.calls.flat()];
     expect(allDeleted.some((k) => String(k).includes('voice:server_muted') || String(k).includes('voice:server_deafened'))).toBe(false);
+  });
+
+  it('an own channel is reaped only while its owner key still names this node: a key written meanwhile keeps the channel, and nothing is announced', async () => {
+    mockVoiceRedis.sMembers.mockResolvedValue(['ch-own']);
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:node:ch-own' ? 'test-node-1' : null));
+    mockVoiceRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
+    mockVoiceRedis.eval.mockResolvedValueOnce([0, 'peer-node']);
+
+    const io = createMockIO();
+    await clearVoiceState(io as any);
+
+    expect(mockVoiceRedis.eval.mock.calls[0][1].arguments[0]).toBe('test-node-1');
+    expect(io._emit).not.toHaveBeenCalled();
+  });
+
+  it('an orphaned owner key of this node is reaped compared on this node\'s id', async () => {
+    mockVoiceRedis.scanIterator.mockImplementation(async function* (opts: { MATCH?: string }) {
+      if (opts?.MATCH === 'voice:channel:node:*') yield ['voice:channel:node:ch-orphan'];
+    });
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:channel:node:ch-orphan' ? 'test-node-1' : null));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, []]);
+
+    await clearVoiceState();
+
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-orphan', 'test-node-1', null, []));
   });
 
   it('reaps channels owned by DEAD nodes and emits voice:user_left for each ghost', async () => {
@@ -669,14 +745,14 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     vi.mocked(redisIsNodeAlive).mockResolvedValue(false);
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:users:ch-dead' ? { 'u-9': '{}' } : {}));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-9', '{}']]);
 
     const io = createMockIO();
     await clearVoiceState(io as any);
 
-    const chain = mockVoiceRedis.multi();
-    expect(chain.del).toHaveBeenCalledWith('voice:channel:users:ch-dead');
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-dead', 'gone-node', null, ['u-9']));
     expect(io.to).toHaveBeenCalledWith('channel:ch-dead');
-    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-9' });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead', userId: 'u-9', occupancyVersion: V2 });
   });
 
   it('the departure of a reaped ghost carries the epoch its mirror entry holds, and none when the entry holds no well-formed one', async () => {
@@ -684,26 +760,26 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
     mockVoiceRedis.get.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:node:ch-dead-e2e' ? 'gone-node' : null));
     vi.mocked(redisIsNodeAlive).mockResolvedValue(false);
+    const entries = {
+      'u-e1': JSON.stringify({ selfMute: false, selfDeaf: false, e2eDeviceId: 'device-aaaa1111', e2eEpoch: 'epochAAAA0001' }),
+      'u-e2': JSON.stringify({ selfMute: false, selfDeaf: false, e2eEpoch: 'no' }),
+      'u-e3': 'not json',
+      'u-e4': 'null',
+    };
     mockVoiceRedis.hGetAll.mockImplementation((key: string) =>
-      Promise.resolve(key === 'voice:channel:users:ch-dead-e2e'
-        ? {
-          'u-e1': JSON.stringify({ selfMute: false, selfDeaf: false, e2eDeviceId: 'device-aaaa1111', e2eEpoch: 'epochAAAA0001' }),
-          'u-e2': JSON.stringify({ selfMute: false, selfDeaf: false, e2eEpoch: 'no' }),
-          'u-e3': 'not json',
-          'u-e4': 'null',
-        }
-        : {}));
+      Promise.resolve(key === 'voice:channel:users:ch-dead-e2e' ? entries : {}));
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, Object.entries(entries).flat()]);
 
     const io = createMockIO();
     await clearVoiceState(io as any);
 
-    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId: 'u-e1', epoch: 'epochAAAA0001' });
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId: 'u-e1', epoch: 'epochAAAA0001', occupancyVersion: V2 });
     for (const userId of ['u-e2', 'u-e3', 'u-e4']) {
-      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId });
+      expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-dead-e2e', userId, occupancyVersion: V2 });
     }
-    // Every entry is reaped, whatever it holds
-    const chain = mockVoiceRedis.multi();
-    for (const userId of ['u-e1', 'u-e2', 'u-e3', 'u-e4']) expect(chain.del).toHaveBeenCalledWith(`voice:user:${userId}`);
+    // Every entry's reverse key is declared, whatever the entry holds
+    const keys = (mockVoiceRedis.eval.mock.calls[0][1] as { keys: string[] }).keys;
+    for (const userId of ['u-e1', 'u-e2', 'u-e3', 'u-e4']) expect(keys).toContain(`voice:user:${userId}`);
   });
 
   it('reaps orphaned voice:user keys pointing at channels no longer active', async () => {
@@ -737,6 +813,7 @@ describe('voiceHandler — clearVoiceState (boot cleanup, multi-node aware)', ()
   it('is a no-op when there is nothing stale', async () => {
     await clearVoiceState();
     expect(mockVoiceRedis.del).not.toHaveBeenCalled();
+    expect(mockVoiceRedis.eval).not.toHaveBeenCalled();
     const chain = mockVoiceRedis.multi();
     expect(chain.exec).not.toHaveBeenCalled();
   });
@@ -1005,7 +1082,7 @@ describe('voiceHandler — server-muted blocks self-unmute (voice:mute)', () => 
 
 import { hasChannelPermission } from '../../utils/permissionCalculator';
 import { createWebRtcTransport } from '../../mediasoup/mediasoupManager';
-import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds } from '../../utils/redis';
+import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds, heartbeatProvablyFresh as redisHeartbeatFresh } from '../../utils/redis';
 
 /** All transports created since the last vi.clearAllMocks(), in creation order:
  *  [A.send, A.recv, B.send, B.recv, ...] per join. */
@@ -1560,17 +1637,22 @@ describe('voiceHandler — screen-share annotation lifecycle', () => {
     await handlers.get('voice:join')!('ch-ann-1');
 
     handlers.get('voice:screen_share:start')!(vi.fn());
-    // A seed, NOT a bare delete: the share's first ops batch must find its
-    // own scene, or the restart path re-sends every pre-flight draft byte
-    expect(mockVoiceRedis.del).not.toHaveBeenCalledWith('voice:annotations:ch-ann-1');
-    expect(mockVoiceRedis.set).toHaveBeenCalledWith(
-      'voice:annotations:ch-ann-1',
-      JSON.stringify({ rev: 0, sharerUserId: 'ann-1', scene: { objects: [] } }),
-      expect.objectContaining({ EX: expect.any(Number) }),
-    );
+    // A seed, NOT a bare delete, in the claim's own owner script: the share's
+    // first ops batch must find its own scene, or the restart path re-sends
+    // every pre-flight draft byte
+    expect(scriptCalls(SCREEN_SCRIPT)).toEqual([
+      screenScriptArgs({ nodeId: 'test-node-1', channelId: 'ch-ann-1', sharerUserId: 'ann-1', keepScene: false }),
+    ]);
+    const claim = scriptCalls(SCREEN_SCRIPT)[0];
+    expect(claim.keys).toEqual(['voice:channel:node:ch-ann-1', 'voice:screen:ch-ann-1', 'voice:annotations:ch-ann-1']);
+    expect(claim.arguments).toEqual([
+      'test-node-1', 'ann-1', '0', JSON.stringify({ rev: 0, sharerUserId: 'ann-1', scene: { objects: [] } }), '14400',
+    ]);
+    expect(mockVoiceRedis.set).not.toHaveBeenCalled();
+    expect(mockVoiceRedis.del).not.toHaveBeenCalled();
 
     handlers.get('voice:screen_share:stop')!();
-    expect(mockVoiceRedis.del).toHaveBeenCalledWith('voice:annotations:ch-ann-1');
+    expect(scriptCalls(SCREEN_SCRIPT)[1].arguments.slice(0, 3)).toEqual(['test-node-1', '', '0']);
   });
 
   it('an idempotent SAME-USER re-claim preserves the annotation scene (rev-desync guard)', async () => {
@@ -1579,25 +1661,25 @@ describe('voiceHandler — screen-share annotation lifecycle', () => {
     await handlers.get('voice:join')!('ch-ann-6');
 
     handlers.get('voice:screen_share:start')!(vi.fn()); // fresh claim — wipes
-    mockVoiceRedis.del.mockClear();
 
     // Retry after a failed produce (documented idempotent path) — the
     // in-progress scene and its rev counter MUST survive
     const ack = vi.fn();
     handlers.get('voice:screen_share:start')!(ack);
     expect(ack).toHaveBeenCalledWith({ ok: true, annotationsVersion: 2 });
-    expect(mockVoiceRedis.del).not.toHaveBeenCalledWith('voice:annotations:ch-ann-6');
+    expect(scriptCalls(SCREEN_SCRIPT).map((args) => args.arguments[2])).toEqual(['0', '1']);
   });
 
-  it('the sharer leaving voice deletes the annotation scene key', async () => {
+  it('the sharer leaving voice deletes the annotation scene key, in the share\'s end before the leave', async () => {
     const { socket, handlers } = createMockSocket('ann-2', 'sock-ann-2');
     handleVoiceEvents(createMockIO() as any, socket as any);
     await handlers.get('voice:join')!('ch-ann-2');
     handlers.get('voice:screen_share:start')!(vi.fn());
+    mockVoiceRedis.eval.mockClear();
 
-    mockVoiceRedis.del.mockClear();
     await handlers.get('voice:leave')!();
-    expect(mockVoiceRedis.del).toHaveBeenCalledWith('voice:annotations:ch-ann-2');
+    expect(mockVoiceRedis.eval.mock.calls.map((call: unknown[]) => call[0])).toEqual([SCREEN_SCRIPT, LEAVE_SCRIPT]);
+    expect(scriptCalls(SCREEN_SCRIPT)[0].arguments.slice(0, 3)).toEqual(['test-node-1', '', '0']);
   });
 
   it('voice:join hydrates a late joiner with the stored annotation scene', async () => {
@@ -2510,9 +2592,13 @@ describe('voiceHandler — secure voice channels (spec §21)', () => {
       user: expect.objectContaining({ deviceId: DEVICE }),
     }));
     // Mirrored to Redis so cross-node replays carry the routing hint too
-    expect(mockVoiceRedis.multi().hSet).toHaveBeenCalledWith(
-      'voice:channel:users:sec-a', 'sv-1', expect.stringContaining('"e2eDeviceId":"' + DEVICE + '"'),
-    );
+    const [join] = scriptCalls(JOIN_SCRIPT);
+    expect(join.keys[1]).toBe('voice:channel:users:sec-a');
+    expect(join.arguments[2]).toBe('sv-1');
+    expect(join.arguments[3]).toContain('"e2eDeviceId":"' + DEVICE + '"');
+    // ...and every state rewrite keeps it
+    handlers.get('voice:mute')!(true);
+    expect(scriptCalls(STATE_SCRIPT)[0].arguments[2]).toContain('"e2eDeviceId":"' + DEVICE + '"');
   });
 
   it('REFUSES a secure join with a malformed E2E announcement, and ignores deviceId on plaintext channels', async () => {
@@ -3440,6 +3526,15 @@ function joinedCalls(io: ReturnType<typeof createMockIO>) {
   return io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_joined');
 }
 
+/** The voice:rejoin a session's socket (or shim) is sent: its channel, and
+ *  the id of the send transport of the session that ended, read from the
+ *  last transports its join sent it (any id when its join sent it none: the
+ *  emitters' own tests pin that one). */
+function rejoinOf(socket: { emit: ReturnType<typeof vi.fn> }, channelId: string) {
+  const created = socket.emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:transport_created').at(-1);
+  return { channelId, transportId: created ? (created[1] as { sendTransport: { id: string } }).sendTransport.id : expect.any(String) };
+}
+
 describe('voiceHandler — occupancy versions (#195)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -3450,18 +3545,21 @@ describe('voiceHandler — occupancy versions (#195)', () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it('a join runs the version script LAST in the MULTI that writes the join, and voice:user_joined carries its answer', async () => {
+  it('a join runs ONE owner script with the whole join, and voice:user_joined carries its version', async () => {
     const io = createMockIO();
     const { socket, handlers } = createMockSocket('ov-1', 'sock-ov-1');
     handleVoiceEvents(io as any, socket as any);
-    const join = versionedMulti(['OK', 'OK', 'OK', 'OK', 1, V1]);
-    nextMultis(join);
+    queueScript(JOIN_SCRIPT, [1, V1]);
 
     await handlers.get('voice:join')!('ch-ov-1');
 
-    expect(join.commands[0]).toEqual(['hSet', 'voice:channel:users:ch-ov-1', 'ov-1', expect.any(String)]);
-    expect(join.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-1')]);
-    expect(join.chain.exec).toHaveBeenCalledTimes(1);
+    const joins = scriptCalls(JOIN_SCRIPT);
+    expect(joins).toHaveLength(1);
+    expect(joins[0]).toEqual(joinScriptArgs({
+      nodeId: 'test-node-1', channelId: 'ch-ov-1', serverId: 's1', userId: 'ov-1', mayClaim: true,
+      row: JSON.stringify({ selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false, nodeId: 'test-node-1' }),
+    }));
+    expect(mockVoiceRedis.multi).not.toHaveBeenCalled();
     expect(joinedCalls(io)).toEqual([['voice:user_joined', expect.objectContaining({ channelId: 'ch-ov-1', occupancyVersion: V1 })]]);
     handlers.get('voice:leave')!();
     await settleDepartures();
@@ -3473,7 +3571,7 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     const second = createMockSocket('ov-2b', 'sock-ov-2b');
     handleVoiceEvents(io as any, first.socket as any);
     handleVoiceEvents(io as any, second.socket as any);
-    nextMultis(versionedMulti([V1]), versionedMulti([V2]));
+    queueScript(JOIN_SCRIPT, [1, V1], [1, V2]);
     await first.handlers.get('voice:join')!('ch-ov-2');
     vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'ov-2a', username: 'a', displayName: 'A', avatarUrl: null }] as any);
 
@@ -3494,12 +3592,13 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     const b = createMockSocket('ov-13b', 'sock-ov-13b');
     const c = createMockSocket('ov-13c', 'sock-ov-13c');
     for (const s of [a, b, c]) handleVoiceEvents(io as any, s.socket as any);
-    nextMultis(versionedMulti([V1]));
+    queueScript(JOIN_SCRIPT, [1, V1]);
     await a.handlers.get('voice:join')!('ch-ov-13');
     // B's join writes at V2 and waits on its user read; meanwhile C joins
     // (V3) and A leaves (V4), both written after B's join
     const V4 = V3 + 1;
-    nextMultis(versionedMulti([V2]), versionedMulti([V3]), versionedMulti([V4]));
+    queueScript(JOIN_SCRIPT, [1, V2], [1, V3]);
+    queueScript(LEAVE_SCRIPT, [1, V4]);
     let release!: (row: unknown) => void;
     vi.mocked(prisma.user.findUnique).mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }) as never);
     io._emit.mockClear();
@@ -3528,7 +3627,7 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     await settleDepartures();
   });
 
-  it('a join whose write fails sends its events without a version, and logs the failure by its message', async () => {
+  it('a join whose script fails is not kept: nothing of it is sent, the session leaves through the ordinary leave, and its socket is asked to join again', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const io = createMockIO();
     const first = createMockSocket('ov-3a', 'sock-ov-3a');
@@ -3536,68 +3635,99 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     handleVoiceEvents(io as any, first.socket as any);
     handleVoiceEvents(io as any, second.socket as any);
     await first.handlers.get('voice:join')!('ch-ov-3');
-    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'ov-3a', username: 'a', displayName: 'A', avatarUrl: null }] as any);
-    nextMultis(versionedMulti(new Error('connection lost')));
+    io._emit.mockClear();
+    // Redis refused the script (over its memory limit), or the connection
+    // dropped it in flight: its outcome is unknown
+    queueScript(JOIN_SCRIPT, new Error('OOM command not allowed'));
+    queueScript(LEAVE_SCRIPT, [1, V2]);
 
     await second.handlers.get('voice:join')!('ch-ov-3');
+    await settleDepartures();
 
-    const list = second.socket.emit.mock.calls.find((c: unknown[]) => c[0] === 'voice:channel_users');
-    expect(list?.[1]).toMatchObject({ channelId: 'ch-ov-3' });
-    expect(list?.[1]).not.toHaveProperty('occupancyVersion');
-    expect(joinedCalls(io).at(-1)?.[1]).not.toHaveProperty('occupancyVersion');
-    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'connection lost');
+    const sent = second.socket.emit.mock.calls.map((c: unknown[]) => c[0]);
+    expect(sent).not.toContain('voice:channel_users');
+    expect(sent).not.toContain('voice:transport_created');
+    expect(joinedCalls(io)).toEqual([]);
+    // The ordinary leave: its script removes a row that did land, and its departure goes out
+    expect(scriptCalls(LEAVE_SCRIPT).map((args) => args.arguments.slice(1, 3))).toEqual([['ov-3b', '0']]);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-3', userId: 'ov-3b', occupancyVersion: V2 });
+    expect(second.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(second.socket, 'ch-ov-3'));
+    expect(second.socket.data.voiceChannelId).toBeUndefined();
+    // The channel's other session is untouched
+    expect(first.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'OOM command not allowed');
     warn.mockRestore();
     first.handlers.get('voice:leave')!();
-    second.handlers.get('voice:leave')!();
     await settleDepartures();
   });
 
-  it('a leave runs the version script LAST in the MULTI that removes the occupant, and voice:user_left goes out once that write answered, with its version', async () => {
+  it('a join whose script fails AFTER its arrival went out without a version still ends its session and asks its socket to join again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-3c', 'sock-ov-3c');
+    handleVoiceEvents(io as any, socket as any);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let fail!: (err: Error) => void;
+    queueScript(JOIN_SCRIPT, new Promise((_resolve, reject) => { fail = reject; }));
+
+    const joining = handlers.get('voice:join')!('ch-ov-3c');
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    await joining;
+    expect(joinedCalls(io)).toHaveLength(1);
+    expect(joinedCalls(io)[0][1]).not.toHaveProperty('occupancyVersion');
+
+    fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(socket, 'ch-ov-3c'));
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-3c', userId: 'ov-3c' });
+    warn.mockRestore();
+  });
+
+  it('a leave runs ONE owner script, and voice:user_left goes out once that script answered, with its version', async () => {
     const io = createMockIO();
     const { socket, handlers } = createMockSocket('ov-4', 'sock-ov-4');
     handleVoiceEvents(io as any, socket as any);
     await handlers.get('voice:join')!('ch-ov-4');
     io._emit.mockClear();
-    let answer!: (replies: unknown[]) => void;
-    const leave = versionedMulti(new Promise<unknown[]>((resolve) => { answer = resolve; }));
-    nextMultis(leave);
+    let answer!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
 
     handlers.get('voice:leave')!();
     await settleDepartures();
     expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
 
-    answer([1, 1, 1, 1, 1, 1, 1, 1, V2]);
+    answer([1, V2]);
     await settleDepartures();
-    expect(leave.commands[0]).toEqual(['hDel', 'voice:channel:users:ch-ov-4', 'ov-4']);
-    expect(leave.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-4')]);
+    expect(scriptCalls(LEAVE_SCRIPT)).toEqual([leaveScriptArgs({ nodeId: 'test-node-1', channelId: 'ch-ov-4', userId: 'ov-4', channelEmpty: true })]);
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-4', userId: 'ov-4', occupancyVersion: V2 });
   });
 
-  it('the leave that empties a channel deletes its state, never its version key (an empty channel filling again goes on from it)', async () => {
+  it('the leave that empties a channel says so to its script, and nothing deletes the channel\'s version key', async () => {
     const io = createMockIO();
-    const { socket, handlers } = createMockSocket('ov-5', 'sock-ov-5');
-    handleVoiceEvents(io as any, socket as any);
-    await handlers.get('voice:join')!('ch-ov-5');
-    const leave = versionedMulti([V2]);
-    nextMultis(leave);
+    const a = createMockSocket('ov-5a', 'sock-ov-5a');
+    const b = createMockSocket('ov-5b', 'sock-ov-5b');
+    handleVoiceEvents(io as any, a.socket as any);
+    handleVoiceEvents(io as any, b.socket as any);
+    await a.handlers.get('voice:join')!('ch-ov-5');
+    await b.handlers.get('voice:join')!('ch-ov-5');
 
-    handlers.get('voice:leave')!();
+    a.handlers.get('voice:leave')!();
+    b.handlers.get('voice:leave')!();
     await settleDepartures();
 
-    const deleted = leave.commands.filter(([name]) => name === 'del').map(([, key]) => key);
-    expect(deleted).toEqual(expect.arrayContaining(['voice:channel:users:ch-ov-5', 'voice:channel:server:ch-ov-5', 'voice:channel:node:ch-ov-5', 'voice:screen:ch-ov-5']));
-    expect(deleted).not.toContain(occupancyVersionKey('ch-ov-5'));
+    expect(scriptCalls(LEAVE_SCRIPT).map((args) => args.arguments[2])).toEqual(['0', '1']);
     expect(mockVoiceRedis.del).not.toHaveBeenCalledWith(occupancyVersionKey('ch-ov-5'));
   });
 
-  it('a leave whose write does not answer goes out without a version once the bound has passed', async () => {
+  it('a leave whose script does not answer goes out without a version once the bound has passed', async () => {
     const io = createMockIO();
     const { socket, handlers } = createMockSocket('ov-6', 'sock-ov-6');
     handleVoiceEvents(io as any, socket as any);
     await handlers.get('voice:join')!('ch-ov-6');
     io._emit.mockClear();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    nextMultis(versionedMulti(new Promise<unknown[]>(() => { /* Redis away: never answers */ })));
+    queueScript(LEAVE_SCRIPT, new Promise(() => { /* Redis away: never answers */ }));
 
     handlers.get('voice:leave')!();
     await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS - 1);
@@ -3606,20 +3736,38 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-6', userId: 'ov-6' });
   });
 
-  it('a leave whose write fails goes out without a version, and the failure is logged by its message', async () => {
+  it('a leave whose script fails goes out without a version, and the failure is logged by its message', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const io = createMockIO();
     const { socket, handlers } = createMockSocket('ov-7', 'sock-ov-7');
     handleVoiceEvents(io as any, socket as any);
     await handlers.get('voice:join')!('ch-ov-7');
     io._emit.mockClear();
-    nextMultis(versionedMulti(new Error('EXECABORT')));
+    queueScript(LEAVE_SCRIPT, new Error('connection lost'));
 
     handlers.get('voice:leave')!();
     await settleDepartures();
 
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-7', userId: 'ov-7' });
-    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'EXECABORT');
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'connection lost');
+    warn.mockRestore();
+  });
+
+  it('a leave whose version was not written (a full Redis lets the leave through and refuses that write) goes out without a version, with one warning, and is no failed write', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ov-12', 'sock-ov-12');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-ov-12');
+    queueScript(LEAVE_SCRIPT, [1, 0]);
+
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-12', userId: 'ov-12' });
+    const line = '[Voice] Occupancy version not written for channel ch-ov-12; the write stands, without a version';
+    expect(warn.mock.calls.filter((c) => c[0] === line)).toEqual([[line]]);
+    expect(warn).not.toHaveBeenCalledWith('[Redis] Voice mirror failed:', expect.anything());
     warn.mockRestore();
   });
 
@@ -3629,10 +3777,11 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     const second = createMockSocket('ov-8', 'sock-ov-8b');
     handleVoiceEvents(io as any, first.socket as any);
     handleVoiceEvents(io as any, second.socket as any);
-    nextMultis(versionedMulti([V1]));
+    queueScript(JOIN_SCRIPT, [1, V1]);
     await first.handlers.get('voice:join')!('ch-ov-8');
     io._emit.mockClear();
-    nextMultis(versionedMulti([V2]), versionedMulti([V3]));
+    queueScript(LEAVE_SCRIPT, [1, V2]);
+    queueScript(JOIN_SCRIPT, [1, V3]);
 
     await second.handlers.get('voice:join')!('ch-ov-8');
 
@@ -3655,7 +3804,7 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     await deleted.handlers.get('voice:join')!('ch-ov-9b');
     await crashed.handlers.get('voice:join')!('ch-ov-9c');
     io._emit.mockClear();
-    nextMultis(versionedMulti([V1]), versionedMulti([V2]), versionedMulti([V3]));
+    queueScript(LEAVE_SCRIPT, [1, V1], [1, V2], [1, V3]);
 
     evictUserFromChannelVoice(io as any, 'ch-ov-9a', 'ov-9a');
     cleanupChannelVoice(io as any, 'ch-ov-9b');
@@ -3675,16 +3824,11 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     io._emit.mockClear();
     vi.mocked(redisSocketExists).mockResolvedValue(false);
     // The sweep also ends sessions earlier tests left behind: every leave of
-    // it gets a MULTI answering V1
-    const shared = mockVoiceRedis.multi();
-    mockVoiceRedis.multi.mockImplementation(() => versionedMulti([V1]).chain as never);
+    // it answers V1
+    mockVoiceRedis.eval.mockImplementation((script: string) => (script === LEAVE_SCRIPT ? Promise.resolve([1, V1]) : answerScript(script)));
 
-    try {
-      await reapOrphanedRemoteParticipants(io as any);
-      await settleDepartures();
-    } finally {
-      mockVoiceRedis.multi.mockImplementation(() => shared);
-    }
+    await reapOrphanedRemoteParticipants(io as any);
+    await settleDepartures();
 
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-11', userId: 'ov-11', occupancyVersion: V1 });
   });
@@ -3696,21 +3840,19 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-b1': '{}', 'u-b2': '{}' });
     // eslint-disable-next-line require-yield
     mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
-    const reap = versionedMulti([1, 1, 1, 1, 1, 1, 1, 1, V2]);
-    nextMultis(reap);
+    mockVoiceRedis.eval.mockResolvedValueOnce([1, V2, ['u-b1', '{}', 'u-b2', '{}']]);
     const io = createMockIO();
 
     await clearVoiceState(io as any);
 
-    expect(reap.commands.at(-1)).toEqual(['eval', OCCUPANCY_VERSION_SCRIPT, occupancyVersionScriptArgs('ch-ov-boot')]);
-    expect(reap.commands.filter(([name]) => name === 'del').map(([, key]) => key)).not.toContain(occupancyVersionKey('ch-ov-boot'));
+    expect(mockVoiceRedis.eval).toHaveBeenCalledWith(REAP_SCRIPT, reapScriptArgs('ch-ov-boot', 'test-node-1', null, ['u-b1', 'u-b2']));
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b1', occupancyVersion: V2 });
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-boot', userId: 'u-b2', occupancyVersion: V2 });
     mockVoiceRedis.get.mockResolvedValue(null);
     mockVoiceRedis.sMembers.mockResolvedValue([]);
   });
 
-  it('the boot cleanup: a reap whose version script alone failed announces its ghosts without a version, and the next channel is reaped', async () => {
+  it('the boot cleanup: a reap whose version was not written announces its ghosts without a version, and the next channel is reaped', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     mockVoiceRedis.sMembers.mockResolvedValueOnce(['ch-ov-boot-a', 'ch-ov-boot-b']).mockResolvedValue([]);
     mockVoiceRedis.get.mockImplementation((key: string) =>
@@ -3718,11 +3860,9 @@ describe('voiceHandler — occupancy versions (#195)', () => {
     mockVoiceRedis.hGetAll.mockResolvedValueOnce({ 'u-ba': '{}' }).mockResolvedValueOnce({ 'u-bb': '{}' });
     // eslint-disable-next-line require-yield
     mockVoiceRedis.scanIterator.mockImplementation(async function* () { /* no keys */ });
-    const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
-    nextMultis(
-      versionedMulti(new MultiErrorReply(replies, [replies.length - 1])),
-      versionedMulti([1, 1, 1, 1, 1, 1, 1, V2]),
-    );
+    mockVoiceRedis.eval
+      .mockResolvedValueOnce([1, 0, ['u-ba', '{}']])
+      .mockResolvedValueOnce([1, V2, ['u-bb', '{}']]);
     const io = createMockIO();
 
     try {
@@ -3736,27 +3876,7 @@ describe('voiceHandler — occupancy versions (#195)', () => {
       ['voice:user_left', { channelId: 'ch-ov-boot-a', userId: 'u-ba' }],
       ['voice:user_left', { channelId: 'ch-ov-boot-b', userId: 'u-bb', occupancyVersion: V2 }],
     ]);
-    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-ov-boot-a; the write stands, without a version:', 'Error');
-    warn.mockRestore();
-  });
-
-  it('a join and a leave whose version script alone failed go out without a version, and are not logged as failed writes', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const io = createMockIO();
-    const { socket, handlers } = createMockSocket('ov-12', 'sock-ov-12');
-    handleVoiceEvents(io as any, socket as any);
-    const refused = () => new MultiErrorReply([1, 'OK', 'OK', 'OK', 1, new SimpleError('OOM command not allowed')], [5]);
-    nextMultis(versionedMulti(refused()), versionedMulti(refused()));
-
-    await handlers.get('voice:join')!('ch-ov-12');
-    handlers.get('voice:leave')!();
-    await settleDepartures();
-
-    expect(joinedCalls(io).at(-1)?.[1]).not.toHaveProperty('occupancyVersion');
-    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-ov-12', userId: 'ov-12' });
-    const line = '[Voice] Occupancy version script failed for channel ch-ov-12; the write stands, without a version:';
-    expect(warn.mock.calls.filter((c) => c[0] === line)).toEqual([[line, 'Error'], [line, 'Error']]);
-    expect(warn).not.toHaveBeenCalledWith('[Redis] Voice mirror failed:', expect.anything());
+    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version not written for channel ch-ov-boot-a; the write stands, without a version');
     warn.mockRestore();
   });
 
@@ -3772,6 +3892,364 @@ describe('voiceHandler — occupancy versions (#195)', () => {
 
     expect(mockVoiceRedis.del).toHaveBeenCalledWith('voice:channel:users:ch-ov-10');
     expect(mockVoiceRedis.del).not.toHaveBeenCalledWith(occupancyVersionKey('ch-ov-10'));
+  });
+});
+
+// ─── The owner fence ────────────────────────────────────────────────────────
+// Every owner write is a script that writes only while the owner key names
+// this node. A refusal that proves the channel is another node's now (or was
+// reaped from under this node) ends this node's sessions of it, writing
+// nothing to Redis and sending nothing to the channel's room; each socket is
+// asked to join again. What the scripts do on a real Redis is pinned by
+// utils/voiceMirror.test.ts and exercised by scripts/test-multi-node.ts.
+
+/** Every Redis command a test can see on the mocked client. */
+function redisCommandCount(): number {
+  const direct = ['eval', 'hSet', 'set', 'del', 'sRem', 'get', 'mGet', 'hGetAll', 'sMembers', 'exists', 'multi'] as const;
+  return direct.reduce((n, name) => n + (mockVoiceRedis[name] as ReturnType<typeof vi.fn>).mock.calls.length, 0);
+}
+
+describe('voiceHandler — the owner fence', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  /** Two local sockets and one relayed participant (a shim) in one channel. */
+  async function channelOfThree(channelId: string) {
+    const io = createMockIO();
+    const a = createMockSocket(`${channelId}-a`, `sock-${channelId}-a`);
+    const b = createMockSocket(`${channelId}-b`, `sock-${channelId}-b`);
+    for (const s of [a, b]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    const shim = { id: `shim-${channelId}`, data: { userId: `${channelId}-r` } as { userId: string; voiceChannelId?: string }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await a.handlers.get('voice:join')!(channelId);
+    await b.handlers.get('voice:join')!(channelId);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', [channelId, null], vi.fn());
+    await settleDepartures();
+    return { io, a, b, shim };
+  }
+
+  it('only the channel\'s first join since its local state was made may claim an absent owner key; after the channel empties, the next first join may again', async () => {
+    const { a, b, shim, io } = await channelOfThree('ch-fz-1');
+    expect(scriptCalls(JOIN_SCRIPT).map((args) => args.arguments[1])).toEqual(['1', '0', '0']);
+
+    a.handlers.get('voice:leave')!();
+    b.handlers.get('voice:leave')!();
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
+    await settleDepartures();
+    await a.handlers.get('voice:join')!('ch-fz-1');
+    expect(scriptCalls(JOIN_SCRIPT).map((args) => args.arguments[1])).toEqual(['1', '0', '0', '1']);
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('every owner write names this node and declares the owner key first', async () => {
+    const { a, io, shim } = await channelOfThree('ch-fz-2');
+    a.handlers.get('voice:mute')!(true);
+    a.handlers.get('voice:screen_share:start')!(vi.fn());
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+
+    for (const script of [JOIN_SCRIPT, STATE_SCRIPT, SCREEN_SCRIPT, LEAVE_SCRIPT]) {
+      const calls = scriptCalls(script);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const args of calls) {
+        expect(args.keys[0]).toBe('voice:channel:node:ch-fz-2');
+        expect(args.arguments[0]).toBe('test-node-1');
+      }
+    }
+    expect(scriptCalls(STATE_SCRIPT)[0]).toEqual(stateScriptArgs({
+      nodeId: 'test-node-1', channelId: 'ch-fz-2', userId: 'ch-fz-2-a',
+      row: JSON.stringify({ selfMute: true, selfDeaf: false, serverMuted: false, serverDeafened: false, nodeId: 'test-node-1' }),
+    }));
+    // No other write of the mirror on these paths
+    expect(mockVoiceRedis.hSet).not.toHaveBeenCalled();
+    expect(mockVoiceRedis.set).not.toHaveBeenCalled();
+    expect(mockVoiceRedis.multi).not.toHaveBeenCalled();
+    cleanupChannelVoice(io as any, 'ch-fz-2');
+    void shim;
+    await settleDepartures();
+  });
+
+  describe('a late write of each kind after a takeover changes nothing and ends the channel here', () => {
+    it.each([
+      ['a state update', 'mute'],
+      ['a screen claim', 'screen'],
+      ['a leave', 'leave'],
+    ])('%s refused for another owner: every session of the channel ends here, with no Redis write, no departure and nothing to the channel room but this node\'s replay; each socket is asked to join again', async (_what, kind) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const channelId = `ch-fz-late-${kind}`;
+      const { io, a, b, shim } = await channelOfThree(channelId);
+      const { releaseRouter } = await import('../../mediasoup/mediasoupManager');
+      vi.mocked(releaseRouter).mockClear();
+      const script = kind === 'mute' ? STATE_SCRIPT : kind === 'screen' ? SCREEN_SCRIPT : LEAVE_SCRIPT;
+      let answer!: (reply: unknown) => void;
+      queueScript(script, new Promise((resolve) => { answer = resolve; }));
+
+      if (kind === 'mute') a.handlers.get('voice:mute')!(true);
+      else if (kind === 'screen') a.handlers.get('voice:screen_share:start')!(vi.fn());
+      else a.handlers.get('voice:leave')!();
+      await settleDepartures();
+      const commandsBefore = redisCommandCount();
+      io.to.mockClear();
+      io.in.mockClear();
+      io._socketsLeave.mockClear();
+      io._emit.mockClear();
+
+      const replayRead = versionedMulti([{}, null]);
+      nextMultis(replayRead);
+      answer([0, 'node-B']);
+      await settleDepartures();
+
+      // No Redis write: the one command is the replay's read (a MULTI of
+      // reads). No emit to the channel room on every node, no departure
+      expect(redisCommandCount()).toBe(commandsBefore + 1);
+      expect(replayRead.commands.map(([name]) => name)).toEqual(['hGetAll', 'get']);
+      expect(io.local.to).toHaveBeenCalledWith(`channel:${channelId}`);
+      expect(io.to).not.toHaveBeenCalledWith(`channel:${channelId}`);
+      expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+      // Local sockets: out of the voice room, channel cleared, asked to rejoin
+      const stillIn = kind === 'leave' ? [b] : [a, b];
+      for (const s of stillIn) {
+        expect(s.socket.leave).toHaveBeenCalledWith(`voice:${channelId}`);
+        expect(s.socket.data.voiceChannelId).toBeUndefined();
+        expect(s.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(s.socket, channelId));
+      }
+      if (kind === 'leave') expect(a.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+      // The relayed participant: through the adapter, to its home node
+      expect(io.in).toHaveBeenCalledWith(shim.id);
+      expect(io._socketsLeave).toHaveBeenCalledWith(`voice:${channelId}`);
+      expect(io.to).toHaveBeenCalledWith(shim.id);
+      expect(io._emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(shim, channelId));
+      expect(mockRelay.dropShim).toHaveBeenCalledWith(shim.id);
+      expect(releaseRouter).toHaveBeenCalledWith(channelId);
+      expect(getVoiceDiagnostics().some((d) => d.channelId === channelId)).toBe(false);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`[Voice] Channel ${channelId} is no longer this node's (owner: node-B)`));
+      warn.mockRestore();
+    });
+
+    it('a join refused for another owner sends nothing of the join, and every session of the channel here (the joiner too) is asked to join again', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { io, a, b } = await channelOfThree('ch-fz-late-join');
+      const c = createMockSocket('ch-fz-late-join-c', 'sock-ch-fz-late-join-c');
+      io.sockets.sockets.set(c.socket.id, c.socket);
+      handleVoiceEvents(io as any, c.socket as any);
+      io._emit.mockClear();
+      queueScript(JOIN_SCRIPT, [0, 'node-B']);
+
+      await c.handlers.get('voice:join')!('ch-fz-late-join');
+      await settleDepartures();
+
+      const sent = c.socket.emit.mock.calls.map((call: unknown[]) => call[0]);
+      expect(sent).not.toContain('voice:channel_users');
+      expect(sent).not.toContain('voice:transport_created');
+      expect(joinedCalls(io)).toEqual([]);
+      for (const s of [a, b]) expect(s.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(s.socket, 'ch-fz-late-join'));
+      // The refused joiner was never sent its transports: its id is the send
+      // transport its join made (after A's, B's and the shim's pairs)
+      const created = await getCreatedTransports();
+      expect(created).toHaveLength(8);
+      expect(c.socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-fz-late-join', transportId: (created[6] as { id: string }).id });
+      expect(scriptCalls(LEAVE_SCRIPT)).toEqual([]);
+      warn.mockRestore();
+    });
+  });
+
+  it('a refusal with no owner ends the channel only when it was mirrored when the write was issued', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('fz-3', 'sock-fz-3');
+    io.sockets.sockets.set(socket.id, socket);
+    handleVoiceEvents(io as any, socket as any);
+    // The join waits on its persisted-mute read: its session is in the map,
+    // its script not issued yet, so the channel is not mirrored
+    let release!: (value: string | null) => void;
+    mockVoiceRedis.get.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const joining = handlers.get('voice:join')!('ch-fz-3');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    queueScript(STATE_SCRIPT, [0, ''], [0, '']);
+    handlers.get('voice:mute')!(true);
+    await settleDepartures();
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+
+    release(null);
+    await joining;
+    expect(joinedCalls(io)).toHaveLength(1);
+    // Mirrored now: the same refusal proves the loss
+    handlers.get('voice:mute')!(false);
+    await settleDepartures();
+    expect(socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(socket, 'ch-fz-3'));
+    warn.mockRestore();
+  });
+
+  it('a refused write\'s answer never ends a local state of the channel made after the write was issued', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const first = createMockSocket('fz-4a', 'sock-fz-4a');
+    const second = createMockSocket('fz-4b', 'sock-fz-4b');
+    for (const s of [first, second]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    await first.handlers.get('voice:join')!('ch-fz-4');
+    let answer!: (reply: unknown) => void;
+    queueScript(STATE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+    first.handlers.get('voice:mute')!(true);
+    // The channel empties and fills again before the answer lands
+    first.handlers.get('voice:leave')!();
+    await second.handlers.get('voice:join')!('ch-fz-4');
+
+    answer([0, 'node-B']);
+    await settleDepartures();
+
+    expect(second.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(second.socket.data.voiceChannelId).toBe('ch-fz-4');
+    warn.mockRestore();
+    second.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a leave that empties the channel deletes the owner key while a join of the same channel is pending here: that join may claim, and nobody is asked to join again', async () => {
+    const io = createMockIO();
+    const a = createMockSocket('fz-5a', 'sock-fz-5a');
+    const b = createMockSocket('fz-5b', 'sock-fz-5b');
+    for (const s of [a, b]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    await a.handlers.get('voice:join')!('ch-fz-5');
+    // B's join waits on its transports: not in the channel's map yet
+    let releaseTransport!: () => void;
+    const { createWebRtcTransport: create } = await import('../../mediasoup/mediasoupManager');
+    const real = vi.mocked(create).getMockImplementation()!;
+    vi.mocked(create).mockImplementationOnce((router) => new Promise((resolve) => { releaseTransport = () => resolve(real(router) as never); }) as never);
+    const bJoin = b.handlers.get('voice:join')!('ch-fz-5');
+    await vi.waitFor(() => expect(releaseTransport).toBeDefined());
+
+    a.handlers.get('voice:leave')!();
+    releaseTransport();
+    await bJoin;
+    await settleDepartures();
+
+    // The leave said the channel is empty (its script deletes the owner key),
+    // and B's join, issued after it, may claim the key back
+    expect(scriptCalls(LEAVE_SCRIPT).map((args) => args.arguments[2])).toEqual(['1']);
+    expect(scriptCalls(JOIN_SCRIPT).map((args) => args.arguments[1])).toEqual(['1', '1']);
+    for (const s of [a, b]) expect(s.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(joinedCalls(io).map((call) => (call[1] as { user: { id: string } }).user.id)).toHaveLength(2);
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a claim this node wins while it holds mirrored sessions of the channel ends them first: the joining socket is asked nothing, the same user\'s other socket is told its session moved, the others are asked to join again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, a, b, shim } = await channelOfThree('ch-fz-6');
+    // The same user as A, on another device
+    const a2 = createMockSocket('ch-fz-6-a', 'sock-ch-fz-6-a2');
+    io.sockets.sockets.set(a2.socket.id, a2.socket);
+    handleVoiceEvents(io as any, a2.socket as any);
+    let priorAnswer: unknown = 'not asked';
+    mockRelay.resolveOrClaimChannelOwner.mockImplementationOnce(async (_io: unknown, _ch: string, _holds: unknown, prior?: () => (() => void) | undefined) => {
+      const end = prior?.();
+      priorAnswer = typeof end;
+      end?.(); // the claim won
+      return 'test-node-1';
+    });
+    const commandsBefore = redisCommandCount();
+    io._emit.mockClear();
+
+    await a2.handlers.get('voice:join')!('ch-fz-6');
+    await settleDepartures();
+
+    expect(priorAnswer).toBe('function');
+    expect(a.socket.emit).toHaveBeenCalledWith('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId: 'ch-fz-6' });
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(b.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(b.socket, 'ch-fz-6'));
+    expect(io._emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(shim, 'ch-fz-6')); // the shim, through the adapter
+    expect(a2.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    // The old sessions' departures were announced by the reap: none again
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    // The join goes on as the channel's only session here, and may claim
+    const joins = scriptCalls(JOIN_SCRIPT);
+    expect(joins.at(-1)!.arguments.slice(1, 3)).toEqual(['1', 'ch-fz-6-a']);
+    // The two persisted-mute reads, the join script and the replay's one
+    // read (a MULTI): no write for the ended sessions
+    expect(redisCommandCount() - commandsBefore).toBe(4);
+    expect(mockVoiceRedis.eval.mock.calls.filter((call: unknown[]) => call[0] !== JOIN_SCRIPT)).toEqual([]);
+    expect(joinedCalls(io)).toHaveLength(1);
+    void shim;
+    a2.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  it('a claim won by a socket that itself held one of the reaped sessions (its client joining again) ends that session without asking it to join again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, a, b } = await channelOfThree('ch-fz-6b');
+    mockRelay.resolveOrClaimChannelOwner.mockImplementationOnce(async (_io: unknown, _ch: string, _holds: unknown, prior?: () => (() => void) | undefined) => {
+      prior?.()?.();
+      return 'test-node-1';
+    });
+    io._emit.mockClear();
+
+    await a.handlers.get('voice:join')!('ch-fz-6b');
+    await settleDepartures();
+
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:error', expect.anything());
+    expect(b.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(b.socket, 'ch-fz-6b'));
+    expect(a.socket.data.voiceChannelId).toBe('ch-fz-6b');
+    expect(joinedCalls(io)).toHaveLength(1);
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    a.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  it('a claim of a channel this node holds no mirrored session of ends nothing', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('fz-7', 'sock-fz-7');
+    handleVoiceEvents(io as any, socket as any);
+    let priorAnswer: unknown = 'not asked';
+    mockRelay.resolveOrClaimChannelOwner.mockImplementationOnce(async (_io: unknown, _ch: string, _holds: unknown, prior?: () => (() => void) | undefined) => {
+      priorAnswer = prior?.();
+      return 'test-node-1';
+    });
+
+    await handlers.get('voice:join')!('ch-fz-7');
+
+    expect(priorAnswer).toBeUndefined();
+    expect(joinedCalls(io)).toHaveLength(1);
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('ending a lost channel is idempotent, and leaves another channel of the node alone', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, a } = await channelOfThree('ch-fz-8');
+    const other = createMockSocket('fz-8-other', 'sock-fz-8-other');
+    io.sockets.sockets.set(other.socket.id, other.socket);
+    handleVoiceEvents(io as any, other.socket as any);
+    await other.handlers.get('voice:join')!('ch-fz-8-other');
+    queueScript(STATE_SCRIPT, [0, 'node-B'], [0, 'node-B']);
+
+    a.handlers.get('voice:mute')!(true);
+    a.handlers.get('voice:deaf')!(true);
+    await settleDepartures();
+
+    const rejoins = a.socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:rejoin');
+    expect(rejoins).toHaveLength(1);
+    expect(other.socket.data.voiceChannelId).toBe('ch-fz-8-other');
+    expect(other.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    warn.mockRestore();
+    other.handlers.get('voice:leave')!();
+    await settleDepartures();
   });
 });
 
@@ -3847,5 +4325,945 @@ describe('voiceHandler — a snapshot reads occupants and versions together (#19
     expect(lists[0]).toMatchObject({ channelId: 'vc-1', source: 'connect', occupancyVersion: V2 });
     expect(lists[1]).toMatchObject({ channelId: 'vc-2', source: 'connect' });
     expect(lists[1]).not.toHaveProperty('occupancyVersion');
+  });
+});
+
+// ─── The channel ownership check ────────────────────────────────────────────
+
+describe('voiceHandler — checkChannelOwnership', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  /** Joins one local socket to each channel; answers the sockets. */
+  async function joinEach(io: ReturnType<typeof createMockIO>, prefix: string, channelIds: string[]) {
+    const sockets = [];
+    for (const channelId of channelIds) {
+      const s = createMockSocket(`${prefix}-${channelId}`, `sock-${prefix}-${channelId}`);
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+      await s.handlers.get('voice:join')!(channelId);
+      sockets.push(s);
+    }
+    await settleDepartures();
+    return sockets;
+  }
+
+  /** The owner keys one MGET call read. */
+  const mgetKeys = (call: number) => mockVoiceRedis.mGet.mock.calls[call][0] as string[];
+
+  it('reads every served channel\'s owner key in ONE MGET; a key naming this node changes nothing', async () => {
+    const io = createMockIO();
+    const sockets = await joinEach(io, 'oc1', ['ch-oc1-a', 'ch-oc1-b', 'ch-oc1-c']);
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map(() => 'test-node-1'));
+    const commandsBefore = mockVoiceRedis.eval.mock.calls.length + mockVoiceRedis.get.mock.calls.length;
+
+    await checkChannelOwnership(io as any);
+
+    expect(mockVoiceRedis.mGet).toHaveBeenCalledTimes(1);
+    expect(mgetKeys(0)).toEqual(expect.arrayContaining(['voice:channel:node:ch-oc1-a', 'voice:channel:node:ch-oc1-b', 'voice:channel:node:ch-oc1-c']));
+    expect(mockVoiceRedis.eval.mock.calls.length + mockVoiceRedis.get.mock.calls.length).toBe(commandsBefore);
+    for (const s of sockets) {
+      expect(s.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+      expect(s.socket.data.voiceChannelId).toBeDefined();
+    }
+    for (const s of sockets) s.handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('a key naming another node, or none for a mirrored channel, ends that channel here with no Redis write and nothing to its room on every node', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const [taken, reaped, kept] = await joinEach(io, 'oc2', ['ch-oc2-taken', 'ch-oc2-reaped', 'ch-oc2-kept']);
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map((key) =>
+      key.endsWith('ch-oc2-taken') ? 'node-B' : key.endsWith('ch-oc2-reaped') ? null : 'test-node-1'));
+    const evalsBefore = mockVoiceRedis.eval.mock.calls.length;
+    io.to.mockClear();
+
+    await checkChannelOwnership(io as any);
+
+    expect(taken.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(taken.socket, 'ch-oc2-taken'));
+    expect(reaped.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(reaped.socket, 'ch-oc2-reaped'));
+    expect(kept.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(mockVoiceRedis.eval.mock.calls.length).toBe(evalsBefore);
+    expect(io.to).not.toHaveBeenCalledWith('channel:ch-oc2-taken');
+    expect(io.to).not.toHaveBeenCalledWith('channel:ch-oc2-reaped');
+    kept.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  it('a key naming none for a channel whose join is still to write it is no loss', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('oc3', 'sock-oc3');
+    io.sockets.sockets.set(socket.id, socket);
+    handleVoiceEvents(io as any, socket as any);
+    // The join waits on its persisted-mute read: in the channel's map, not mirrored
+    let release!: (value: string | null) => void;
+    mockVoiceRedis.get.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const joining = handlers.get('voice:join')!('ch-oc3');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map((key) => (key.endsWith(':ch-oc3') ? null : 'test-node-1')));
+
+    await checkChannelOwnership(io as any);
+
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    release(null);
+    await joining;
+    expect(socket.emit).toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    handlers.get('voice:leave')!();
+    await settleDepartures();
+  });
+
+  it('never runs twice at once, and a failed read is logged by its message and skipped', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const [s] = await joinEach(io, 'oc4', ['ch-oc4']);
+    let answer!: () => void;
+    mockVoiceRedis.mGet.mockImplementationOnce((keys: string[]) => new Promise((resolve) => { answer = () => resolve(keys.map(() => 'test-node-1')); }));
+
+    const first = checkChannelOwnership(io as any);
+    await checkChannelOwnership(io as any);
+    expect(mockVoiceRedis.mGet).toHaveBeenCalledTimes(1);
+    answer();
+    await first;
+
+    mockVoiceRedis.mGet.mockRejectedValueOnce(new Error('connection lost'));
+    await checkChannelOwnership(io as any);
+    expect(warn).toHaveBeenCalledWith('[Voice] Channel ownership check failed (skipped until the next one):', 'connection lost');
+    expect(s.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map(() => 'test-node-1'));
+    await checkChannelOwnership(io as any);
+    expect(mockVoiceRedis.mGet).toHaveBeenCalledTimes(3);
+    s.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  it('an answer never ends a local state of the channel made after the read was issued', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const [a] = await joinEach(io, 'oc5a', ['ch-oc5']);
+    let answer!: () => void;
+    mockVoiceRedis.mGet.mockImplementationOnce((keys: string[]) => new Promise((resolve) => { answer = () => resolve(keys.map((key) => (key.endsWith(':ch-oc5') ? 'node-B' : 'test-node-1'))); }));
+    const check = checkChannelOwnership(io as any);
+    a.handlers.get('voice:leave')!();
+    const [b] = await joinEach(io, 'oc5b', ['ch-oc5']);
+
+    answer();
+    await check;
+
+    expect(b.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(b.socket.data.voiceChannelId).toBe('ch-oc5');
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  it('reads nothing while this node serves no voice channel', async () => {
+    vi.resetModules();
+    const fresh = await import('../../websocket/voiceHandler');
+    await fresh.checkChannelOwnership(createMockIO() as any);
+    expect(mockVoiceRedis.mGet).not.toHaveBeenCalled();
+  });
+});
+
+// ─── The unversioned fallback, gated on the heartbeat ───────────────────────
+// An occupancy event goes out without a version only while no peer can have
+// seen this node dead; otherwise it waits for its write.
+
+describe('voiceHandler — occupancy events while no peer can be sure this node is alive', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+  afterEach(() => {
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    vi.useRealTimers();
+  });
+
+  /** A local socket joined to `channelId` while the heartbeat is fresh. */
+  async function joined(io: ReturnType<typeof createMockIO>, userId: string, channelId: string) {
+    const s = createMockSocket(userId, `sock-${userId}`);
+    io.sockets.sockets.set(s.socket.id, s.socket);
+    handleVoiceEvents(io as any, s.socket as any);
+    await s.handlers.get('voice:join')!(channelId);
+    return s;
+  }
+
+  it('a departure whose write has not answered at the bound waits for it, and goes out with its version', async () => {
+    const io = createMockIO();
+    const s = await joined(io, 'gate-1', 'ch-gate-1');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    s.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 30);
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+
+    answer([1, V2]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-gate-1', userId: 'gate-1', occupancyVersion: V2 });
+  });
+
+  it('the same departure goes out without a version at the bound while the heartbeat is fresh (as before)', async () => {
+    const io = createMockIO();
+    const s = await joined(io, 'gate-2', 'ch-gate-2');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    queueScript(LEAVE_SCRIPT, new Promise(() => { /* never answers */ }));
+
+    s.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-gate-2', userId: 'gate-2' });
+  });
+
+  it('a departure whose write the fence refuses while it waits is never sent, and the channel\'s other sessions end here', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = await joined(io, 'gate-3a', 'ch-gate-3');
+    const b = await joined(io, 'gate-3b', 'ch-gate-3');
+    io._emit.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    a.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 5);
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    expect(b.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(b.socket, 'ch-gate-3'));
+    warn.mockRestore();
+  });
+
+  // A failed write's outcome is unknown: its departure goes out without a
+  // version whatever the read says; the read decides only whether the
+  // channel's other sessions here end
+  it.each([
+    ['names this node: the departure goes out without a version', 'test-node-1', true, false],
+    ['names another node: the departure goes out without a version, and the channel\'s other sessions end here', 'node-B', true, true],
+    // The leave does not empty the channel: its script never deletes the key
+    ['names none: the departure goes out without a version, and the channel\'s other sessions end here', null, true, true],
+  ])('a departure whose write failed reads the owner key once; the key %s', async (_what, owner, sent, ended) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = await joined(io, `gate-4a-${owner}`, `ch-gate-4-${owner}`);
+    const b = await joined(io, `gate-4b-${owner}`, `ch-gate-4-${owner}`);
+    io._emit.mockClear();
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    queueScript(LEAVE_SCRIPT, new Error('connection lost'));
+    mockVoiceRedis.get.mockClear();
+    mockVoiceRedis.get.mockImplementation((key: string) => Promise.resolve(key === `voice:channel:node:ch-gate-4-${owner}` ? owner : null));
+
+    try {
+      a.handlers.get('voice:leave')!();
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(mockVoiceRedis.get.mock.calls.filter((c: unknown[]) => c[0] === `voice:channel:node:ch-gate-4-${owner}`)).toHaveLength(1);
+    const departures = io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left');
+    expect(departures).toEqual(sent ? [['voice:user_left', { channelId: `ch-gate-4-${owner}`, userId: `gate-4a-${owner}` }]] : []);
+    expect(b.socket.emit.mock.calls.some((c: unknown[]) => c[0] === 'voice:rejoin')).toBe(ended);
+    if (!ended) {
+      b.handlers.get('voice:leave')!();
+      await settleDepartures();
+    }
+    warn.mockRestore();
+  });
+
+  it('a departure whose write failed and whose owner key cannot be read either goes out without a version, and ends nothing else', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = await joined(io, 'gate-7a', 'ch-gate-7');
+    const b = await joined(io, 'gate-7b', 'ch-gate-7');
+    io._emit.mockClear();
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    queueScript(LEAVE_SCRIPT, new Error('connection lost'));
+    mockVoiceRedis.get.mockImplementation((key: string) => (key === 'voice:channel:node:ch-gate-7' ? Promise.reject(new Error('connection lost')) : Promise.resolve(null)));
+
+    try {
+      a.handlers.get('voice:leave')!();
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left')).toEqual([['voice:user_left', { channelId: 'ch-gate-7', userId: 'gate-7a' }]]);
+    expect(b.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    b.handlers.get('voice:leave')!();
+    await settleDepartures();
+    warn.mockRestore();
+  });
+
+  // The sole occupant leaves; the leave lands, but its reply is lost (the
+  // connection reset), while the heartbeat cannot be proved fresh. An absent
+  // key is that leave's own delete or a peer's reap: nobody is in the channel
+  // in Redis either way
+  it.each([
+    ['absent: its departure goes out without a version', null, true],
+    ['names another node: its departure goes out without a version, and nothing is left here to end', 'node-B', true],
+  ])('the leave that empties the channel, whose write failed: the owner key read after it is %s', async (_what, owner, sent) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const channelId = `ch-gate-6-${owner}`;
+    const a = await joined(io, `gate-6-${owner}`, channelId);
+    io._emit.mockClear();
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    queueScript(LEAVE_SCRIPT, new Error('connection reset'));
+    mockVoiceRedis.get.mockClear();
+    mockVoiceRedis.get.mockImplementation((key: string) => Promise.resolve(key === `voice:channel:node:${channelId}` ? owner : null));
+
+    try {
+      a.handlers.get('voice:leave')!();
+      await settleDepartures();
+    } finally {
+      mockVoiceRedis.get.mockResolvedValue(null);
+    }
+
+    expect(scriptCalls(LEAVE_SCRIPT).at(-1)!.arguments[2]).toBe('1'); // it emptied the channel
+    expect(mockVoiceRedis.get.mock.calls.filter((c: unknown[]) => c[0] === `voice:channel:node:${channelId}`)).toHaveLength(1);
+    const departures = io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left');
+    expect(departures).toEqual(sent ? [['voice:user_left', { channelId, userId: `gate-6-${owner}` }]] : []);
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:rejoin', expect.anything());
+    expect(warn).toHaveBeenCalledWith('[Redis] Voice mirror failed:', 'connection reset');
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining(`[Voice] Channel ${channelId} is no longer this node's`));
+    warn.mockRestore();
+  });
+
+  it('a join whose write has not answered at the bound waits for it: its list, arrival and transports go out once it is written, with its version', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('gate-5', 'sock-gate-5');
+    handleVoiceEvents(io as any, socket as any);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false);
+    let answer!: (reply: unknown) => void;
+    queueScript(JOIN_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+
+    const joining = handlers.get('voice:join')!('ch-gate-5');
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS * 10);
+    expect(joinedCalls(io)).toEqual([]);
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:transport_created', expect.anything());
+
+    answer([1, V3]);
+    await joining;
+    expect(joinedCalls(io)).toEqual([['voice:user_joined', expect.objectContaining({ channelId: 'ch-gate-5', occupancyVersion: V3 })]]);
+    expect(socket.emit).toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+});
+
+// ─── Ending a lost channel never stops halfway ──────────────────────────────
+
+describe('voiceHandler — a lost channel is ended whatever one step does', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  it('a session whose transport refuses to close is logged by its message; every other session still ends and is asked to join again, and the Router is released', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { createWebRtcTransport: create, releaseRouter } = await import('../../mediasoup/mediasoupManager');
+    const real = vi.mocked(create).getMockImplementation()!;
+    // The first joiner's send transport throws when closed
+    vi.mocked(create).mockImplementationOnce(async (router) => {
+      const transport = await (real(router) as Promise<Record<string, unknown>>);
+      transport.close = vi.fn(() => { throw new Error('transport busy'); });
+      return transport as never;
+    });
+    const a = createMockSocket('st-a', 'sock-st-a');
+    const b = createMockSocket('st-b', 'sock-st-b');
+    for (const s of [a, b]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+      await s.handlers.get('voice:join')!('ch-st');
+    }
+    vi.mocked(releaseRouter).mockClear();
+    queueScript(STATE_SCRIPT, [0, 'node-B']);
+
+    b.handlers.get('voice:mute')!(true);
+    await settleDepartures();
+
+    expect(warn).toHaveBeenCalledWith('[Voice] Ending lost channel ch-st: closing the media of st-a failed:', 'transport busy');
+    for (const s of [a, b]) {
+      expect(s.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(s.socket, 'ch-st'));
+      expect(s.socket.data.voiceChannelId).toBeUndefined();
+    }
+    expect(releaseRouter).toHaveBeenCalledWith('ch-st');
+    warn.mockRestore();
+  });
+
+  it('a handler of an owner write\'s answer that throws is logged, never left unhandled', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('st-c', 'sock-st-c');
+    handleVoiceEvents(io as any, socket as any);
+    socket.emit.mockImplementation((event: string) => {
+      if (event === 'voice:rejoin') throw new Error('socket closed');
+    });
+    queueScript(JOIN_SCRIPT, new Error('connection lost'));
+
+    try {
+      await handlers.get('voice:join')!('ch-st-c');
+      await settleDepartures();
+      await settleDepartures();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+
+    expect(warn).toHaveBeenCalledWith('[Voice] Handling a voice mirror answer failed:', 'socket closed');
+    expect(unhandled).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('a channel left with no session (a join that failed at its Router) is not read by the ownership check', async () => {
+    vi.resetModules();
+    const fresh = await import('../../websocket/voiceHandler');
+    const media = await import('../../mediasoup/mediasoupManager');
+    vi.mocked(media.getOrCreateRouter).mockRejectedValueOnce(new Error('no worker'));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('st-d', 'sock-st-d');
+    fresh.handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-st-d');
+    expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'Voice server unavailable. Please try again later.' });
+
+    await fresh.checkChannelOwnership(io as any);
+    expect(mockVoiceRedis.mGet).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+});
+
+// ─── A lost channel is replayed to this node's own viewers ──────────────────
+// The reap's departures went out through Redis while this node's subscriber
+// could be down, and ending the sessions announces no departure a reap could
+// see: once they have ended, the node reads the channel's occupancy once and
+// sends it to its own sockets of the channel room, as a snapshot.
+
+describe('voiceHandler — a lost channel is replayed to this node\'s viewers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  /** Two local sockets in `channelId`; `lose()` has the second one's state
+   *  write refused for another owner (the mute's own state event, sent at
+   *  once, is cleared from the room's mocks before the refusal lands). */
+  async function channelOfTwo(channelId: string) {
+    const io = createMockIO();
+    const a = createMockSocket(`${channelId}-a`, `sock-${channelId}-a`);
+    const b = createMockSocket(`${channelId}-b`, `sock-${channelId}-b`);
+    for (const s of [a, b]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+      await s.handlers.get('voice:join')!(channelId);
+    }
+    await settleDepartures();
+    const lose = async () => {
+      let answer!: (reply: unknown) => void;
+      queueScript(STATE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+      b.handlers.get('voice:mute')!(true);
+      await settleDepartures();
+      io.to.mockClear();
+      io._emit.mockClear();
+      answer([0, 'node-B']);
+      await settleDepartures();
+    };
+    return { io, a, b, lose };
+  }
+
+  it('reads the channel\'s occupants and version in ONE MULTI and sends them to this node\'s sockets of the channel room only, as a snapshot with the version read; nothing is written', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, a, b, lose } = await channelOfTwo('ch-rp-1');
+    const read = versionedMulti([
+      { 'u-new': JSON.stringify({ selfMute: true, selfDeaf: false, serverMuted: false, serverDeafened: false, nodeId: 'node-B' }) },
+      String(V2),
+    ]);
+    nextMultis(read);
+    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([{ id: 'u-new', username: 'n', displayName: 'N', avatarUrl: null }] as any);
+    const writes = () => ['hSet', 'set', 'del', 'sRem'].reduce((n, name) => n + (mockVoiceRedis[name as 'hSet'] as ReturnType<typeof vi.fn>).mock.calls.length, 0);
+    const writesBefore = writes();
+    const evalsBefore = mockVoiceRedis.eval.mock.calls.length;
+
+    await lose();
+
+    // The sessions ended (each asked to join again) before the replay
+    for (const s of [a, b]) expect(s.socket.data.voiceChannelId).toBeUndefined();
+    expect(read.commands).toEqual([
+      ['hGetAll', 'voice:channel:users:ch-rp-1'],
+      ['get', occupancyVersionKey('ch-rp-1')],
+    ]);
+    expect(io.local.to.mock.calls).toEqual([['channel:ch-rp-1']]);
+    expect(io._localEmit.mock.calls).toEqual([['voice:channel_users', {
+      channelId: 'ch-rp-1',
+      serverId: 's1',
+      users: [{ id: 'u-new', username: 'n', displayName: 'N', avatarUrl: null, selfMute: true, selfDeaf: false, serverMuted: false, serverDeafened: false, speaking: false }],
+      source: 'connect',
+      occupancyVersion: V2,
+    }]]);
+    // Not to the room on every node, no departure, nothing written, no script
+    expect(io.to).not.toHaveBeenCalledWith('channel:ch-rp-1');
+    expect(io._emit).not.toHaveBeenCalledWith('voice:user_left', expect.anything());
+    expect(writes()).toBe(writesBefore);
+    expect(mockVoiceRedis.eval.mock.calls.length).toBe(evalsBefore + 1); // the refused state write only
+    warn.mockRestore();
+  });
+
+  it('a channel with nobody left is sent as an empty list with its version, and no user is looked up', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, lose } = await channelOfTwo('ch-rp-2');
+    nextMultis(versionedMulti([{}, String(V3)]));
+    vi.mocked(prisma.user.findMany).mockClear();
+
+    await lose();
+
+    expect(io._localEmit.mock.calls).toEqual([['voice:channel_users', {
+      channelId: 'ch-rp-2', serverId: 's1', users: [], source: 'connect', occupancyVersion: V3,
+    }]]);
+    expect(prisma.user.findMany).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('a failing read is logged by its message and sends nothing; the sessions still end and are asked to join again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { releaseRouter } = await import('../../mediasoup/mediasoupManager');
+    const { io, a, b, lose } = await channelOfTwo('ch-rp-3');
+    vi.mocked(releaseRouter).mockClear();
+    nextMultis(versionedMulti(new Error('connection lost')));
+
+    await lose();
+
+    expect(warn).toHaveBeenCalledWith('[Voice] Replaying lost channel ch-rp-3 to this node\'s viewers failed; nothing sent:', 'connection lost');
+    expect(io._localEmit).not.toHaveBeenCalled();
+    for (const s of [a, b]) {
+      expect(s.socket.data.voiceChannelId).toBeUndefined();
+      expect(s.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(s.socket, 'ch-rp-3'));
+    }
+    expect(releaseRouter).toHaveBeenCalledWith('ch-rp-3');
+    expect(getVoiceDiagnostics().some((d) => d.channelId === 'ch-rp-3')).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('a failing user lookup is logged by its message and sends nothing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, lose } = await channelOfTwo('ch-rp-4');
+    nextMultis(versionedMulti([{ 'u-new': '{}' }, String(V2)]));
+    vi.mocked(prisma.user.findMany).mockRejectedValueOnce(new Error('database unavailable'));
+
+    await lose();
+
+    expect(warn).toHaveBeenCalledWith('[Voice] Replaying lost channel ch-rp-4 to this node\'s viewers failed; nothing sent:', 'database unavailable');
+    expect(io._localEmit).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('an ownership check that finds the channel lost replays it the same way, and a second end of the same channel replays nothing more', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, a } = await channelOfTwo('ch-rp-5');
+    // A state write still unanswered when the check ends the channel
+    let answer!: (reply: unknown) => void;
+    queueScript(STATE_SCRIPT, new Promise((resolve) => { answer = resolve; }));
+    a.handlers.get('voice:mute')!(true);
+    nextMultis(versionedMulti([{}, String(V1)]));
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map((key) => (key.endsWith(':ch-rp-5') ? 'node-B' : 'test-node-1')));
+
+    await checkChannelOwnership(io as any);
+    await settleDepartures();
+    answer([0, 'node-B']);
+    await settleDepartures();
+
+    expect(io._localEmit.mock.calls).toEqual([['voice:channel_users', expect.objectContaining({ channelId: 'ch-rp-5', source: 'connect', occupancyVersion: V1 })]]);
+    expect(mockVoiceRedis.multi).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+});
+
+// ─── An arrival this node announced is never left without its departure ────
+// A join whose write is unanswered at the bound, while the heartbeat is
+// fresh, announces its arrival without a version, and the session is marked
+// until its write answers written. A marked session's write that is refused,
+// or its session ended with a lost channel, cannot have been seen by any
+// reap: this node announces its departure, once (the one rule for
+// departures, departAfterWrite).
+
+describe('voiceHandler — a session whose arrival went out before its join was confirmed', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const departuresIn = (io: ReturnType<typeof createMockIO>) => io._emit.mock.calls.filter((c: unknown[]) => c[0] === 'voice:user_left');
+
+  /** One session already in `channelId`, then a second join whose script
+   *  answers only when the test says so, past the bound (its arrival out). */
+  async function arrivalUnanswered(channelId: string, join?: { deviceId: string; epoch: string }) {
+    const io = createMockIO();
+    const first = createMockSocket(`${channelId}-first`, `sock-${channelId}-first`);
+    const second = createMockSocket(`${channelId}-second`, `sock-${channelId}-second`);
+    for (const s of [first, second]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    await first.handlers.get('voice:join')!(channelId, join && { selfMute: false, selfDeaf: false, deviceId: 'device-first001', epoch: 'epochFIRST001' });
+    await settleDepartures();
+    io._emit.mockClear();
+    let answer!: (reply: unknown) => void;
+    let fail!: (err: Error) => void;
+    queueScript(JOIN_SCRIPT, new Promise((resolve, reject) => { answer = resolve; fail = reject; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const joining = second.handlers.get('voice:join')!(channelId, join && { selfMute: false, selfDeaf: false, ...join });
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    await joining;
+    return { io, first, second, answer: (reply: unknown) => answer(reply), fail: (err: Error) => fail(err) };
+  }
+
+  it('refused after its arrival went out: exactly one departure, for that session, without a version, sent before the channel ends here; none for the others', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, first, second, answer } = await arrivalUnanswered('ch-ar-1');
+    expect(joinedCalls(io)).toHaveLength(1);
+    expect(joinedCalls(io)[0][1]).not.toHaveProperty('occupancyVersion');
+
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-1', userId: 'ch-ar-1-second' }]]);
+    // Before the channel ends here: before anyone is asked to join again
+    const departureAt = io._emit.mock.invocationCallOrder[io._emit.mock.calls.findIndex((c: unknown[]) => c[0] === 'voice:user_left')];
+    const rejoinAt = (s: typeof first) => s.socket.emit.mock.invocationCallOrder[s.socket.emit.mock.calls.findIndex((c: unknown[]) => c[0] === 'voice:rejoin')];
+    expect(departureAt).toBeLessThan(rejoinAt(first));
+    expect(departureAt).toBeLessThan(rejoinAt(second));
+    warn.mockRestore();
+  });
+
+  it('carries the session\'s E2E epoch, as every live leave does', async () => {
+    mockJoinableSecurePrisma();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, answer } = await arrivalUnanswered('ch-ar-2', { deviceId: DEVICE, epoch: EPOCH });
+
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-2', userId: 'ch-ar-2-second', epoch: EPOCH }]]);
+    warn.mockRestore();
+  });
+
+  it('a refusal BEFORE the arrival went out announces nothing; the joining socket is asked to join again with the others, also when the key is absent while the channel was mirrored', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const first = createMockSocket('ar-3-first', 'sock-ar-3-first');
+    const second = createMockSocket('ar-3-second', 'sock-ar-3-second');
+    for (const s of [first, second]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    await first.handlers.get('voice:join')!('ch-ar-3');
+    await settleDepartures();
+    io._emit.mockClear();
+    // Mirrored already: the second join may not claim, and the key is gone
+    queueScript(JOIN_SCRIPT, [0, '']);
+
+    await second.handlers.get('voice:join')!('ch-ar-3');
+    await settleDepartures();
+
+    expect(scriptCalls(JOIN_SCRIPT).at(-1)!.arguments[1]).toBe('0');
+    expect(joinedCalls(io)).toEqual([]);
+    expect(departuresIn(io)).toEqual([]);
+    expect(second.socket.emit).not.toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    // Each names its own session's send transport: the first's was sent to
+    // it, the refused joiner's never was (the second pair its join made)
+    const created = await getCreatedTransports();
+    expect(created).toHaveLength(4);
+    expect(first.socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-ar-3', transportId: (created[0] as { id: string }).id });
+    expect(second.socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-ar-3', transportId: (created[2] as { id: string }).id });
+    warn.mockRestore();
+  });
+
+  it('a session that left meanwhile, its leave refused too: one departure in all, though both the join\'s refusal and the leave\'s owe it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, second, answer } = await arrivalUnanswered('ch-ar-4');
+    let answerLeave!: (reply: unknown) => void;
+    queueScript(LEAVE_SCRIPT, new Promise((resolve) => { answerLeave = resolve; }));
+    vi.mocked(redisHeartbeatFresh).mockReturnValue(false); // the leave waits for its write
+    try {
+      second.handlers.get('voice:leave')!();
+      await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+      expect(departuresIn(io)).toEqual([]);
+
+      answer([0, 'node-B']);
+      await vi.advanceTimersByTimeAsync(0);
+      answerLeave([0, 'node-B']);
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.mocked(redisHeartbeatFresh).mockReturnValue(true);
+    }
+
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-4', userId: 'ch-ar-4-second' }]]);
+    warn.mockRestore();
+  });
+
+  it('a session whose leave already announced it (out without a version at the bound) is not announced again by the join\'s refusal', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, second, answer } = await arrivalUnanswered('ch-ar-5');
+    queueScript(LEAVE_SCRIPT, new Promise(() => { /* unanswered */ }));
+
+    second.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    expect(departuresIn(io)).toHaveLength(1);
+
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-5', userId: 'ch-ar-5-second' }]]);
+    warn.mockRestore();
+  });
+
+  it('a join that FAILED after its arrival went out leaves through the ordinary leave: exactly one departure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, second, fail } = await arrivalUnanswered('ch-ar-6');
+
+    fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-6', userId: 'ch-ar-6-second' }]]);
+    expect(second.socket.emit).toHaveBeenCalledWith('voice:rejoin', expect.objectContaining({ channelId: 'ch-ar-6' }));
+    warn.mockRestore();
+  });
+
+  it('a join that FAILED after its arrival went out, its undo leave REFUSED (a peer reaped the channel meanwhile): one departure, without a version; the channel\'s other session ends', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, first, second, fail } = await arrivalUnanswered('ch-ar-7');
+    queueScript(LEAVE_SCRIPT, [0, '']); // absent key, channel mirrored: the loss
+
+    fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(scriptCalls(LEAVE_SCRIPT).at(-1)!.arguments.slice(1, 3)).toEqual(['ch-ar-7-second', '0']);
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-7', userId: 'ch-ar-7-second' }]]);
+    expect(first.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(first.socket, 'ch-ar-7'));
+    warn.mockRestore();
+  });
+
+  it('the same, for the sole occupant (its undo leave empties the channel): one departure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('ar-7b', 'sock-ar-7b');
+    io.sockets.sockets.set(socket.id, socket);
+    handleVoiceEvents(io as any, socket as any);
+    let fail!: (err: Error) => void;
+    queueScript(JOIN_SCRIPT, new Promise((_resolve, reject) => { fail = reject; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const joining = handlers.get('voice:join')!('ch-ar-7b');
+    await vi.advanceTimersByTimeAsync(OCCUPANCY_VERSION_WAIT_MS);
+    await joining;
+    expect(joinedCalls(io)).toHaveLength(1);
+    io._emit.mockClear();
+    queueScript(LEAVE_SCRIPT, [0, '']);
+
+    fail(new Error('connection lost'));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(scriptCalls(LEAVE_SCRIPT).at(-1)!.arguments.slice(1, 3)).toEqual(['ar-7b', '1']);
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-7b', userId: 'ar-7b' }]]);
+    warn.mockRestore();
+  });
+
+  it('a session whose join answered written AFTER its arrival went out (the mark cleared): its refused leave sends no departure, the reap having seen its row', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, first, second, answer } = await arrivalUnanswered('ch-ar-8');
+    answer([1, V3]);
+    await vi.advanceTimersByTimeAsync(0);
+    queueScript(LEAVE_SCRIPT, [0, 'node-B']);
+
+    second.handlers.get('voice:leave')!();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(departuresIn(io)).toEqual([]);
+    expect(first.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(first.socket, 'ch-ar-8'));
+    warn.mockRestore();
+  });
+
+  it('an ownership check that ends the channel before the join\'s refusal lands announces nothing (the end of a channel never does); the refusal then announces that session, once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { io, first, answer } = await arrivalUnanswered('ch-ar-9');
+    mockVoiceRedis.mGet.mockImplementationOnce(async (keys: string[]) => keys.map((key) => (key.endsWith(':ch-ar-9') ? 'node-B' : 'test-node-1')));
+
+    await checkChannelOwnership(io as any);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(departuresIn(io)).toEqual([]);
+    expect(first.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(first.socket, 'ch-ar-9'));
+
+    answer([0, 'node-B']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(departuresIn(io)).toEqual([['voice:user_left', { channelId: 'ch-ar-9', userId: 'ch-ar-9-second' }]]);
+    warn.mockRestore();
+  });
+});
+
+// ─── voice:rejoin names the session it ends ─────────────────────────────────
+// The event carries the id of the ended session's send transport, so a
+// client that already joined again by itself ignores a late one.
+
+describe('voiceHandler — voice:rejoin names the session it ends', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  const sentTransportId = (emit: ReturnType<typeof vi.fn>) =>
+    (emit.mock.calls.find((c: unknown[]) => c[0] === 'voice:transport_created')![1] as { sendTransport: { id: string } }).sendTransport.id;
+
+  it('ending a lost channel sends each local socket and each relayed participant the id of ITS session\'s send transport', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = createMockSocket('rj-a', 'sock-rj-a');
+    io.sockets.sockets.set(a.socket.id, a.socket);
+    handleVoiceEvents(io as any, a.socket as any);
+    const shim = { id: 'shim-rj', data: { userId: 'rj-r' } as { userId: string; voiceChannelId?: string }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await a.handlers.get('voice:join')!('ch-rj-1');
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-rj-1', null], vi.fn());
+    await settleDepartures();
+    const localId = sentTransportId(a.socket.emit);
+    const shimId = sentTransportId(shim.emit);
+    expect(localId).not.toBe(shimId);
+    queueScript(STATE_SCRIPT, [0, 'node-B']);
+
+    a.handlers.get('voice:mute')!(true);
+    await settleDepartures();
+
+    expect(a.socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-rj-1', transportId: localId });
+    // The relayed participant, through the adapter to its home node
+    expect(io.to).toHaveBeenCalledWith(shim.id);
+    expect(io._emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-rj-1', transportId: shimId });
+    warn.mockRestore();
+  });
+
+  it('a relayed join refused by the fence: its home node hears the join answered (so it sends no voice:error) and the socket is asked to join again, naming that join\'s send transport', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = createMockSocket('rj-c', 'sock-rj-c');
+    io.sockets.sockets.set(a.socket.id, a.socket);
+    handleVoiceEvents(io as any, a.socket as any);
+    await a.handlers.get('voice:join')!('ch-rj-3');
+    await settleDepartures();
+    const shim = { id: 'shim-rj-c', data: { userId: 'rj-c-r' } as { userId: string; voiceChannelId?: string }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    const relayAck = vi.fn();
+    queueScript(JOIN_SCRIPT, [0, 'node-B']);
+
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-rj-3', null], relayAck);
+    await settleDepartures();
+
+    // The relay's own ack: the home node sends voice:error only for one not ok
+    expect(relayAck).toHaveBeenCalledWith({ ok: true });
+    expect(shim.emit).not.toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    const [, , shimSend] = await getCreatedTransports(); // A's send and recv, then the shim's send
+    expect(io.to).toHaveBeenCalledWith(shim.id);
+    expect(io._emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-rj-3', transportId: (shimSend as { id: string }).id });
+    expect(a.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(a.socket, 'ch-rj-3'));
+    warn.mockRestore();
+  });
+
+  it('a join whose script failed sends its socket the id of that join\'s send transport, never sent to it', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('rj-b', 'sock-rj-b');
+    handleVoiceEvents(io as any, socket as any);
+    queueScript(JOIN_SCRIPT, new Error('connection lost'));
+
+    await handlers.get('voice:join')!('ch-rj-2');
+    await settleDepartures();
+
+    const [send] = await getCreatedTransports();
+    expect(socket.emit).not.toHaveBeenCalledWith('voice:transport_created', expect.anything());
+    expect(socket.emit).toHaveBeenCalledWith('voice:rejoin', { channelId: 'ch-rj-2', transportId: (send as { id: string }).id });
+    warn.mockRestore();
+  });
+});
+
+// ─── Known and accepted: a failed first join keeps its channel mirrored ─────
+// A channel's first join whose script failed without landing ends only that
+// session; while the channel keeps another session here, it stays mirrored,
+// so the next join of it may not claim an absent owner key. When this node's
+// claim expired meanwhile (a Redis outage longer than OWNER_CLAIM_TTL_S),
+// that join is refused and the channel's sessions here are asked to join
+// again: accepted (they join again through whoever owns the channel then).
+
+describe('voiceHandler — a first join that failed without landing (known, accepted)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+  });
+
+  it('leaves the channel mirrored while another session stays: that session\'s join may not claim, and a refusal for an absent key asks it to join again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const io = createMockIO();
+    const a = createMockSocket('ff-a', 'sock-ff-a');
+    const b = createMockSocket('ff-b', 'sock-ff-b');
+    for (const s of [a, b]) {
+      io.sockets.sockets.set(s.socket.id, s.socket);
+      handleVoiceEvents(io as any, s.socket as any);
+    }
+    // B's join waits on its persisted-mute read: in the channel's map, its
+    // script not issued yet
+    let release!: (value: string | null) => void;
+    mockVoiceRedis.get.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const bJoin = b.handlers.get('voice:join')!('ch-ff');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    // A's join is the channel's first script; it fails without landing
+    queueScript(JOIN_SCRIPT, new Error('connection lost'));
+    await a.handlers.get('voice:join')!('ch-ff');
+    await settleDepartures();
+    expect(scriptCalls(JOIN_SCRIPT).map((args) => args.arguments.slice(1, 3))).toEqual([['1', 'ff-a']]);
+    expect(scriptCalls(LEAVE_SCRIPT).map((args) => args.arguments.slice(1, 3))).toEqual([['ff-a', '0']]);
+
+    // The claim expired meanwhile: B's join finds no owner key
+    queueScript(JOIN_SCRIPT, [0, '']);
+    release(null);
+    await bJoin;
+    await settleDepartures();
+
+    expect(scriptCalls(JOIN_SCRIPT).map((args) => args.arguments.slice(1, 3))).toEqual([['1', 'ff-a'], ['0', 'ff-b']]);
+    expect(b.socket.emit).toHaveBeenCalledWith('voice:rejoin', rejoinOf(b.socket, 'ch-ff'));
+    expect(b.socket.data.voiceChannelId).toBeUndefined();
+    warn.mockRestore();
   });
 });

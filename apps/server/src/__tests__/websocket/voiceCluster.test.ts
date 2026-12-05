@@ -6,7 +6,7 @@ const { mockRedis, mockPublish, mockSubscribe, mockIsNodeAlive, mockCleanupServe
   mockRedis: {
     sMembers: vi.fn().mockResolvedValue([]),
     get: vi.fn().mockResolvedValue(null),
-    // What the real reap reaches, for the one test that runs it
+    // What the real reap reaches, for the tests that run it
     eval: vi.fn(),
     hGetAll: vi.fn(),
     multi: vi.fn(),
@@ -31,7 +31,6 @@ vi.mock('../../utils/redis', () => ({
 // The reaps are mocked; the departure announcement is the real one
 vi.mock('../../utils/voiceMirror', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/voiceMirror')>()),
-  reapVoiceChannelMirror: vi.fn().mockResolvedValue([]),
   reapDeadOwnerChannelMirror: mockGuardedReap,
 }));
 
@@ -40,12 +39,12 @@ vi.mock('../../websocket/voiceHandler', () => ({
   cleanupChannelVoice: mockCleanupChannelVoice,
   evictUserFromChannelVoice: mockEvictUser,
   reapOrphanedRemoteParticipants: vi.fn().mockResolvedValue(undefined),
+  checkChannelOwnership: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { MultiErrorReply, SimpleError } from 'redis';
 import { initVoiceCluster, stopVoiceCluster, broadcastServerVoiceCleanup, broadcastChannelVoiceCleanup, broadcastVoiceEvictUser, reapDeadNodeVoiceState } from '../../websocket/voiceCluster';
-import { REAPER_INTERVAL_MS } from '../../websocket/voiceCluster';
-import { reapOrphanedRemoteParticipants } from '../../websocket/voiceHandler';
+import { REAPER_INTERVAL_MS, OWNERSHIP_CHECK_INTERVAL_MS } from '../../websocket/voiceCluster';
+import { reapOrphanedRemoteParticipants, checkChannelOwnership } from '../../websocket/voiceHandler';
 import { jobDefinition } from '../../utils/jobs';
 import { useFakeJobStore, restoreJobStore, type FakeJobStore } from '../helpers/jobStoreFake';
 
@@ -224,7 +223,7 @@ describe('voiceCluster — reapDeadNodeVoiceState', () => {
     warnSpy.mockRestore();
   });
 
-  it('a reap whose version script alone failed still announces its ghosts, once each without a version, and the tick goes on to the next channel', async () => {
+  it('a reap whose version was not written still announces its ghosts, once each without a version, and the tick goes on to the next channel', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const actual = await vi.importActual<typeof import('../../utils/voiceMirror')>('../../utils/voiceMirror');
     mockGuardedReap.mockImplementation(actual.reapDeadOwnerChannelMirror);
@@ -232,21 +231,12 @@ describe('voiceCluster — reapDeadNodeVoiceState', () => {
     mockRedis.sMembers.mockResolvedValue(['ch-a', 'ch-b']);
     mockRedis.get.mockResolvedValue('gone-node');
     mockIsNodeAlive.mockResolvedValue(false);
-    mockRedis.eval.mockResolvedValue(1); // each CAS on the dead owner wins
     mockRedis.hGetAll.mockImplementation((key: string) =>
       Promise.resolve(key === 'voice:channel:users:ch-a' ? { 'u-a': '{}' } : { 'u-b': '{}' }));
-    /** One reap's MULTI: every command returns it, exec answers `answer`. */
-    const reapMulti = (answer: () => Promise<unknown[]>) => {
-      const chain: Record<string, unknown> = {};
-      for (const name of ['del', 'sRem', 'eval']) chain[name] = vi.fn(() => chain);
-      chain.exec = vi.fn(answer);
-      return chain;
-    };
-    // ch-a: the script's reply is the transaction's only error; ch-b: clean
-    const replies = [1, 1, 1, 1, 1, 1, 1, new SimpleError('OOM command not allowed')];
-    mockRedis.multi
-      .mockReturnValueOnce(reapMulti(() => Promise.reject(new MultiErrorReply(replies, [replies.length - 1]))))
-      .mockReturnValueOnce(reapMulti(() => Promise.resolve([1, 1, 1, 1, 1, 1, 1, version])));
+    // ch-a: the version's write refused (0, what a full Redis answers); ch-b: versioned
+    mockRedis.eval
+      .mockResolvedValueOnce([1, 0, ['u-a', '{}']])
+      .mockResolvedValueOnce([1, version, ['u-b', '{}']]);
 
     const io = createMockIO();
     try {
@@ -259,8 +249,34 @@ describe('voiceCluster — reapDeadNodeVoiceState', () => {
       ['voice:user_left', { channelId: 'ch-a', userId: 'u-a' }],
       ['voice:user_left', { channelId: 'ch-b', userId: 'u-b', occupancyVersion: version }],
     ]);
-    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version script failed for channel ch-a; the write stands, without a version:', 'Error');
+    expect(warn).toHaveBeenCalledWith('[Voice] Occupancy version not written for channel ch-a; the write stands, without a version');
     warn.mockRestore();
+  });
+
+  it('a channel with no owner recorded is reaped compared on the key\'s absence: an owner written meanwhile keeps it, and nothing is announced', async () => {
+    const actual = await vi.importActual<typeof import('../../utils/voiceMirror')>('../../utils/voiceMirror');
+    mockGuardedReap.mockImplementation(actual.reapDeadOwnerChannelMirror);
+    mockRedis.sMembers.mockResolvedValue(['ch-none']);
+    mockRedis.get.mockResolvedValue(null);
+    mockRedis.hGetAll.mockResolvedValue({ 'u-1': '{}' });
+    // A node claimed the channel between the read and the reap
+    mockRedis.eval.mockResolvedValueOnce([0, 'fresh-node']);
+
+    const io = createMockIO();
+    try {
+      await reapDeadNodeVoiceState(io as never);
+    } finally {
+      mockGuardedReap.mockResolvedValue([]);
+    }
+
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+    const [script, args] = mockRedis.eval.mock.calls[0] as [string, { keys: string[]; arguments: string[] }];
+    expect(script).toBe(actual.REAP_SCRIPT);
+    // Expected owner: none; no new owner
+    expect(args.arguments.slice(0, 2)).toEqual(['', '']);
+    expect(args.keys).toContain('voice:user:u-1');
+    expect(mockRedis.multi).not.toHaveBeenCalled();
+    expect(io._emit).not.toHaveBeenCalled();
   });
 
   it('backs off when a peer took the channel over mid-reap (guarded reap returns null)', async () => {
@@ -357,5 +373,45 @@ describe('voiceCluster — the reaper and the job registry', () => {
     await vi.advanceTimersByTimeAsync(REAPER_INTERVAL_MS * 5);
     expect(jobs.runs).toHaveLength(1);
     expect(jobs.runs[0].summary).toBeNull();
+  });
+});
+
+// Each node checks, on its own interval, that it still owns the channels it
+// serves (voiceHandler.checkChannelOwnership: one MGET, none when idle)
+describe('voiceCluster — the channel ownership check', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    stopVoiceCluster();
+    vi.useRealTimers();
+  });
+
+  it('runs every 5 s with the io, and stops with the cluster', async () => {
+    expect(OWNERSHIP_CHECK_INTERVAL_MS).toBe(5_000);
+    const io = createMockIO();
+    await initVoiceCluster(io as never);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS - 1);
+    expect(checkChannelOwnership).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(1);
+    expect(checkChannelOwnership).toHaveBeenCalledWith(io);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+
+    stopVoiceCluster();
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS * 3);
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+  });
+
+  it('a check that throws is logged by its message, and the next one still runs', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(checkChannelOwnership).mockRejectedValueOnce(new Error('adapter closed'));
+    await initVoiceCluster(createMockIO() as never);
+    await vi.advanceTimersByTimeAsync(OWNERSHIP_CHECK_INTERVAL_MS * 2);
+    expect(warn).toHaveBeenCalledWith('[VoiceCluster] Channel ownership check failed:', 'adapter closed');
+    expect(checkChannelOwnership).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
   });
 });
