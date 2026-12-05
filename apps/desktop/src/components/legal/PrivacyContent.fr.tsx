@@ -294,7 +294,11 @@ export function PrivacyContentFr() {
               <strong className="text-vox-text-primary">Une conversation privée que vous retirez</strong> quitte votre
               propre liste, et son historique jusqu’à ce moment ne vous est plus affiché&nbsp;; l’autre participant
               conserve la conversation et ses messages. Elle est supprimée de nos serveurs dès qu’aucun des deux
-              participants ne peut plus accéder à quoi que ce soit de son contenu
+              participants ne peut plus accéder à quoi que ce soit de son contenu. Les messages auxquels aucun des
+              deux participants ne peut plus accéder, parce que tous deux ont retiré cette partie de l’historique ou
+              parce que l’un l’a fait et que le compte de l’autre est supprimé, peuvent être supprimés de nos
+              serveurs avant le reste de la conversation, avec leurs pièces jointes et les réactions qu’ils ont
+              reçues
             </li>
             <li>
               <strong className="text-vox-text-primary">Tout le reste</strong> est conservé tant que votre compte
