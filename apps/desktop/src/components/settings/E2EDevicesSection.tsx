@@ -24,6 +24,7 @@ import { shortDeviceId } from '../../utils/deviceId';
 import { copyToClipboard } from '../../utils/clipboard';
 import { formatDate } from '../../utils/formatDate';
 import { translateServerError, DEVICE_LIMIT_RE } from '../../utils/serverErrors';
+import { DeviceLimitDeviceList } from './DeviceLimitDeviceList';
 
 /**
  * Account-level encryption management: this account's devices, linking,
@@ -1056,20 +1057,24 @@ export function E2EDevicesSection() {
               {!deviceLimit && <p>{t('e2e.startFailed')}</p>}
               {serverSentence && <p>{serverSentence}</p>}
               {deviceLimit && (
-                <p>
-                  {t('e2e.startFailedDeviceLimitWhere', {
-                    settings: t('settings.title'),
-                    security: t('settings.tabs.security'),
-                    devices: t('e2e.deviceManagerTitle'),
-                    revoke: t('e2e.revokeDevice'),
-                  })}
-                </p>
+                <>
+                  <p>
+                    {t('e2e.startFailedDeviceLimitWhere', {
+                      settings: t('settings.title'),
+                      security: t('settings.tabs.security'),
+                      devices: t('e2e.deviceManagerTitle'),
+                      revoke: t('e2e.revokeDevice'),
+                    })}
+                  </p>
+                  <p>{t('e2e.startFailedDeviceLimitBelow')}</p>
+                </>
               )}
             </>
           ) : (
             <p>{t('e2e.devicesNotReady')}</p>
           )}
         </div>
+        {deviceLimit && <DeviceLimitDeviceList headingRef={headingRef} />}
         {(failure || retrying) && (
           <button
             ref={retryButtonRef}

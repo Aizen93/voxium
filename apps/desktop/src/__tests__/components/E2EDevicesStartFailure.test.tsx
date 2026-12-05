@@ -21,6 +21,12 @@ vi.mock('react-i18next', async (importOriginal) => {
   };
 });
 
+// The device-limit state lists the account's devices over the API client; the
+// list itself is covered by E2EDevicesDeviceLimitList.test.tsx.
+vi.mock('../../services/api', () => ({
+  api: { get: vi.fn(async () => ({ data: { data: { devices: [] } } })), delete: vi.fn() },
+}));
+
 vi.mock('../../services/e2e/e2eService', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../services/e2e/e2eService')>();
   return { ...actual, getE2EService: () => ({ linkingCode: () => 'WXYZ-2345' }) };
