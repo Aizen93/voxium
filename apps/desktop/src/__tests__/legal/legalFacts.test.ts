@@ -375,8 +375,8 @@ describe('legal pages: dates and structure', () => {
 
 describe('the Privacy Policy tells what removing a direct conversation does', () => {
   const REMOVED_CONVERSATION: PerLanguage = {
-    en: 'A direct conversation you remove leaves your own list, and its history up to that moment is no longer shown to you; the other participant keeps the conversation and its messages. It is deleted from our servers once neither participant can reach any of it',
-    fr: 'Une conversation privée que vous retirez quitte votre propre liste, et son historique jusqu’à ce moment ne vous est plus affiché ; l’autre participant conserve la conversation et ses messages. Elle est supprimée de nos serveurs dès qu’aucun des deux participants ne peut plus accéder à quoi que ce soit de son contenu',
+    en: 'A direct conversation you remove leaves your own list, and its history up to that moment is no longer shown to you; the other participant keeps the conversation and its messages. It is deleted from our servers once neither participant can reach any of it. Messages that neither participant can reach any more, because both have removed that part of the history or because one has and the other\'s account is deleted, can be deleted from our servers before the rest of the conversation, with their attachments and the reactions on them',
+    fr: 'Une conversation privée que vous retirez quitte votre propre liste, et son historique jusqu’à ce moment ne vous est plus affiché ; l’autre participant conserve la conversation et ses messages. Elle est supprimée de nos serveurs dès qu’aucun des deux participants ne peut plus accéder à quoi que ce soit de son contenu. Les messages auxquels aucun des deux participants ne peut plus accéder, parce que tous deux ont retiré cette partie de l’historique ou parce que l’un l’a fait et que le compte de l’autre est supprimé, peuvent être supprimés de nos serveurs avant le reste de la conversation, avec leurs pièces jointes et les réactions qu’ils ont reçues',
   };
   const EVERYTHING_ELSE: PerLanguage = { en: 'Everything else is kept', fr: 'Tout le reste est conservé' };
 
