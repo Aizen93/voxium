@@ -362,7 +362,7 @@ describe('voiceCluster — the reaper and the job registry', () => {
     mockRedis.sMembers.mockRejectedValueOnce(new Error('redis down'));
     await initVoiceCluster(createMockIO() as never);
     await vi.advanceTimersByTimeAsync(REAPER_INTERVAL_MS);
-    expect(warnSpy).toHaveBeenCalledWith('[VoiceCluster] Dead-node voice reap failed:', expect.any(Error));
+    expect(warnSpy).toHaveBeenCalledWith('[VoiceCluster] Dead-node voice reap failed:', 'redis down');
     expect(reapOrphanedRemoteParticipants).toHaveBeenCalledTimes(1);
     expect(jobs.runs[0]).toMatchObject({ outcome: 'failed', error: 'Error: redis down' });
     warnSpy.mockRestore();

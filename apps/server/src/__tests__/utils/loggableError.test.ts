@@ -3,9 +3,13 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, Prisma } from '../../generated/prisma/client';
 import {
   loggableError,
+  framesOf,
+  errorLabel,
   describeCaughtError,
   describeCaughtErrorWithStack,
   describePrismaError,
+  describeStoreError,
+  storeCall,
 } from '../../utils/loggableError';
 
 const SECRET_EMAIL = 'someone.private@example.org';
@@ -153,5 +157,149 @@ describe('describeCaughtErrorWithStack', () => {
   it('a value that is not an error is one line', () => {
     expect(describeCaughtErrorWithStack('text')).toBe('Error: text');
     expect(describeCaughtErrorWithStack(null)).toBe('Error: Non-error value thrown (null)');
+  });
+});
+
+/** An object whose read of one property throws. */
+function throwingGetter(property: string, on: object = {}): object {
+  return Object.defineProperty(on, property, {
+    get() {
+      throw new Error('this property cannot be read');
+    },
+  });
+}
+
+/** An object every read of which throws. */
+function revokedProxy(): object {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return proxy;
+}
+
+/** An object whose property answers the listed values in turn, then the last one for ever. */
+function changingGetter(property: string, values: unknown[], on: object = {}): object {
+  let reads = 0;
+  return Object.defineProperty(on, property, {
+    get() {
+      const value = values[Math.min(reads, values.length - 1)];
+      reads += 1;
+      return value;
+    },
+  });
+}
+
+// A describer runs inside catch blocks, rejection handlers and 'error'
+// listeners: a throw of its own would turn a handled failure into an
+// unhandled one.
+describe('a value that cannot be read', () => {
+  const unreadable: Array<[string, () => unknown]> = [
+    ['a name that throws', () => throwingGetter('name')],
+    ['a code that throws', () => throwingGetter('code')],
+    ['a message that throws', () => throwingGetter('message')],
+    ['a stack that throws', () => throwingGetter('stack')],
+    ['a command that throws', () => throwingGetter('command')],
+    ['a meta that throws on a Prisma-named error', () => throwingGetter('meta', { name: 'PrismaClientKnownRequestError', message: 'x' })],
+    ['inner errors that throw on an error with no message', () => throwingGetter('errors', new Error(''))],
+    ['inner errors that are a revoked proxy', () => Object.assign(new Error(''), { errors: revokedProxy() })],
+    ['a revoked proxy', revokedProxy],
+    ['an AggregateError that holds a revoked proxy', () => new AggregateError([revokedProxy()], '')],
+    ['inner errors whose every read throws', () => Object.assign(new Error(''), {
+      errors: new Proxy([], { get() { throw new Error('this cannot be read'); } }),
+    })],
+    ['a cause that is a revoked proxy', () => Object.assign(new Error('x'), { cause: revokedProxy() })],
+    ['store metadata that is a revoked proxy', () => Object.assign(new Error('x'), { $metadata: revokedProxy() })],
+    ['a message that is a text on the first read only', () => changingGetter('message', ['first answer', 42])],
+    ['a name that is a text on the first read only', () => changingGetter('name', ['TypeError', 42])],
+    ['a stack that is a text on the first read only', () => changingGetter('stack', ['Error: x\n    at f (a.js:1:1)', 42], { name: 'Error', message: 'x' })],
+  ];
+
+  it.each(unreadable)('%s: every describer answers a text and none throws', (_label, make) => {
+    for (const describeIt of [describeCaughtError, errorLabel, describeStoreError]) {
+      let text: unknown;
+      expect(() => {
+        text = describeIt(make());
+      }).not.toThrow();
+      expect(typeof text).toBe('string');
+      expect(text).not.toBe('');
+      expect(text).not.toContain('\n');
+    }
+    // the form with the stack: one line of text, then frames only (a real
+    // Error among these values still has a stack that can be read)
+    let withStack = '';
+    expect(() => {
+      withStack = describeCaughtErrorWithStack(make());
+    }).not.toThrow();
+    const [head, ...frames] = withStack.split('\n');
+    expect(head).not.toBe('');
+    expect(frames.every((line) => /^\s+at \S/.test(line))).toBe(true);
+    expect(() => loggableError(make())).not.toThrow();
+    expect(() => framesOf(make())).not.toThrow();
+  });
+
+  it('says that the value could not be read', () => {
+    expect(describeCaughtError(revokedProxy())).toBe('Unreadable error value');
+    expect(describeCaughtErrorWithStack(revokedProxy())).toBe('Error: Unreadable error value');
+    expect(errorLabel(revokedProxy())).toBe('Error');
+    expect(describeStoreError(revokedProxy())).toBe('unknown error');
+    expect(loggableError(revokedProxy())).toEqual({ name: undefined, code: undefined, message: 'Unreadable error value', stack: undefined });
+    expect(framesOf(revokedProxy())).toBeUndefined();
+  });
+
+  it('an inner error that cannot be read is still counted, and the outer one named', () => {
+    expect(describeCaughtError(new AggregateError([revokedProxy(), new Error('x')], ''))).toBe('AggregateError of Error, Error');
+  });
+
+  it('inner errors that cannot be read leave the name and the code', () => {
+    const err = throwingGetter('errors', Object.assign(new Error(''), { code: 'ECONNREFUSED' }));
+    expect(describeCaughtError(err)).toBe('Error [ECONNREFUSED]');
+  });
+
+  it('a Prisma model name that cannot be read is left out, the operation stays', () => {
+    expect(describePrismaError('Invalid `prisma.user.update()` invocation', throwingGetter('modelName')))
+      .toBe('user.update() failed (arguments not logged)');
+    expect(describePrismaError('x', revokedProxy())).toBe('Prisma query failed (arguments not logged)');
+  });
+
+  it('a Prisma error whose meta cannot be read keeps its name, code and operation', () => {
+    const err = throwingGetter('meta', {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2002',
+      message: 'Invalid `prisma.user.create()` invocation',
+    });
+    expect(loggableError(err)).toMatchObject({
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2002',
+      message: 'user.create() failed (arguments not logged)',
+    });
+  });
+
+  it('a property that answers differently on a second read is read once', () => {
+    expect(describeCaughtError(changingGetter('message', ['first answer', 42]))).toBe('first answer');
+    expect(errorLabel(changingGetter('name', ['TypeError', 42]))).toBe('TypeError');
+    expect(framesOf(changingGetter('stack', ['Error: x\n    at f (a.js:1:1)', 42], { name: 'Error', message: 'x' })))
+      .toBe('    at f (a.js:1:1)');
+  });
+
+  it('an SMTP-shaped error whose description is not a text is unreadable, never a throw', () => {
+    // `command` is a text when this module reads it and gone when the e-mail describer does,
+    // which then answers the error's message: a number here
+    const err = changingGetter('command', ['RCPT TO', undefined], Object.assign(new Error('x'), { message: 42 }));
+    expect(describeCaughtError(err)).toBe('Unreadable error value');
+  });
+
+  it('a failed object-store call is still rethrown described', async () => {
+    const unreadable = revokedProxy();
+    const thrown = await storeCall(() => Promise.reject(unreadable)).catch((e: unknown) => e);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toBe('The object store call failed (unknown error)');
+    expect((thrown as Error).cause).toBe(unreadable);
+  });
+
+  it('a readable value is described as before', () => {
+    const err = Object.assign(new Error('connect failed'), { code: 'ECONNRESET' });
+    expect(describeCaughtError(err)).toBe('connect failed');
+    expect(errorLabel(err)).toBe('Error [ECONNRESET]');
+    expect(describeCaughtErrorWithStack(err).split('\n')[0]).toBe('Error [ECONNRESET]: connect failed');
+    expect(describeStoreError(err)).toBe('Error, ECONNRESET');
   });
 });
