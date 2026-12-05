@@ -777,6 +777,13 @@ export function MainLayout() {
           toast.error(translateServerError(data.message, i18n.t, 'common.somethingWentWrong'));
         }
       },
+      voiceRejoin: (data: { channelId?: unknown; transportId?: unknown } | null) => {
+        // The store acts only on the channel this client is in, and only for
+        // the session the event names (and toasts)
+        if (typeof data?.channelId !== 'string') return;
+        const transportId = typeof data.transportId === 'string' ? data.transportId : undefined;
+        useVoiceStore.getState().handleVoiceRejoin(data.channelId, transportId);
+      },
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Socket.IO requires any[] for generic on/off iteration
@@ -804,6 +811,7 @@ export function MainLayout() {
       ['voice:new_consumer', handlers.voiceNewConsumer],
       ['voice:producer_closed', handlers.voiceProducerClosed],
       ['voice:error', handlers.voiceError],
+      ['voice:rejoin', handlers.voiceRejoin],
       ['voice:screen_share:start', handlers.voiceScreenShareStart],
       ['voice:screen_share:stop', handlers.voiceScreenShareStop],
       ['voice:screen_share:state', handlers.voiceScreenShareState],
