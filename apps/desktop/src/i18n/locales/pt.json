@@ -1674,7 +1674,6 @@
     "e2eUpdateToSendChannel": "Este canal é criptografado de ponta a ponta; atualize o app para enviar mensagens",
     "e2eUpdateToEdit": "Esta mensagem é criptografada de ponta a ponta; atualize o app para editá-la",
     "e2eUpdateToUpload": "Este canal é criptografado de ponta a ponta; atualize o app para enviar arquivos",
-    "noAccessToMessage": "Você não tem acesso a esta mensagem",
     "reportReasonTooShort": "O motivo deve ter pelo menos {{min}} caracteres",
     "reportReasonTooLong": "O motivo deve ter no máximo {{max}} caracteres",
     "friendshipNotFound": "Esta amizade não existe mais",

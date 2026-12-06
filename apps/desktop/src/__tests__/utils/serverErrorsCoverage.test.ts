@@ -216,7 +216,6 @@ const EXACT: Row[] = [
   { msg: 'This channel is end-to-end encrypted; update your client to send messages', key: 'e2eUpdateToSendChannel' },
   { msg: 'This message is end-to-end encrypted; update your client to edit it', key: 'e2eUpdateToEdit' },
   { msg: 'This channel is end-to-end encrypted; update your client to upload files', key: 'e2eUpdateToUpload' },
-  { msg: 'You do not have access to this message', key: 'noAccessToMessage' },
   { msg: `Reason must be at least ${LIMITS.REPORT_REASON_MIN} characters`, key: 'reportReasonTooShort', vars: { min: LIMITS.REPORT_REASON_MIN }, src: 'Reason must be at least ${LIMITS.REPORT_REASON_MIN} characters' },
   { msg: `Reason must be at most ${LIMITS.REPORT_REASON_MAX} characters`, key: 'reportReasonTooLong', vars: { max: LIMITS.REPORT_REASON_MAX }, src: 'Reason must be at most ${LIMITS.REPORT_REASON_MAX} characters' },
   { msg: 'Friendship not found', key: 'friendshipNotFound', src: "NotFoundError('Friendship')" },

@@ -1674,7 +1674,6 @@
     "e2eUpdateToSendChannel": "Ce salon est chiffré de bout en bout ; mettez à jour l’application pour envoyer des messages",
     "e2eUpdateToEdit": "Ce message est chiffré de bout en bout ; mettez à jour l’application pour le modifier",
     "e2eUpdateToUpload": "Ce salon est chiffré de bout en bout ; mettez à jour l’application pour envoyer des fichiers",
-    "noAccessToMessage": "Vous n’avez pas accès à ce message",
     "reportReasonTooShort": "La raison doit contenir au moins {{min}} caractères",
     "reportReasonTooLong": "La raison doit contenir au plus {{max}} caractères",
     "friendshipNotFound": "Cette relation d’amitié n’existe plus",

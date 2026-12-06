@@ -250,6 +250,26 @@ describe('permissionCalculator', () => {
       expect(prismaMock.channelPermissionOverride.findMany).not.toHaveBeenCalled();
     });
 
+    it('answers no permission in a plaintext channel for someone who is not a member of the space', async () => {
+      // callers rest on this alone to keep people outside a space out of its
+      // channels (the report route, for one): with no membership the default
+      // @everyone permissions, which include VIEW_CHANNEL, are never reached
+      prismaMock.server.findUnique.mockResolvedValue({ ownerId: 'someone-else' });
+      prismaMock.serverMember.findUnique.mockResolvedValue(null);
+
+      expect(await computeUserChannelPermissions('outsider', 'ch1', 'srv1')).toBe(0n);
+      expect(await hasChannelPermission('outsider', 'ch1', 'srv1', Permissions.VIEW_CHANNEL)).toBe(false);
+
+      expect(prismaMock.serverMember.findUnique).toHaveBeenCalledWith({
+        where: { userId_serverId: { userId: 'outsider', serverId: 'srv1' } },
+        select: { userId: true },
+      });
+      // decided by the membership alone: no role and no override is read
+      expect(prismaMock.role.findFirst).not.toHaveBeenCalled();
+      expect(prismaMock.memberRole.findMany).not.toHaveBeenCalled();
+      expect(prismaMock.channelPermissionOverride.findMany).not.toHaveBeenCalled();
+    });
+
     it('applies @everyone channel deny to remove a permission', async () => {
       const everyonePerms = Permissions.VIEW_CHANNEL | Permissions.SEND_MESSAGES;
       // Optimized: single server lookup, then parallel role/memberRole/overrides queries

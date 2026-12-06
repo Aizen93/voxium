@@ -1627,7 +1627,6 @@
     "e2eUpdateToSendChannel": "This channel is end-to-end encrypted; update the app to send messages",
     "e2eUpdateToEdit": "This message is end-to-end encrypted; update the app to edit it",
     "e2eUpdateToUpload": "This channel is end-to-end encrypted; update the app to upload files",
-    "noAccessToMessage": "You do not have access to this message",
     "reportReasonTooShort": "Reason must be at least {{min}} characters",
     "reportReasonTooLong": "Reason must be at most {{max}} characters",
     "friendshipNotFound": "This friendship no longer exists",
