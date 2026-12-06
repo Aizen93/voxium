@@ -2380,13 +2380,26 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
     // If WE were server-muted/deafened, update local state + mute audio
     if (userId === localUserId) {
-      if (serverMuted && !get().selfMute) {
+      const { selfMute: muted, pttActive: held, activeChannelId, localStream } = get();
+      // A moderator's mute in the voice channel this client is in sets the
+      // mute flag, and closes a microphone the push-to-talk key held open
+      // (the hold ends: the key does nothing more until it is pressed
+      // again). The server applies a moderator's mute without touching the
+      // session's self-mute, so the flag is told too: once the moderator
+      // lifts the mute, the member is still shown muted, as their own
+      // controls show them. A mute about another channel changes nothing here
+      if (serverMuted && channelId === activeChannelId && (!muted || held)) {
         // Force our local mute state on — pause the mic producer
         pausePendingMicNow();
         for (const producer of get().msProducers.values()) {
           if (isMicProducer(producer)) producer.pause();
         }
-        set({ selfMute: true });
+        if (held) {
+          localStream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+          setSpeakingDetectionPaused(true);
+        }
+        set({ selfMute: true, pttActive: false });
+        getSocket()?.emit('voice:mute', true);
       }
       if (serverDeafened && !get().selfDeaf) {
         // Force our local deaf state on — mute all remote audio elements.
@@ -2474,17 +2487,13 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
   toggleMute: () => {
     const socket = getSocket();
-    const { selfMute, localStream, msProducers, activeChannelId, dmCallConversationId, localUserId, channelUsers } = get();
+    const { selfMute, localStream, msProducers, activeChannelId, dmCallConversationId } = get();
     const newMute = !selfMute;
 
     // If trying to unmute but server-muted, block it
-    if (!newMute && activeChannelId && localUserId) {
-      const users = channelUsers.get(activeChannelId) || [];
-      const me = users.find((u) => u.id === localUserId);
-      if (me?.serverMuted) {
-        toast.warning(i18n.t('voice.toasts.mutedByModerator'));
-        return;
-      }
+    if (!newMute && serverMutedInActiveChannel(get())) {
+      toast.warning(i18n.t('voice.toasts.mutedByModerator'));
+      return;
     }
     // A mute pauses at once, never after the look-ahead (see the pending
     // pause above): a release's pending pause happens now too
@@ -2521,7 +2530,10 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       }
     }
 
-    set({ selfMute: newMute });
+    // A mute closes a microphone the push-to-talk key held open, and ends
+    // the hold: the key does nothing more until it is released and pressed
+    // again (its repeats and its release stay taken, see usePushToTalk)
+    set(newMute ? { selfMute: true, pttActive: false } : { selfMute: false });
     persistVoicePrefs({ selfMute: newMute, selfDeaf: get().selfDeaf });
 
     // Muted: speaking detection says "not speaking" at once and nothing more
@@ -2567,7 +2579,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       if (localStream) {
         localStream.getAudioTracks().forEach((track) => { track.enabled = false; });
       }
-      set({ selfMute: true });
+      // As a mute: the push-to-talk hold ends with the microphone it held open
+      set({ selfMute: true, pttActive: false });
       // Same as toggleMute: stop speaking detection so the indicator can't stick
       setSpeakingDetectionPaused(true);
     }
@@ -3440,6 +3453,27 @@ function micShouldBeOpen(): boolean {
   return isPTT ? state.pttActive : !state.selfMute;
 }
 
+/** Whether a moderator's mute holds this member in the voice channel it is in
+ *  (its own row there, as the server last listed or updated it). */
+function serverMutedInActiveChannel(state: VoiceState): boolean {
+  const { activeChannelId, localUserId, channelUsers } = state;
+  if (!activeChannelId || !localUserId) return false;
+  return (channelUsers.get(activeChannelId) || []).some((u) => u.id === localUserId && u.serverMuted);
+}
+
+/**
+ * A push-to-talk press under a moderator's mute is refused as the unmute
+ * click is, with the same notice: the server would keep the microphone
+ * silent while the person's own controls showed it open. Answers whether
+ * the press was refused; a refused press holds nothing, so the key is left
+ * alone (usePushToTalk).
+ */
+export function refusePushToTalkUnderServerMute(): boolean {
+  if (!serverMutedInActiveChannel(useVoiceStore.getState())) return false;
+  toast.warning(i18n.t('voice.toasts.mutedByModerator'));
+  return true;
+}
+
 /** What a voice channel's re-join (a transport restart, a socket reconnect)
  *  states about the microphone: muted under the mute flag (which wins at a
  *  re-join, whatever the key does: the new producer starts paused under it),
@@ -3498,9 +3532,15 @@ function rejoinAfterMediaLoss(get: () => VoiceState, set: (partial: Partial<Voic
     // paused under it, here and on the server. The raw track closes
     // with it, as at a socket reconnect (the push-to-talk key may be
     // holding it open under the flag), so speaking detection hears
-    // silence and no ring shows for a microphone nobody hears
+    // silence and no ring shows for a microphone nobody hears. The hold
+    // ends with it: the key does nothing more until it is pressed again,
+    // and detection is paused again, as the flag left it before the press
     if (get().selfMute) {
       get().localStream?.getAudioTracks().forEach((track) => { track.enabled = false; });
+      if (get().pttActive) {
+        set({ pttActive: false });
+        setSpeakingDetectionPaused(true);
+      }
     }
     const s = getSocket();
     if (s) {
@@ -3834,15 +3874,18 @@ onSocketReconnect(async () => {
   // open only where it was left open for the held key (by the key handler,
   // or by a device switch made under it) and the key is still held without
   // the mute flag. In a direct call it is closed here whatever the key does:
-  // a direct call's re-join tells the other person nothing (they keep the
-  // last state they were shown), so a microphone kept open here could be
-  // heard while they still see it muted. A key pressed during the waits
-  // below opens it again, as it always did
+  // its re-join states push-to-talk muted, and the server tells the other
+  // person a state that changed, so a microphone kept open here would be
+  // heard while they see it muted. Where the key held the microphone open,
+  // closing it ends the hold: the key does nothing more until it is pressed
+  // again, and a key pressed during the waits below opens it again, as it
+  // always did
   if (localStream) {
     const isPTT = useSettingsStore.getState().voiceMode === 'push_to_talk';
     const keptOpen = !dmCallConversationId && micOpenOn(localStream);
     const open = !rejoinSelfMute() && (!isPTT || keptOpen);
     localStream.getAudioTracks().forEach((track) => { track.enabled = open; });
+    if (!open && useVoiceStore.getState().pttActive) useVoiceStore.setState({ pttActive: false });
   }
 
   // Restart audio pipelines BEFORE emitting voice:join (the producer and the
@@ -3900,8 +3943,8 @@ onSocketReconnect(async () => {
       // Push-to-talk re-joins a direct call muted whatever its key does (the
       // reconnect closed the track when it settled it above); otherwise the
       // mute flag. Both flags are read now, after the waits above. The
-      // server stores them for the call; a re-join tells the other person
-      // nothing, they keep the last state they were told
+      // server stores them for the call, and tells the other person when
+      // they differ from the state it held for the earlier socket
       const pushToTalk = useSettingsStore.getState().voiceMode === 'push_to_talk';
       const { selfMute: muteNow, selfDeaf: deafNow } = useVoiceStore.getState();
       socket.emit('dm:voice:join', dmCallConversationId, { selfMute: pushToTalk || muteNow, selfDeaf: deafNow, deviceId, ...(placeConfirmed && { rejoin: true }) });

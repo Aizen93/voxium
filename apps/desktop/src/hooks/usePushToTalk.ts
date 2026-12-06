@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useSettingsStore } from '../stores/settingsStore';
-import { useVoiceStore, isMicProducer, pauseMicProducersOnPushToTalkRelease, cancelPendingMicPause } from '../stores/voiceStore';
+import { useVoiceStore, isMicProducer, pauseMicProducersOnPushToTalkRelease, cancelPendingMicPause, refusePushToTalkUnderServerMute } from '../stores/voiceStore';
 import { getSocket } from '../services/socket';
 import { setSpeakingDetectionPaused } from '../services/audioAnalyser';
 
@@ -24,6 +24,11 @@ export function usePushToTalk() {
     function release() {
       if (!pressedRef.current) return;
       pressedRef.current = false;
+      // The hold ended already: whatever ended it (a mute, a deafen, a
+      // moderator's mute, a re-join under the flag, the end of the call)
+      // closed the microphone and set what the server is told, and the
+      // release has nothing left to do
+      if (!useVoiceStore.getState().pttActive) return;
       useVoiceStore.setState({ pttActive: false });
 
       const { localStream, activeChannelId, dmCallConversationId } = useVoiceStore.getState();
@@ -55,7 +60,9 @@ export function usePushToTalk() {
         // A held key repeats. While it holds the microphone open, a repeat
         // does nothing else: Enter would press the focused button at every
         // repeat and Space at the release that follows one, and the button
-        // focused is often the mute control the person has just clicked
+        // focused is often the mute control the person has just clicked.
+        // A mute clicked during the hold ends the hold, not this: the key
+        // stays taken until it is released
         if (pressedRef.current) e.preventDefault();
         return;
       }
@@ -64,6 +71,9 @@ export function usePushToTalk() {
       const { activeChannelId, dmCallConversationId, localStream } = useVoiceStore.getState();
       // PTT overrides mute — no selfMute check. The key press temporarily unmutes.
       if ((!activeChannelId && !dmCallConversationId) || !localStream) return;
+      // A moderator's mute is not the person's own: the press is refused as
+      // the unmute click is, and holds nothing
+      if (refusePushToTalkUnderServerMute()) return;
 
       e.preventDefault();
       pressedRef.current = true;

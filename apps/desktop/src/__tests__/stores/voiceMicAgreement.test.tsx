@@ -1,0 +1,525 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+/**
+ * Three things agree after every transition of a call: the person's
+ * microphone (what the others hear), the person's own controls (what they
+ * see), and what the server was last told (the muted icon and the speaking
+ * ring the others see).
+ *
+ * I.  The push-to-talk hold (`pttActive`) is true exactly while the key holds
+ *     the microphone open right now. Whatever closes a microphone the key held
+ *     open ends the hold, and the key does nothing more until it is released
+ *     and pressed again.
+ * II. Once a session exists, the server's self-mute equals the person's own
+ *     state (the mute flag, or push-to-talk with the key up), and it is told
+ *     when that changes.
+ *
+ * Everything runs through the real store and the real push-to-talk hook;
+ * what the controls show is read from the DOM a probe renders with the real
+ * indicator hook. The server is a small fake fed by the socket's emits: it
+ * applies a join, a mute and a deafen as the real one does (a voice
+ * channel's deafen mutes too, a direct call's does not; an un-mute under a
+ * moderator's mute is refused) and drops what arrives before it holds the
+ * session.
+ */
+
+vi.mock('react-i18next', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-i18next')>();
+  return { ...actual, useTranslation: () => ({ t: (k: string) => k }) };
+});
+
+vi.mock('mediasoup-client', () => ({ Device: vi.fn() }));
+
+const socket = vi.hoisted(() => ({ emit: vi.fn(), on: vi.fn(), off: vi.fn() }));
+vi.mock('../../services/socket', () => ({
+  getSocket: vi.fn(() => socket),
+  onSocketReconnect: vi.fn(),
+}));
+
+const aa = vi.hoisted(() => {
+  const state = {
+    decider: 'audio-thread' as 'audio-thread' | 'page-timer' | null,
+    mode: null as 'server' | 'dm' | null,
+  };
+  return {
+    state,
+    startSpeakingDetection: vi.fn((_stream: MediaStream, mode: 'server' | 'dm' = 'server') => { state.mode = mode; }),
+    stopSpeakingDetection: vi.fn(() => { state.mode = null; }),
+    setNoiseGateThreshold: vi.fn(),
+    getGatedStream: vi.fn(() => null),
+    setNoiseSuppression: vi.fn(),
+    onSpeakingChange: vi.fn(),
+    applyNoiseSuppression: vi.fn(async (stream: MediaStream) => stream),
+    getSuppressedStream: vi.fn(() => null),
+    stopNoiseSuppression: vi.fn(),
+    setSpeakingDetectionPaused: vi.fn(),
+    onNoiseSuppressionFailure: vi.fn(),
+    getSpeakingDetectionMode: vi.fn(() => state.mode),
+    resendSpeaking: vi.fn(),
+    getSpeakingDecider: vi.fn(() => state.decider),
+  };
+});
+vi.mock('../../services/audioAnalyser', () => aa);
+
+vi.mock('../../services/sdpUtils', () => ({ optimizeOpusSDP: vi.fn((sdp: string) => sdp) }));
+vi.mock('../../services/e2e/callCrypto', () => ({
+  beginCallSignaling: vi.fn(), endCallSignaling: vi.fn(), getCallPeerDevice: vi.fn(),
+  encryptCallSignal: vi.fn(), decryptCallSignal: vi.fn(),
+  CallSecurityError: class extends Error {}, E2EIdentityChangedError: class extends Error {},
+}));
+vi.mock('../../services/e2e/secureVoiceKeys', () => ({
+  isSecureVoiceSupported: vi.fn(() => true),
+  beginSecureVoiceSession: vi.fn(),
+  endSecureVoiceSession: vi.fn(),
+  endSecureVoiceSessionFor: vi.fn(),
+}));
+vi.mock('../../stores/dmStore', () => ({
+  useDMStore: { getState: () => ({ conversations: [], removalSeq: 0, removedAt: {} }) },
+  wasRemovedSince: () => false,
+}));
+vi.mock('../../stores/serverStore', () => ({
+  useServerStore: { getState: () => ({ channels: [{ id: 'ch-1', type: 'voice', secure: false }] }) },
+}));
+vi.mock('../../stores/authStore', () => ({ useAuthStore: { getState: () => ({ user: { id: 'me' } }) } }));
+vi.mock('../../services/e2e/e2eService', () => ({
+  getE2EService: () => ({ deviceId: 'device-me000001', fetchDeviceList: vi.fn(async () => ({})) }),
+}));
+vi.mock('../../stores/e2eStore', () => ({
+  useE2EStore: { getState: () => ({ ready: true, error: null, initialize: vi.fn() }), subscribe: () => () => {} },
+}));
+vi.mock('@timephy/rnnoise-wasm', () => ({ NoiseSuppressorWorklet_Name: 'NoiseSuppressorWorklet' }));
+vi.mock('@timephy/rnnoise-wasm/NoiseSuppressorWorklet?worker&url', () => ({ default: 'mock-url' }));
+vi.mock('../../i18n', () => ({ default: { t: (key: string) => key } }));
+vi.mock('../../stores/toastStore', () => ({ toast: { warning: vi.fn(), error: vi.fn(), success: vi.fn(), info: vi.fn() } }));
+
+vi.mock('../../stores/settingsStore', async () => {
+  const { create } = await import('zustand');
+  const store = create<Record<string, unknown>>((set) => ({
+    audioInputDeviceId: 'mic-a',
+    audioOutputDeviceId: '',
+    noiseGateThreshold: 0.008,
+    voiceMode: 'push_to_talk',
+    pushToTalkKey: 'Space',
+    voiceQuality: 'medium',
+    enableNoiseSuppression: true,
+    noiseSuppressionUnavailable: false,
+    setNoiseSuppressionUnavailable: vi.fn((unavailable: boolean) => set({ noiseSuppressionUnavailable: unavailable })),
+    setAudioInputDeviceId: vi.fn((deviceId: string) => set({ audioInputDeviceId: deviceId })),
+  }));
+  return { useSettingsStore: store, VOICE_QUALITY_BITRATE: { low: 16000, medium: 32000, high: 64000 } };
+});
+
+import { useVoiceStore, isMicProducer } from '../../stores/voiceStore';
+import { useSettingsStore } from '../../stores/settingsStore';
+import { usePushToTalk } from '../../hooks/usePushToTalk';
+import { useLocalMicIndicator } from '../../hooks/useLocalMicIndicator';
+import { onSocketReconnect } from '../../services/socket';
+import { toast } from '../../stores/toastStore';
+import type { Producer } from 'mediasoup-client/types';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// Captured at import, before any beforeEach clears the mock: voiceStore
+// registers its one reconnect handler at module load
+const reconnectHandler = vi.mocked(onSocketReconnect).mock.calls[0]?.[0] as () => Promise<void>;
+
+// ─── Fakes ───────────────────────────────────────────────────────────────────
+
+type FakeTrack = { kind: 'audio'; label: string; enabled: boolean; readyState: 'live' | 'ended'; stop: ReturnType<typeof vi.fn> };
+
+function fakeStream(label: string, enabled = false) {
+  const track: FakeTrack = { kind: 'audio', label, enabled, readyState: 'live', stop: vi.fn() };
+  track.stop.mockImplementation(() => { track.readyState = 'ended'; });
+  return { id: label, track, getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream & { track: FakeTrack };
+}
+
+function fakeMicProducer(id: string) {
+  const producer = {
+    id,
+    kind: 'audio',
+    appData: { type: 'audio' },
+    closed: false,
+    paused: false,
+    pause: vi.fn(() => { producer.paused = true; }),
+    resume: vi.fn(() => { producer.paused = false; }),
+    close: vi.fn(() => { producer.closed = true; }),
+    replaceTrack: vi.fn(async () => {}),
+  };
+  return producer;
+}
+type FakeProducer = ReturnType<typeof fakeMicProducer>;
+
+/** What the server holds for this member, fed by the socket's emits. */
+const server = { live: true, mute: false, deaf: false, moderatorMuted: false };
+
+function serverReceives(event: string, ...args: unknown[]) {
+  switch (event) {
+    case 'voice:join':
+    case 'dm:voice:join': {
+      const state = args[1] as { selfMute: boolean; selfDeaf: boolean };
+      server.mute = state.selfMute;
+      server.deaf = state.selfDeaf;
+      return;
+    }
+    case 'voice:mute':
+      if (!server.live) return;
+      if (args[0] === false && server.moderatorMuted) return; // the server's own refusal
+      server.mute = args[0] as boolean;
+      return;
+    case 'dm:voice:mute':
+      if (!server.live) return;
+      server.mute = args[0] as boolean;
+      return;
+    case 'voice:deaf':
+      if (!server.live) return;
+      server.deaf = args[0] as boolean;
+      if (args[0] === true) server.mute = true; // a voice channel's deafen mutes too
+      return;
+    case 'dm:voice:deaf':
+      if (!server.live) return;
+      server.deaf = args[0] as boolean; // a direct call's does not
+      return;
+  }
+}
+
+/** The microphone the call uses now, and whether anyone hears it. */
+const micTrack = () => useVoiceStore.getState().localStream?.getAudioTracks()[0] as unknown as FakeTrack | undefined;
+function heard(): boolean {
+  const state = useVoiceStore.getState();
+  if (!micTrack()?.enabled) return false;
+  if (!state.activeChannelId) return true;
+  return [...state.msProducers.values()].some((p) => isMicProducer(p) && !(p as unknown as FakeProducer).paused);
+}
+
+function Probe() {
+  usePushToTalk();
+  const mic = useLocalMicIndicator();
+  return <span data-testid="mic" data-off={String(mic.micOff)} data-manual={String(mic.manualMute)} data-label={mic.label} />;
+}
+
+let container: HTMLDivElement;
+let root: Root;
+let producer: FakeProducer;
+let opens: Array<MediaStream & { track: FakeTrack }>;
+
+/** What the person's own controls show, read from the DOM. */
+function shown() {
+  const el = container.querySelector('[data-testid="mic"]')!;
+  return { off: el.getAttribute('data-off') === 'true', manual: el.getAttribute('data-manual') === 'true', label: el.getAttribute('data-label') };
+}
+
+/** Dispatches one key event as a browser does and answers whether its default was prevented. */
+function key(type: 'keydown' | 'keyup', init: KeyboardEventInit = {}): boolean {
+  const event = new KeyboardEvent(type, { code: 'Space', cancelable: true, bubbles: true, ...init });
+  act(() => { window.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+const press = () => key('keydown');
+const repeat = () => key('keydown', { repeat: true });
+const lift = () => key('keyup');
+
+const store = () => useVoiceStore.getState();
+const lastPause = () => aa.setSpeakingDetectionPaused.mock.calls.at(-1)?.[0];
+const emitted = () => socket.emit.mock.calls.map((call) => call.slice(0, 2));
+const flushAsync = async () => {
+  for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
+};
+
+/**
+ * After a step (and the release's debounce and pause have run out): the
+ * server shows the member muted exactly when nobody hears them, the controls
+ * show the muted icon exactly then, and the hold is on exactly while the
+ * push-to-talk key holds the microphone open.
+ */
+function expectAgreement(step: string) {
+  act(() => { vi.advanceTimersByTime(200); });
+  const open = heard();
+  expect(server.mute || server.moderatorMuted, `${step}: what the others are shown`).toBe(!open);
+  expect(shown().off, `${step}: the person's own controls`).toBe(!open);
+  const pushToTalk = useSettingsStore.getState().voiceMode === 'push_to_talk';
+  expect(store().pttActive, `${step}: the push-to-talk hold`).toBe(pushToTalk && open);
+}
+
+/** In a voice channel on `mic`, the server holding a session told `told`. */
+function inVoiceChannel(told: { mute: boolean; deaf?: boolean }) {
+  act(() => {
+    useVoiceStore.setState({
+      activeChannelId: 'ch-1',
+      activeVoiceServerId: 'srv-1',
+      dmCallConversationId: null,
+      localStream: fakeStream('mic-a'),
+      msProducers: new Map([[producer.id, producer as unknown as Producer]]),
+    });
+  });
+  aa.state.mode = 'server';
+  server.mute = told.mute;
+  server.deaf = told.deaf ?? false;
+}
+
+/** In a direct call on `mic`, the server holding its place told `told`. */
+function inDirectCall(told: { mute: boolean; deaf?: boolean }) {
+  act(() => {
+    useVoiceStore.setState({
+      activeChannelId: null,
+      dmCallConversationId: 'conv-1',
+      localStream: fakeStream('mic-a'),
+      msProducers: new Map(),
+    });
+  });
+  aa.state.mode = 'dm';
+  server.mute = told.mute;
+  server.deaf = told.deaf ?? false;
+}
+
+const moderatorMutes = (muted: boolean) => {
+  server.moderatorMuted = muted;
+  act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, muted, false); });
+};
+
+const switchDevice = async (deviceId: string) => {
+  act(() => { (useSettingsStore.getState().setAudioInputDeviceId as (id: string) => void)(deviceId); });
+  await flushAsync();
+};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  aa.state.decider = 'audio-thread';
+  aa.state.mode = null;
+  server.live = true;
+  server.mute = true;
+  server.deaf = false;
+  server.moderatorMuted = false;
+  socket.emit.mockImplementation((event: string, ...args: unknown[]) => serverReceives(event, ...args));
+  opens = [];
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: {
+      getUserMedia: vi.fn(async (constraints: { audio: { deviceId?: { exact: string } } }) => {
+        const stream = fakeStream(constraints.audio.deviceId?.exact ?? 'default', true);
+        opens.push(stream);
+        return stream;
+      }),
+    },
+  });
+  useSettingsStore.setState({ voiceMode: 'push_to_talk', pushToTalkKey: 'Space', enableNoiseSuppression: true, audioInputDeviceId: 'mic-a' });
+  producer = fakeMicProducer('mic-1');
+  useVoiceStore.setState({
+    localUserId: 'me',
+    activeChannelId: null,
+    activeVoiceServerId: null,
+    dmCallConversationId: null,
+    dmCallUsers: [],
+    localStream: null,
+    selfMute: false,
+    selfDeaf: false,
+    pttActive: false,
+    msProducers: new Map(),
+    msSendTransport: null,
+    peers: new Map(),
+    channelUsers: new Map([['ch-1', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]]]),
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => { root.render(<Probe />); });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  store().stopLatencyMeasurement();
+  useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: null, localStream: null, msProducers: new Map(), pttActive: false });
+  vi.useRealTimers();
+});
+
+// ─── A: a mute or a deafen ends the hold ─────────────────────────────────────
+
+describe('a mute or a deafen clicked while the key holds the microphone open ends the hold', () => {
+  it('a mute: the hold ends, the controls show the mute flag', () => {
+    inVoiceChannel({ mute: true });
+    press();
+    expect(store().pttActive).toBe(true);
+    act(() => store().toggleMute());
+    expect(micTrack()!.enabled).toBe(false);
+    expect(store().pttActive).toBe(false);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+
+  it('a deafen: the hold ends too', () => {
+    inVoiceChannel({ mute: true });
+    press();
+    act(() => store().toggleDeaf());
+    expect(micTrack()!.enabled).toBe(false);
+    expect(store().pttActive).toBe(false);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+
+  it('the key still down does nothing more: its repeats and its release stay taken, nothing reopens or is sent', () => {
+    inVoiceChannel({ mute: true });
+    expect(press()).toBe(true);
+    act(() => store().toggleMute());
+    const sent = socket.emit.mock.calls.length;
+    const resumed = producer.resume.mock.calls.length;
+
+    // Taken, so Space or Enter never presses the mute button just clicked
+    expect(repeat()).toBe(true);
+    expect(repeat()).toBe(true);
+    expect(lift()).toBe(true);
+    act(() => { vi.advanceTimersByTime(1_000); });
+
+    expect(micTrack()!.enabled).toBe(false);
+    expect(producer.resume).toHaveBeenCalledTimes(resumed);
+    expect(socket.emit.mock.calls.length).toBe(sent);
+    // The next press is a new hold: under the flag it opens the microphone
+    expect(press()).toBe(true);
+    expect(micTrack()!.enabled).toBe(true);
+  });
+
+  it('a device switched after the mute, with the key still down, goes live closed', async () => {
+    inVoiceChannel({ mute: true });
+    press();
+    act(() => store().toggleMute());
+    await switchDevice('mic-b');
+    expect(store().localStream).toBe(opens.at(-1));
+    expect(micTrack()!.enabled).toBe(false);
+  });
+
+  it('a direct call: the same', () => {
+    inDirectCall({ mute: true });
+    press();
+    act(() => store().toggleMute());
+    expect(store().pttActive).toBe(false);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+});
+
+// ─── B: whatever else closes a microphone the key held open ──────────────────
+
+describe('whatever else closes a microphone the key held open ends the hold', () => {
+  it('a moderator\'s mute arriving while the key holds the microphone open under the flag', () => {
+    inVoiceChannel({ mute: true });
+    act(() => store().toggleMute());
+    press();
+    expect(micTrack()!.enabled).toBe(true);
+
+    moderatorMutes(true);
+    expect(micTrack()!.enabled).toBe(false);
+    expect(producer.paused).toBe(true);
+    expect(store().pttActive).toBe(false);
+    expect(lastPause()).toBe(true);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+
+  it('a transport restart under the flag closes the raw track and ends the hold', () => {
+    inVoiceChannel({ mute: true });
+    act(() => store().toggleMute());
+    press();
+    act(() => { store().handleVoiceRejoin('ch-1', 'transport-gone'); });
+    expect(micTrack()!.enabled).toBe(false);
+    expect(store().pttActive).toBe(false);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+
+  it('a direct call\'s re-join after a reconnect closes the microphone under push-to-talk and ends the hold', async () => {
+    inDirectCall({ mute: false });
+    press();
+    expect(micTrack()!.enabled).toBe(true);
+    await act(async () => { await reconnectHandler(); });
+    expect(micTrack()!.enabled).toBe(false);
+    expect(store().pttActive).toBe(false);
+    // Push-to-talk waiting for its key: the muted icon, not the manual mute
+    expect(shown()).toMatchObject({ off: true, manual: false });
+  });
+});
+
+// ─── C: the key under a moderator's mute ────────────────────────────────────
+
+describe('the push-to-talk key under a moderator\'s mute', () => {
+  it('is refused as the unmute click is: one notice a press, the key left alone, nothing opened or sent', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    const sent = socket.emit.mock.calls.length;
+
+    expect(press()).toBe(false);
+    expect(repeat()).toBe(false);
+    expect(lift()).toBe(false);
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    expect(toast.warning).toHaveBeenCalledWith('voice.toasts.mutedByModerator');
+    expect(micTrack()!.enabled).toBe(false);
+    expect(producer.resume).not.toHaveBeenCalled();
+    expect(socket.emit.mock.calls.length).toBe(sent);
+    expectAgreement('a press under a moderator\'s mute');
+
+    // Each press is refused with its notice
+    press();
+    lift();
+    expect(toast.warning).toHaveBeenCalledTimes(2);
+  });
+
+  it('once the moderator lifts the mute, the key opens the microphone again', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    moderatorMutes(false);
+    expect(press()).toBe(true);
+    expect(micTrack()!.enabled).toBe(true);
+    expectAgreement('pressed after the moderator lifted the mute');
+  });
+
+  it('across a reconnect: a press before the re-join is answered is closed by the answer, a press after it is refused', async () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    await act(async () => { await reconnectHandler(); });
+
+    // The reconnect forgot every row: the moderator's mute is not known here
+    // until the server answers the re-join
+    expect(press()).toBe(true);
+    expect(micTrack()!.enabled).toBe(true);
+
+    // The answer: the member's row with the mute the server keeps for them, then the update it sends them
+    act(() => {
+      store().addUserToChannel('ch-1', { id: 'me', selfMute: true, selfDeaf: false, serverMuted: true, serverDeafened: false } as never);
+      store().updateUserState('ch-1', 'me', true, false, true, false);
+    });
+    expect(micTrack()!.enabled).toBe(false);
+    expectAgreement('the re-join answered');
+
+    // The press taken before the answer is released as taken; the next one is refused
+    expect(lift()).toBe(true);
+    expect(press()).toBe(false);
+    expectAgreement('a press after the answer');
+    lift();
+  });
+});
+
+// ─── L: a moderator's mute sets the flag, and the server is told ─────────────
+
+describe('a moderator\'s mute sets the flag, and the server holds the self-mute with it', () => {
+  it('voice activity: the flag set by the mute is sent, so lifting the moderator\'s mute leaves the member shown muted', () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    inVoiceChannel({ mute: false });
+    act(() => { micTrack()!.enabled = true; });
+    expectAgreement('in the call, open');
+
+    moderatorMutes(true);
+    expect(store().selfMute).toBe(true);
+    expect(emitted()).toContainEqual(['voice:mute', true]);
+    expectAgreement('muted by a moderator');
+
+    moderatorMutes(false);
+    expect(store().selfMute).toBe(true);
+    expectAgreement('the moderator lifted it, the flag stays');
+
+    act(() => store().toggleMute());
+    expectAgreement('the member un-mutes');
+  });
+
+  it('a mute that does not concern the session held (another channel) sends nothing', () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    inVoiceChannel({ mute: false });
+    act(() => { store().updateUserState('ch-other', 'me', false, false, true, false); });
+    expect(emitted()).not.toContainEqual(['voice:mute', true]);
+  });
+});

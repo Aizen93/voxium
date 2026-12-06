@@ -1009,6 +1009,8 @@ describe('voiceStore', () => {
       useVoiceStore.setState({
         localUserId: 'me',
         selfMute: false,
+        // A moderator's mute applies in the voice channel this client is in
+        activeChannelId: 'ch-1',
         channelUsers: new Map([['ch-1', []]]),
         msProducers: new Map([[mic.id, mic], [screenAudio.id, screenAudio]]) as unknown as Map<string, Producer>,
       });
