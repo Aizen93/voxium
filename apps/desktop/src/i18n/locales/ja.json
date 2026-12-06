@@ -24,6 +24,7 @@
     "settings": "設定",
     "logout": "ログアウト",
     "somethingWentWrong": "問題が発生しました。もう一度お試しください。",
+    "requestTimedOut": "サーバーから時間内に応答がありませんでした。接続を確認してもう一度お試しください。",
     "changePassword": "パスワードを変更",
     "reset": "リセット",
     "saving": "保存中...",

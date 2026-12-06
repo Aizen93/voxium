@@ -95,7 +95,7 @@ describe('AttachmentDisplay media fetching', () => {
     const a = att({ fileName: 'p.png', mimeType: 'image/png' });
     await render(a);
     expect(h.apiGet).toHaveBeenCalledTimes(1);
-    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${a.s3Key}`, { responseType: 'blob' });
+    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${a.s3Key}`, { responseType: 'blob', timeout: 0 });
     expect(host.querySelector('img')).not.toBeNull();
   });
 
@@ -114,7 +114,7 @@ describe('AttachmentDisplay media fetching', () => {
 
     await click();
     expect(h.apiGet).toHaveBeenCalledTimes(1);
-    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${a.s3Key}`, { responseType: 'blob' });
+    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${a.s3Key}`, { responseType: 'blob', timeout: 0 });
     const el = host.querySelector(tag) as HTMLMediaElement;
     expect(el).not.toBeNull();
     expect(el.getAttribute('src')).toBe(created[0]);

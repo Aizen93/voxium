@@ -24,6 +24,7 @@
     "settings": "设置",
     "logout": "退出登录",
     "somethingWentWrong": "出了点问题，请重试。",
+    "requestTimedOut": "服务器未在规定时间内响应。请检查网络连接后重试。",
     "changePassword": "修改密码",
     "reset": "重置",
     "saving": "保存中...",

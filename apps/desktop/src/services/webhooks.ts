@@ -2,6 +2,7 @@ import axios from 'axios';
 import { WEBHOOKS_DISABLED_MESSAGE } from '@voxium/shared';
 import type { Webhook, WebhookCreated, WebhookTarget, WebhookType } from '@voxium/shared';
 import { api, API_BASE } from './api';
+import { API_LONG_WORK_TIMEOUT_MS } from './apiTimeouts';
 
 /**
  * Incoming-webhook management (Server settings → Integrations). Thin typed
@@ -84,7 +85,9 @@ export async function rotateWebhook(serverId: string, webhookId: string): Promis
 export async function deleteWebhook(serverId: string, webhookId: string, purge: boolean): Promise<{ deletedMessages: number }> {
   const { data } = await api.delete<{ success: boolean; data: { deletedMessages: number } }>(
     `${base(serverId)}/${webhookId}`,
-    purge ? { params: { purge: '1' } } : undefined,
+    // The long bound: the webhook's history is detached or deleted in batches
+    // before the answer, with or without purge
+    { ...(purge ? { params: { purge: '1' } } : {}), timeout: API_LONG_WORK_TIMEOUT_MS },
   );
   return data.data;
 }

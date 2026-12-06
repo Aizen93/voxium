@@ -24,6 +24,7 @@
     "settings": "Configurações",
     "logout": "Sair",
     "somethingWentWrong": "Algo deu errado. Por favor, tente novamente.",
+    "requestTimedOut": "O servidor não respondeu a tempo. Verifique sua conexão e tente novamente.",
     "changePassword": "Alterar senha",
     "reset": "Redefinir",
     "saving": "Salvando...",

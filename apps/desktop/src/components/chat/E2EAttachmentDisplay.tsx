@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Download, FileText, Image as ImageIcon, Film, Music, Lock } from 'lucide-react';
 import { api } from '../../services/api';
+import { NO_REQUEST_TIMEOUT } from '../../services/apiTimeouts';
 import { DeferredMedia } from './DeferredMedia';
 import type { E2EAttachmentMeta } from '@voxium/shared';
 
@@ -28,10 +29,11 @@ interface Props {
 }
 
 /** Fetch the ciphertext through the authenticated proxy and decrypt it in the
- *  engine; the plaintext is made into a Blob of the real type. */
+ *  engine; the plaintext is made into a Blob of the real type. The download
+ *  has no bound on its time: that depends on the file and the link. */
 async function fetchAndDecrypt(meta: E2EAttachmentMeta): Promise<Blob> {
   const [{ data }, engine] = await Promise.all([
-    api.get(`/uploads/${meta.s3Key}`, { responseType: 'arraybuffer' }),
+    api.get(`/uploads/${meta.s3Key}`, { responseType: 'arraybuffer', timeout: NO_REQUEST_TIMEOUT }),
     import('../../services/e2e/engine'),
   ]);
   await engine.initEngine();

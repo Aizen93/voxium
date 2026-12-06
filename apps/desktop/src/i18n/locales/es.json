@@ -24,6 +24,7 @@
     "settings": "Ajustes",
     "logout": "Cerrar sesión",
     "somethingWentWrong": "Algo salió mal. Por favor, inténtalo de nuevo.",
+    "requestTimedOut": "El servidor no respondió a tiempo. Comprueba tu conexión e inténtalo de nuevo.",
     "changePassword": "Cambiar contraseña",
     "reset": "Restablecer",
     "saving": "Guardando...",
