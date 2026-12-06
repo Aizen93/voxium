@@ -61,6 +61,20 @@ export class OwnedServersError extends ConflictError {
 }
 
 /**
+ * 409 of a device registration refused because the account already holds the
+ * most devices it may (PUT /e2e/devices): told apart from every other 409 so
+ * that the registration's hourly bucket gives its point back for this outcome
+ * alone, which wrote nothing. The message is the sentence the route's clients
+ * match, passed in by the route.
+ */
+export class DeviceLimitError extends ConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DeviceLimitError';
+  }
+}
+
+/**
  * 400 for a wrong account password typed from a signed-in session (the two
  * session sign-outs and the password change, routes/auth.ts): told apart from
  * every other 400 so that their shared bucket keeps the charge for this

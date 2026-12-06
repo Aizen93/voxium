@@ -47,6 +47,9 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
   webhookSigFailIp: 'The same count per client network across every webhook.',
   webhookManage: 'Webhook create, edit, rotate and delete per user per hour.',
   webhookRead: 'Webhook list reads per user per minute.',
+  e2eDevice: 'Encryption device registrations per account per hour. A registration refused because the account already holds its maximum number of devices is not counted.',
+  e2eDeviceAttempt: 'Every encryption device registration request per account, whatever its outcome, counted in front of the hourly budget.',
+  e2eDeviceRevoke: 'Encryption device removals per account per hour, counted apart from the registration budgets.',
   general: 'Per-IP budget for requests without a valid sign-in, charged on every route under /api/v1 except webhook deliveries (mounted outside it), on top of any route-specific limit.',
   generalUser: 'Per-user budget for signed-in requests, charged on every route under /api/v1 except webhook deliveries (mounted outside it), on top of any route-specific limit.',
 };

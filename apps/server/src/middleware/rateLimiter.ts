@@ -255,7 +255,27 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // E2E key distribution: registration is rare (per install / key reset);
   // bundle claims consume the TARGET user's one-time keys, so they get a
   // tighter budget than plain reads to slow deliberate prekey draining.
-  e2eDevice:      { keyPrefix: 'rl:e2edev',    points: 5,   duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Device Register' },
+  //
+  // Three device buckets that must stay apart. e2eDevice counts the
+  // registrations that were NOT refused at the device limit: one refused
+  // there wrote nothing and gets its point back (rateLimitE2EDevice), because
+  // a client sends a registration at every start that finds no device of its
+  // own, so a device the limit refuses would otherwise spend the hour's budget
+  // just by being opened. A request e2eDevice itself answers 429 gives back
+  // the point its refused consume added (refundRejected): several refused
+  // registrations in flight at once would otherwise leave the counter full
+  // after each got its own point back. e2eDeviceAttempt is mounted in front
+  // of it and counts EVERY registration request, so the refused ones keep a
+  // bound of their own (each takes the account row lock): far above what a
+  // person does, over a short window. e2eDeviceRevoke is the revoke's alone:
+  // removing a device is the way out of the device limit, and no number of
+  // registration requests may spend it. Its default is the devices an
+  // account can hold (E2E_LIMITS.MAX_DEVICES) plus the registrations of one
+  // e2eDevice window: above what an hour of ordinary use needs (a revoke of
+  // a device already gone spends a point too).
+  e2eDevice:        { keyPrefix: 'rl:e2edev',    points: 5,  duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Register' },
+  e2eDeviceAttempt: { keyPrefix: 'rl:e2edevtry', points: 30, duration: 600,  blockDuration: 0, keyType: 'userId', label: 'E2E Device Register (every request)' },
+  e2eDeviceRevoke:  { keyPrefix: 'rl:e2erevoke', points: 10, duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Revoke' },
   e2eKeys:        { keyPrefix: 'rl:e2ekeys',   points: 10,  duration: 60,  blockDuration: 0,   keyType: 'userId', label: 'E2E Key Upload' },
   // Sized for the worst LEGITIMATE burst: a secure channel's first rotation
   // claims one bundle per member device it has no Olm session with —
@@ -498,11 +518,22 @@ interface MiddlewareOptions {
    *  right password is not a guess, and a team signing in from one address
    *  must not spend the budget meant for the wrong ones. */
   refundOnSuccess?: boolean;
-  /** Count only the requests this says were counted failures: the point is
-   *  given back when the response finishes unless it returns true (a step-up
-   *  whose password was wrong). An aborted request keeps its charge, as for
-   *  refundOnSuccess. */
+  /** Count only the requests this says are counted: the point is given back
+   *  when the response finishes unless it returns true (the step-up keeps a
+   *  wrong password alone; the device registration keeps everything but the
+   *  refusal at the device limit). An aborted request keeps its charge, as
+   *  for refundOnSuccess. */
   refundUnless?: (res: Response) => boolean;
+  /** Give back the point a REFUSED consume added. The store counts a consume
+   *  even when it refuses it, so requests this bucket answers 429 would raise
+   *  the counter past its limit and leave it full once the requests in flight
+   *  beside them got their own points back. For a bucket whose every counted
+   *  request may be given back (refundUnless) and that has no block: a 429
+   *  from it ran nothing, so it counts nothing. A bucket in front of it is
+   *  what bounds the number of requests. While the bucket has a block (one
+   *  set at run time; a default with one is refused when the middleware is
+   *  made) nothing refused is given back. */
+  refundRejected?: boolean;
 }
 
 /** The one 429 every limiter answers: `Retry-After` in whole seconds and the
@@ -512,11 +543,34 @@ function answerTooManyRequests(res: Response, msBeforeNext: number): void {
   res.status(429).json({ success: false, error: 'Too many requests. Please try again later.' });
 }
 
+/** Whether the point of a consume the bucket refused is given back
+ *  (refundRejected). Only while the bucket has no block, and only when the
+ *  refusal itself says the counter stands past the limit: that is the point
+ *  this consume added on top. A store that refused without counting it has
+ *  nothing to give back, and giving back anyway would lower the counter
+ *  under what the charged requests hold. */
+function refusedConsumeIsGivenBack(name: string, refusal: RateLimiterRes): boolean {
+  const cfg = getConfig(name);
+  return cfg.blockDuration === 0 && refusal.consumedPoints > cfg.points;
+}
+
 function createMiddleware(
   name: string,
   keyFn: (req: Request) => string,
   options: MiddlewareOptions = {},
 ) {
+  // A bucket that blocks never gives a refused consume back. The store starts
+  // a block at the FIRST consume past the limit only: a counter brought back
+  // to the limit would start the block over at every refusal (it would end
+  // only after a whole block with no request), and the block is written as
+  // the count of the consume that started it, which drops the consumes
+  // refused beside it, so their points given back would let requests through
+  // while it lasts. The default is refused here; a block an administrator
+  // sets at run time is read at each refusal (refusedConsumeIsGivenBack), and
+  // the bucket then counts refusals as the store does.
+  if (options.refundRejected && DEFAULTS[name]?.blockDuration !== 0) {
+    throw new Error(`Rate limiter ${name}: refundRejected needs a bucket without a block`);
+  }
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     let key = 'unknown';
     try {
@@ -524,6 +578,7 @@ function createMiddleware(
       await getLimiter(name).consume(key);
     } catch (err) {
       if (err instanceof RateLimiterRes) {
+        if (options.refundRejected && refusedConsumeIsGivenBack(name, err)) void refundRateLimit(name, key);
         answerTooManyRequests(res, err.msBeforeNext);
         return;
       }
@@ -1129,7 +1184,23 @@ export const rateLimitThemeManage = createMiddleware('themeManage', byUserId);
 export const rateLimitThemeBrowse = createMiddleware('themeBrowse', byUserId);
 export const rateLimitDiscoveryBrowse = createMiddleware('discoveryBrowse', byUserId);
 export const rateLimitDiscoveryJoin = createMiddleware('discoveryJoin', byUserId);
-export const rateLimitE2EDevice = createMiddleware('e2eDevice', byUserId);
+/**
+ * Set by the device registration when the account already holds the most
+ * devices it may (a DeviceLimitError): the one outcome whose point the
+ * hourly registration bucket gives back.
+ */
+export const DEVICE_LIMIT_REFUSED_LOCAL = 'deviceLimitRefused';
+/** Every registration request, mounted in front of rateLimitE2EDevice. */
+export const rateLimitE2EDeviceAttempt = createMiddleware('e2eDeviceAttempt', byUserId);
+/** A registration keeps its charge whatever its outcome, except the refusal at
+ *  the device limit; a request this bucket refuses adds nothing to it (see the
+ *  three device buckets in the table above). */
+export const rateLimitE2EDevice = createMiddleware('e2eDevice', byUserId, {
+  refundUnless: (res) => res.locals[DEVICE_LIMIT_REFUSED_LOCAL] !== true,
+  refundRejected: true,
+});
+/** The revoke's own bucket: no registration request spends it. */
+export const rateLimitE2EDeviceRevoke = createMiddleware('e2eDeviceRevoke', byUserId);
 export const rateLimitE2EKeys = createMiddleware('e2eKeys', byUserId);
 export const rateLimitE2EBundle = createMiddleware('e2eBundle', byUserId);
 export const rateLimitE2EStatus = createMiddleware('e2eStatus', byUserId);

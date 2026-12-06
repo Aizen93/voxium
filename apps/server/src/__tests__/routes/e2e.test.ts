@@ -26,7 +26,11 @@ vi.mock('../../middleware/auth', () => ({
 vi.mock('../../middleware/rateLimiter', () => {
   const passthrough = (_req: any, _res: any, next: any) => next();
   return {
-    rateLimitE2EDevice: passthrough,
+    // spied on: the registration and the revoke must not share a budget
+    rateLimitE2EDevice: vi.fn(passthrough),
+    rateLimitE2EDeviceAttempt: vi.fn(passthrough),
+    rateLimitE2EDeviceRevoke: vi.fn(passthrough),
+    DEVICE_LIMIT_REFUSED_LOCAL: 'deviceLimitRefused',
     rateLimitE2EKeys: passthrough,
     rateLimitE2EBundle: passthrough,
     rateLimitE2EStatus: passthrough,
@@ -100,7 +104,14 @@ vi.mock('../../utils/prisma', () => ({
 import { prisma } from '../../utils/prisma';
 import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';
-import { rateLimitE2EShareAck, rateLimitE2EShares } from '../../middleware/rateLimiter';
+import {
+  DEVICE_LIMIT_REFUSED_LOCAL,
+  rateLimitE2EDevice,
+  rateLimitE2EDeviceAttempt,
+  rateLimitE2EDeviceRevoke,
+  rateLimitE2EShareAck,
+  rateLimitE2EShares,
+} from '../../middleware/rateLimiter';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, TRANSACTION_CONFLICT_RETRIES } from '../../utils/transactionRetry';
 import { lazyStatement } from '../helpers/lazyStatement';
 
@@ -1262,6 +1273,88 @@ describe('E2E routes — device lists', () => {
     const res = await request(createApp()).get('/api/v1/e2e/devices/user-1');
     expect(res.status).toBe(200);
     expect(prisma.conversation.findUnique).not.toHaveBeenCalled();
+  });
+});
+
+// ─── The device budgets: which bucket each route is behind ──────────────────
+// (what the buckets then do is in e2eDeviceBudget.test.ts, on the real limiter)
+
+describe('E2E routes — the device budgets', () => {
+  beforeEach(() => {
+    storedDevice(null);
+  });
+
+  it('a registration is behind the attempts bucket and then the hourly one, never the revoke\'s', async () => {
+    const device = makeTestDevice('user-1', DEVICE_A);
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+
+    const res = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(device));
+
+    expect(res.status).toBe(201);
+    expect(rateLimitE2EDeviceAttempt).toHaveBeenCalledTimes(1);
+    expect(rateLimitE2EDevice).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(rateLimitE2EDeviceAttempt).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(rateLimitE2EDevice).mock.invocationCallOrder[0]);
+    expect(rateLimitE2EDeviceRevoke).not.toHaveBeenCalled();
+  });
+
+  it('a revoke is behind its own bucket alone', async () => {
+    storedDevice({ id: 'row-a' });
+
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+
+    expect(res.status).toBe(200);
+    expect(rateLimitE2EDeviceRevoke).toHaveBeenCalledTimes(1);
+    expect(rateLimitE2EDevice).not.toHaveBeenCalled();
+    expect(rateLimitE2EDeviceAttempt).not.toHaveBeenCalled();
+  });
+
+  it('marks the response for the hourly bucket only when the registration is refused at the device limit', async () => {
+    const outcomes: unknown[] = [];
+    /** Records, as the response finishes, what the hourly bucket would read. */
+    const watch = (label: string) => vi.mocked(rateLimitE2EDevice).mockImplementationOnce(((_req: any, res: any, next: any) => {
+      res.on('finish', () => outcomes.push([label, res.statusCode, res.locals[DEVICE_LIMIT_REFUSED_LOCAL]]));
+      next();
+    }) as any);
+    const send = (body: object) => request(createApp()).put('/api/v1/e2e/devices').send(body);
+
+    watch('at the limit');
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(E2E_LIMITS.MAX_DEVICES);
+    const refused = await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+    // the status and the sentence the clients match, unchanged
+    expect(refused.status).toBe(409);
+    expect(refused.body).toEqual({
+      success: false,
+      error: `Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`,
+    });
+
+    watch('registered');
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    watch('malformed');
+    await send({ deviceId: 'x' });
+
+    watch('account gone');
+    vi.mocked(prisma.$queryRaw).mockImplementation((() => Promise.resolve([])) as any);
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    watch('database failure');
+    vi.mocked(prisma.$queryRaw).mockImplementation(defaultQueryRaw as any);
+    vi.mocked(prisma.e2EDevice.count).mockRejectedValueOnce(new Error('connection lost'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+    error.mockRestore();
+
+    expect(outcomes).toEqual([
+      ['at the limit', 409, true],
+      ['registered', 201, undefined],
+      ['malformed', 400, undefined],
+      ['account gone', 404, undefined],
+      ['database failure', 500, undefined],
+    ]);
   });
 });
 
