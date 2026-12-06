@@ -31,6 +31,8 @@ const MACHINE_SENSE = new Set([
   'secureVoice.createHint', // "the server only ever relays sound"
   'secureChannel.pinnedDowngrade', // "the server now lists it"
   'webhooks.reveal.invalidUrl', // "the server sent a malformed URL"
+  'e2e.deviceLimitListNote', // "the devices the server lists for your account"
+  'e2e.deviceLimitListEmpty', // "the server lists no devices"
 ]);
 
 function leaves(node: unknown, prefix = ''): Array<[string, string]> {

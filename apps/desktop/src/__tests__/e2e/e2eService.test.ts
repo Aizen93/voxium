@@ -740,7 +740,7 @@ function createFakeServer() {
         throw new Error(`unmocked POST ${url}`);
       },
 
-      async delete(url: string) {
+      async delete(url: string, config?: { data?: unknown }) {
         assertSignedIn(userId);
         if (url === '/e2e/backup') {
           return ok({ deleted: backups.delete(userId) });
@@ -753,6 +753,9 @@ function createFakeServer() {
         }
         const revokeMatch = url.match(/^\/e2e\/devices\/me\/([^/]+)$/);
         if (revokeMatch) {
+          // routes/e2e.ts: the account password in the body, read before the device id
+          const password = (config?.data as { password?: unknown } | undefined)?.password;
+          if (typeof password !== 'string' || password.length === 0) throw new Error('400: Password is required');
           const user = userOf(userId);
           const deviceId = revokeMatch[1];
           if (!user.devices.delete(deviceId)) throw new Error('404: no device');
@@ -840,6 +843,8 @@ type Server = ReturnType<typeof createFakeServer>;
 
 let uniq = 0;
 let vaultSeq = 0;
+/** What a revoke sends as the account password (the fake asks for one, as the route does). */
+const ACCOUNT_PASSWORD = 'account-password-for-the-revoke';
 /** Every service `makeDevice` built in the running test: `flushQueue` waits for their queues. */
 const liveServices = new Set<E2EService>();
 beforeEach(() => liveServices.clear());
@@ -1143,8 +1148,8 @@ describe('E2EService (client crypto core)', () => {
       [bobPhone.service.deviceId, bobOldTablet.service.deviceId].sort()
     );
     expect(own.currentDeviceId).toBe(bobPhone.service.deviceId);
-    await expect(bobPhone.service.revokeDevice(bobPhone.service.deviceId)).rejects.toThrow(/device you are using/);
-    await bobPhone.service.revokeDevice(bobOldTablet.service.deviceId);
+    await expect(bobPhone.service.revokeDevice(bobPhone.service.deviceId, ACCOUNT_PASSWORD)).rejects.toThrow(/device you are using/);
+    await bobPhone.service.revokeDevice(bobOldTablet.service.deviceId, ACCOUNT_PASSWORD);
     expect(server.users.get(bobId)!.devices.has(bobOldTablet.service.deviceId)).toBe(false);
 
     const { envelope: after } = await alice.service.encryptMessage('c1', bobId, 'after the revocation');
@@ -1910,7 +1915,7 @@ describe('E2EService (client crypto core)', () => {
     server.setKeyshareUploadFailure(true);
     const { envelope: one } = await alice.service.encryptMessage('c1', bobId, 'one');
     server.setKeyshareUploadFailure(false);
-    await bobPhone.service.revokeDevice(bobTablet.service.deviceId);
+    await bobPhone.service.revokeDevice(bobTablet.service.deviceId, ACCOUNT_PASSWORD);
 
     const { envelope: two } = await alice.service.encryptMessage('c1', bobId, 'two');
     expect(sidOf(two)).not.toBe(sidOf(one));
@@ -2381,7 +2386,7 @@ describe('E2EService (cross-signing)', () => {
       id: 'm1', conversationId: 'c1', authorId: alice.userId, content: envelope,
     })).text).toBe('delivered anyway');
 
-    await bobPhone.service.revokeDevice(injected.service.deviceId);
+    await bobPhone.service.revokeDevice(injected.service.deviceId, ACCOUNT_PASSWORD);
     await alice.service.fetchDeviceList(bobId, true);
     const cleared = await alice.service.deviceListStatus(bobId);
     // gone from the list ⇒ nothing left to label as unsigned…
@@ -3176,7 +3181,7 @@ describe('E2EService (cross-signing)', () => {
     await flushQueue();
     await phone.service.approveDevice(laptop.service.deviceId);
     const laptopId = laptop.service.deviceId;
-    await phone.service.revokeDevice(laptopId);
+    await phone.service.revokeDevice(laptopId, ACCOUNT_PASSWORD);
 
     // the same device id comes back, unsigned
     const reborn = makeDevice(server, aliceId, {
@@ -10391,5 +10396,118 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
         await release();
       }
     });
+  });
+});
+
+describe('E2EService — the account password typed for a start', () => {
+  // The server asks the account password when a registration would add this
+  // device, or give it new identity keys, and the session was not signed in
+  // minutes ago. The password the person typed for ONE start goes into that
+  // start's registration request and nowhere else.
+  const PASSWORD = 'typed-account-password-7f3a';
+
+  function recordingDevice(refuseFirstRegistration: boolean) {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-pw-${uniq}`;
+    const base = server.apiFor(userId);
+    const calls: Array<{ verb: string; url: string; args: unknown[] }> = [];
+    let refuse = refuseFirstRegistration;
+    const verb = (name: 'get' | 'put' | 'post' | 'delete') =>
+      async (...args: unknown[]) => {
+        const url = args[0] as string;
+        calls.push({ verb: name, url, args: args.slice(1) });
+        if (name === 'put' && url === '/e2e/devices' && refuse) {
+          refuse = false;
+          // as the HTTP client hands a refusal over: the error holds the
+          // request it answers, body included
+          throw Object.assign(new Error('400: Password is incorrect'), {
+            isAxiosError: true,
+            config: { data: JSON.stringify(args[1]) },
+            response: { status: 400, data: { success: false, error: 'Password is incorrect' } },
+          });
+        }
+        return (base[name] as (...callArgs: unknown[]) => Promise<unknown>)(...args);
+      };
+    const service = new E2EService(userId, {
+      api: { get: verb('get'), put: verb('put'), post: verb('post'), delete: verb('delete') } as unknown as E2EServiceOptions['api'],
+      keyProvider: memoryKeyProvider(),
+      wasmInput: wasmBytes,
+      vaultNamespace: `v${++vaultSeq}`,
+      deviceListCacheMs: 0,
+    });
+    liveServices.add(service);
+    const registrations = () =>
+      calls.filter((c) => c.verb === 'put' && c.url === '/e2e/devices').map((c) => c.args[0] as Record<string, unknown>);
+    return { service, calls, registrations };
+  }
+
+  /** Everything a value can show of itself as text, typed arrays decoded too. */
+  function asText(value: unknown): string {
+    return JSON.stringify(value, (_key, v: unknown) => {
+      if (v instanceof Uint8Array) return Buffer.from(v).toString('utf8');
+      if (v instanceof ArrayBuffer) return Buffer.from(new Uint8Array(v)).toString('utf8');
+      return v;
+    }) ?? String(value);
+  }
+
+  it('goes into that start’s registration body alone: no other request, no vault write, no console line, not the next start', async () => {
+    const store = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (...a: unknown[]) => unknown; add: (...a: unknown[]) => unknown } } })
+      .IDBObjectStore.prototype;
+    const vaultPuts = vi.spyOn(store, 'put');
+    const vaultAdds = vi.spyOn(store, 'add');
+    const consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {})
+    );
+    try {
+      const d = recordingDevice(true);
+      // the first registration is refused as a wrong password would be
+      await expect(d.service.initialize({ password: PASSWORD })).rejects.toThrow(/Password is incorrect/);
+      expect(d.registrations()).toHaveLength(1);
+      expect(d.registrations()[0].password).toBe(PASSWORD);
+      // the one request that carried it
+      expect(d.calls.filter((c) => asText(c.args).includes(PASSWORD))).toHaveLength(1);
+
+      // the next start, without a password, sends none
+      await d.service.initialize();
+      await flushQueue();
+      expect(d.registrations()).toHaveLength(2);
+      expect('password' in d.registrations()[1]).toBe(false);
+      expect(d.calls.filter((c) => asText(c.args).includes(PASSWORD))).toHaveLength(1);
+
+      const written = [...vaultPuts.mock.calls, ...vaultAdds.mock.calls];
+      expect(written.length).toBeGreaterThan(0);
+      expect(written.some((args) => asText(args).includes(PASSWORD))).toBe(false);
+      for (const spy of consoleSpies) {
+        expect(spy.mock.calls.some((args) => asText(args).includes(PASSWORD))).toBe(false);
+      }
+    } finally {
+      vaultPuts.mockRestore();
+      vaultAdds.mockRestore();
+      for (const spy of consoleSpies) spy.mockRestore();
+    }
+  });
+
+  it('a call that joins a start already running hands its password nowhere', async () => {
+    const d = recordingDevice(false);
+    const first = d.service.initialize();
+    const second = d.service.initialize({ password: PASSWORD });
+    await Promise.all([first, second]);
+    await flushQueue();
+    expect(d.registrations()).toHaveLength(1);
+    expect('password' in d.registrations()[0]).toBe(false);
+    expect(d.calls.some((c) => asText(c.args).includes(PASSWORD))).toBe(false);
+  });
+
+  it('a revoke sends the password in that request’s body alone', async () => {
+    const d = recordingDevice(false);
+    await d.service.initialize();
+    await flushQueue();
+    await expect(d.service.revokeDevice('AAAAAAAAAAAAAAAA', PASSWORD)).rejects.toThrow(/404/);
+    const revokes = d.calls.filter((c) => c.verb === 'delete');
+    expect(revokes).toHaveLength(1);
+    expect(revokes[0].url).toBe('/e2e/devices/me/AAAAAAAAAAAAAAAA');
+    expect(revokes[0].args[0]).toEqual({ data: { password: PASSWORD } });
+    expect(d.calls.filter((c) => asText(c.args).includes(PASSWORD))).toHaveLength(1);
   });
 });

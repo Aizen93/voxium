@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { lazyStatement } from '../helpers/lazyStatement';
 import * as store from '../../utils/sessionStore';
+import { DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS } from '@voxium/shared';
 
 /**
- * The SQL of the sign-in sessions. These statements were run as written
+ * The SQL of the sign-in sessions. These statements (all but the last
+ * block's, isRecentCredentialSession, which says so) were run as written
  * against a real PostgreSQL 16 whose connections use a TimeZone of UTC+14
  * (Pacific/Kiritimati), from a Node process in America/Los_Angeles: the
  * expiry, the grace window and the sweep's cutoff came out on the database's
@@ -341,5 +343,53 @@ describe('sessionStore — the list, and signing out of the other sessions', () 
     expect(sql).toMatch(/^DELETE FROM sessions s USING \(SELECT \(now\(\) AT TIME ZONE 'UTC'\)::timestamp\(3\) AS now\) t WHERE s\.user_id = \? AND s\.id <> \? RETURNING s\.id, \(s\.token_version = \?::integer AND s\.expires_at > t\.now\) AS live$/);
     expect(values).toEqual(['u-1', 'sid-keep', 4]);
     expectDatabaseClockOnly(sql);
+  });
+});
+
+describe('sessionStore — the proof a device registration reads (isRecentCredentialSession)', () => {
+  // Unlike the statements above, this one was NOT run against a PostgreSQL
+  // when it was written: what follows pins its text, each condition by name.
+  const WINDOW = 900;
+
+  it('one statement: the caller\'s own row, at the account\'s version, not expired, created within the window on the database\'s clock, and never a session a refresh token issued before sessions was upgraded into', async () => {
+    results.push([{ id: 'sid-1' }]);
+    await expect(store.isRecentCredentialSession(db(), 'sid-1', 'u-1', WINDOW)).resolves.toBe(true);
+
+    expect(calls).toHaveLength(1);
+    const { sql, values } = calls[0];
+    expect(sql).toMatch(/^SELECT s\.id FROM sessions s JOIN users u ON u\.id = s\.user_id CROSS JOIN \(SELECT \(now\(\) AT TIME ZONE 'UTC'\)::timestamp\(3\) AS now\) t WHERE /);
+    // the row is the caller's: its id AND its account
+    expect(sql).toContain('WHERE s.id = ? AND s.user_id = ?');
+    // a password change, a reset or a ban since the sign-in ended it
+    expect(sql).toContain('AND s.token_version = u.token_version');
+    expect(sql).toContain('AND s.expires_at > t.now');
+    // created no later than now and no earlier than the window: a time ahead
+    // of the clock is never recent
+    expect(sql).toContain('AND s.created_at <= t.now');
+    expect(sql).toContain('AND s.created_at >= t.now - make_interval(secs => ?::float8)');
+    // a session opened by an upgrade was opened without a password
+    expect(sql).toContain('AND NOT EXISTS (SELECT 1 FROM legacy_refresh_redemptions r WHERE r.session_id = s.id)');
+    expect(values).toEqual(['sid-1', 'u-1', WINDOW]);
+    expectDatabaseClockOnly(sql);
+    // it reads, and locks nothing
+    expect(sql).not.toMatch(/\bFOR (UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b/);
+    expect(ran).toEqual(['query#0']);
+  });
+
+  it('no row is false; a statement that fails throws (never read as an answer)', async () => {
+    await expect(store.isRecentCredentialSession(db(), 'sid-1', 'u-1', WINDOW)).resolves.toBe(false);
+
+    const failing = {
+      $queryRaw: vi.fn(() => Promise.reject(new Error('connection lost'))),
+      $executeRaw: vi.fn(),
+    } as unknown as store.SessionDb;
+    await expect(store.isRecentCredentialSession(failing, 'sid-1', 'u-1', WINDOW)).rejects.toThrow('connection lost');
+  });
+
+  it('the redemption record outlives the window: it is swept only the margin past the old token\'s expiry, and that margin is longer than the window', async () => {
+    // An upgrade happens before the old token expires, and its session is
+    // created then: the record that marks it stays at least the margin
+    expect(DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).toBe(900);
+    expect(DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).toBeLessThan(store.SWEEP_MARGIN_SECONDS);
   });
 });

@@ -25,6 +25,7 @@ import {
   revokeSession, type SessionLabel, type SessionTokens,
 } from './sessionService';
 import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
+import { getTimingEqualizerHash, requireAccountPassword } from './stepUp';
 
 /**
  * The consent SELECT fragment every user payload includes, and the mapping
@@ -41,26 +42,11 @@ export function withConsentFlag<T extends { termsAcceptedAt: Date | null; privac
   return { ...rest, consentRequired: consentIsRequired({ termsAcceptedAt, privacyAcceptedAt }) };
 }
 
-// Timing-equalization hash for login attempts against unknown emails (same
-// convention as requestPasswordReset): skipping bcrypt when the user doesn't
-// exist makes the response measurably faster, enumerating registered emails.
-// Generated EAGERLY at module load with the same cost factor as real password
-// hashes — lazy init would make the first unknown-email login pay hash+compare
-// (2× a real login's cost), itself a one-request timing signal.
-let timingEqualizerHash: string | null = null;
-const timingEqualizerReady = bcrypt.hash(crypto.randomBytes(16).toString('hex'), 12)
-  .then((hash) => { timingEqualizerHash = hash; })
-  .catch((err) => console.warn('[Auth] Timing-equalizer hash init failed (will retry lazily):', describeCaughtErrorWithStack(err)));
-
-async function getTimingEqualizerHash(): Promise<string> {
-  if (!timingEqualizerHash) {
-    await timingEqualizerReady;
-    if (!timingEqualizerHash) {
-      timingEqualizerHash = await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 12);
-    }
-  }
-  return timingEqualizerHash;
-}
+// The timing-equalization hash for login attempts against unknown emails
+// (same convention as requestPasswordReset): skipping bcrypt when the user
+// doesn't exist makes the response measurably faster, enumerating registered
+// emails. One hash, made eagerly in services/stepUp.ts, which the password
+// step-up of a session compares against too.
 
 /**
  * `label` is what the session this sign-in opens is labelled as (derived by
@@ -470,21 +456,10 @@ export async function changePassword(
 
 // ─── Signing out of one session, or of every other ──────────────────────────
 
-/**
- * The account password, as the step-up of the two session sign-outs below:
- * the hash work is done on every branch (an account gone since the caller
- * was admitted is compared against the equalizer hash, then 401 'User not
- * found'). A wrong password is PasswordStepUpError (400 'Password is
- * incorrect'), the one answer whose step-up charge is kept (routes/auth.ts).
- * It runs before anything that depends on a session id, so the time and the
- * answer of a wrong password never tell whether one exists.
- */
-async function requireAccountPassword(userId: string, password: string): Promise<void> {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { password: true } });
-  const valid = await bcrypt.compare(password, user ? user.password : await getTimingEqualizerHash());
-  if (!user) throw new UnauthorizedError('User not found');
-  if (!valid) throw new PasswordStepUpError();
-}
+// The step-up of the two session sign-outs below is the account password
+// (requireAccountPassword, services/stepUp.ts), checked before anything that
+// depends on a session id, so the time and the answer of a wrong password
+// never tell whether one exists.
 
 /**
  * DELETE /auth/sessions/:sessionId: end ONE other session of the caller's
