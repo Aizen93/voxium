@@ -1,7 +1,10 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import {
+  DEVICE_LIMIT_REFUSED_LOCAL,
   rateLimitE2EDevice,
+  rateLimitE2EDeviceAttempt,
+  rateLimitE2EDeviceRevoke,
   rateLimitE2EKeys,
   rateLimitE2EBundle,
   rateLimitE2EStatus,
@@ -14,7 +17,7 @@ import { prisma } from '../utils/prisma';
 import { lockAccountRows } from '../utils/accountRowLocks';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from '../utils/transactionRetry';
 import { acknowledgeKeyShares, claimAndDeleteKeyShares, leaseKeyShares } from '../utils/keyShareInbox';
-import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../utils/errors';
+import { BadRequestError, ConflictError, DeviceLimitError, ForbiddenError, NotFoundError } from '../utils/errors';
 import {
   E2E_KEY_B64_RE,
   E2E_KEY_ID_B64_RE,
@@ -293,8 +296,16 @@ async function getMasterKeyInfo(userId: string): Promise<{ masterKey: string | n
 }
 
 // ─── Register / replace one of your devices ──────────────────────────────────
+//
+// Two buckets, the wide one first: every request counts against
+// e2eDeviceAttempt, and against e2eDevice unless it is refused at the device
+// limit (the catch below marks that refusal, which wrote nothing, and the
+// bucket gives the point back). A client sends this request at every start
+// that finds no device of its own, so a device the limit refuses sends it each
+// time it is opened: those requests must not spend the budget of the
+// registration that follows the removal of a device.
 
-e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response, next: NextFunction) => {
+e2eRouter.put('/devices', rateLimitE2EDeviceAttempt, rateLimitE2EDevice, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
     const { deviceId, curve25519Key, ed25519Key, deviceSignature, oneTimeKeys, fallbackKey } = req.body ?? {};
@@ -398,7 +409,7 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
         if (!existing) {
           const deviceCount = await tx.e2EDevice.count({ where: { userId } });
           if (deviceCount >= E2E_LIMITS.MAX_DEVICES) {
-            throw new ConflictError(`Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`);
+            throw new DeviceLimitError(`Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`);
           }
         }
         const identityChanged = !!existing &&
@@ -499,6 +510,8 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
       },
     });
   } catch (err) {
+    // The one outcome the hourly registration bucket does not keep charged
+    if (err instanceof DeviceLimitError) res.locals[DEVICE_LIMIT_REFUSED_LOCAL] = true;
     next(err);
   }
 });
@@ -561,10 +574,13 @@ e2eRouter.get('/devices/me', rateLimitE2EStatus, async (req: Request, res: Respo
 });
 
 // ─── Revoke one of your own devices ──────────────────────────────────────────
+//
+// A bucket of its own (e2eDeviceRevoke): removing a device is the way out of
+// the device limit, so no registration request, refused or not, spends it.
 
 e2eRouter.delete(
   '/devices/me/:deviceId',
-  rateLimitE2EDevice,
+  rateLimitE2EDeviceRevoke,
   async (req: Request<{ deviceId: string }>, res: Response, next: NextFunction) => {
     try {
       const userId = req.user!.userId;
