@@ -427,6 +427,69 @@ let voiceSessionGeneration = 0;
  *  session, which that answer must not end. */
 let dmRejoinSentUnder: number | null = null;
 
+// ─── What a join was not there to receive ────────────────────────────────────
+//
+// A mute, a deafen or a push-to-talk press sent while a join is still being
+// answered reaches a server that does not hold the session yet, which drops
+// it: the state the join stated stands there while the person's own controls
+// show another. Each join (a first join, a transport restart, a reconnect)
+// records the state it stated, and once the session exists (a voice
+// channel's transports arrive, a direct call confirms this account's place)
+// what differs is sent, once. This opens nothing: it tells the server what
+// the microphone already is.
+
+/** The state the last join stated, until the session it asked for exists. */
+let joinStated: { kind: 'server' | 'dm'; session: number; mute: boolean; deaf: boolean } | null = null;
+
+function noteJoinStated(kind: 'server' | 'dm', mute: boolean, deaf: boolean): void {
+  joinStated = { kind, session: voiceSessionGeneration, mute, deaf };
+}
+
+/**
+ * The session the last join asked for exists now: send what changed since
+ * the join stated its state, once. A closed microphone is told before the
+ * deafen, so it is never shown open; in a direct call the speaking state is
+ * sent again while the microphone is open (the detector sends only changes,
+ * and what it sent before the place existed was dropped).
+ */
+function sendStateTheJoinMissed(kind: 'server' | 'dm'): void {
+  const stated = joinStated;
+  if (!stated || stated.kind !== kind) return;
+  joinStated = null;
+  if (stated.session !== voiceSessionGeneration) return;
+  const socket = getSocket();
+  if (!socket) return;
+  const state = useVoiceStore.getState();
+  const muteNow = !state.localStream || !micShouldBeOpen();
+  const deafNow = state.selfDeaf;
+  let toldMute = stated.mute;
+  let toldDeaf = stated.deaf;
+  if (kind === 'server') {
+    // What the server holds, not only what was sent: it applies a
+    // moderator's mute or deafen it keeps for the member at the join, the
+    // self-mute (and the self-deafen) with it
+    const me = (state.channelUsers.get(state.activeChannelId ?? '') || []).find((u) => u.id === state.localUserId);
+    if (me?.serverMuted) toldMute = true;
+    if (me?.serverDeafened) { toldMute = true; toldDeaf = true; }
+  }
+  const tellMute = (muted: boolean) => {
+    if (kind === 'server') socket.emit('voice:mute', muted);
+    else socket.emit('dm:voice:mute', muted);
+  };
+  if (muteNow && !toldMute) {
+    tellMute(true);
+    toldMute = true;
+  }
+  if (deafNow !== toldDeaf) {
+    if (kind === 'server') socket.emit('voice:deaf', deafNow);
+    else socket.emit('dm:voice:deaf', deafNow);
+    // A voice channel's deafen mutes the session on the server too
+    if (kind === 'server' && deafNow) toldMute = true;
+  }
+  if (!muteNow && toldMute) tellMute(false);
+  if (kind === 'dm' && !muteNow) resendSpeaking();
+}
+
 // Track ICE restart timers per DM peer
 const iceRestartTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -881,8 +944,10 @@ async function produceMicOn(sendTransport: Transport, device: Device): Promise<P
   useVoiceStore.setState({ msProducers: newProducers });
 
   // If muted (now: the mute may have moved while produce() ran), pause the
-  // producer client-side too
-  if (state().selfMute) {
+  // producer client-side too. Not while the push-to-talk key holds the
+  // microphone open under the flag: the key is heard (at a re-join the flag
+  // has closed the microphone and ended the hold already)
+  if (state().selfMute && !micShouldBeOpen()) {
     producer.pause();
   }
 
@@ -904,12 +969,12 @@ async function produceMicOn(sendTransport: Transport, device: Device): Promise<P
  * transport restart, and it sends only changes, so someone already talking
  * would show no ring until their next pause. Their current state is sent
  * once, through the detector's own sender (resendSpeaking: only while it
- * hears speech), never while muted (as the speaking callback,
- * followSpeakingWithMicProducer, does nothing then) nor with push-to-talk's
- * key up (micShouldBeOpen).
+ * hears speech), and only while the microphone is open (micShouldBeOpen):
+ * never while muted nor with push-to-talk's key up, and while the key holds
+ * it open, under the mute flag too (the key is heard).
  */
 function resendSpeakingForNewMicProducer() {
-  if (useVoiceStore.getState().selfMute || !micShouldBeOpen()) return;
+  if (!micShouldBeOpen()) return;
   resendSpeaking();
 }
 
@@ -1802,6 +1867,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
     // Emit voice:join — server will respond with voice:transport_created
     socket.emit('voice:join', channelId, { selfMute: serverMute, selfDeaf, ...(joinDeviceId && { deviceId: joinDeviceId }), ...(joinEpoch && { epoch: joinEpoch }) });
+    noteJoinStated('server', serverMute, selfDeaf);
 
     get().startLatencyMeasurement();
     applyInputDeviceChosenDuringJoin(requestedInputDevice, switchesBeforeJoin);
@@ -1824,6 +1890,10 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
     const socket = getSocket();
     if (!socket) return;
+
+    // The session exists on the server from now on: what was sent to it
+    // before (and dropped) is told again, before the producer is made
+    sendStateTheJoinMissed('server');
 
     try {
       // 1. Create and load Device
@@ -3219,6 +3289,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     }
 
     socket.emit('dm:voice:join', conversationId, { selfMute: serverMute, selfDeaf, deviceId });
+    noteJoinStated('dm', serverMute, selfDeaf);
     get().startLatencyMeasurement();
     applyInputDeviceChosenDuringJoin(requestedInputDevice, switchesBeforeJoin);
   },
@@ -3357,6 +3428,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         pinDMCallPeer(dmCallConversationId, { userId: user.id, deviceId: user.deviceId });
       }
     }
+
+    // This account's own place, confirmed (a first join, or a re-join's
+    // rebind, which lists it again): the server holds it from now on, and
+    // what was sent to it before (and dropped) is told again
+    if (dmCallConversationId && user.id === localUserId) sendStateTheJoinMissed('dm');
 
     if (dmCallUsers.some((u) => u.id === user.id)) return;
 
@@ -3554,7 +3630,9 @@ function rejoinAfterMediaLoss(get: () => VoiceState, set: (partial: Partial<Voic
     }
     const s = getSocket();
     if (s) {
-      s.emit('voice:join', currentChannelId, { selfMute: rejoinSelfMute(), selfDeaf: get().selfDeaf });
+      const [mute, deaf] = [rejoinSelfMute(), get().selfDeaf];
+      s.emit('voice:join', currentChannelId, { selfMute: mute, selfDeaf: deaf });
+      noteJoinStated('server', mute, deaf);
       set({ activeChannelId: currentChannelId, activeVoiceServerId: currentServerId });
     }
   } else if (currentChannelId) {
@@ -3948,7 +4026,9 @@ onSocketReconnect(async () => {
       // Re-emit voice:join — server will send voice:transport_created to re-establish SFU
       // Both flags are read now, after the waits above: a mute, a deafen or
       // a key event during them is what the join states
-      socket.emit('voice:join', activeChannelId, { selfMute: rejoinSelfMute(), selfDeaf: useVoiceStore.getState().selfDeaf });
+      const [mute, deaf] = [rejoinSelfMute(), useVoiceStore.getState().selfDeaf];
+      socket.emit('voice:join', activeChannelId, { selfMute: mute, selfDeaf: deaf });
+      noteJoinStated('server', mute, deaf);
     }
   } else if (dmCallConversationId) {
     debugLog('[DMVoice] Socket reconnected — re-joining DM call', dmCallConversationId);
@@ -3980,6 +4060,7 @@ onSocketReconnect(async () => {
       const pushToTalk = useSettingsStore.getState().voiceMode === 'push_to_talk';
       const { selfMute: muteNow, selfDeaf: deafNow } = useVoiceStore.getState();
       socket.emit('dm:voice:join', dmCallConversationId, { selfMute: pushToTalk || muteNow, selfDeaf: deafNow, deviceId, ...(placeConfirmed && { rejoin: true }) });
+      noteJoinStated('dm', pushToTalk || muteNow, deafNow);
     }
   }
 

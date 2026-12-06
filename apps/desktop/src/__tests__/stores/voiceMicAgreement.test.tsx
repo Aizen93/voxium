@@ -117,6 +117,7 @@ import { usePushToTalk } from '../../hooks/usePushToTalk';
 import { useLocalMicIndicator } from '../../hooks/useLocalMicIndicator';
 import { onSocketReconnect } from '../../services/socket';
 import { toast } from '../../stores/toastStore';
+import { Device } from 'mediasoup-client';
 import type { Producer } from 'mediasoup-client/types';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -622,6 +623,115 @@ describe('a deafen in a direct call', () => {
     act(() => store().toggleDeaf());
     expect(emitted()).toEqual([['dm:voice:deaf', true]]);
     expectAgreement('deafened with the key up');
+  });
+});
+
+// ─── E: what a join was not there to receive ────────────────────────────────
+
+describe('a mute, a deafen or a key press sent before the server holds the session', () => {
+  /** The server answers the join: the session exists there from now on. */
+  const holdsTheSession = () => { server.live = true; };
+
+  beforeEach(() => {
+    // The voice channel's answer: the transports are made, then nothing more
+    vi.mocked(Device).mockImplementation(function device() {
+      return { load: () => new Promise(() => {}) };
+    } as never);
+  });
+
+  async function joinVoiceChannel() {
+    await act(async () => { await store().joinChannel('ch-1', 'srv-1', { secure: false }); });
+    server.live = false; // the server is still preparing the session
+  }
+
+  const transportCreated = () => act(() => {
+    void store().handleTransportCreated({ routerRtpCapabilities: {}, sendTransport: {}, recvTransport: {} } as never);
+  });
+
+  it('a voice channel: a key pressed meanwhile is told again once the session exists', async () => {
+    await joinVoiceChannel();
+    expect(server.mute).toBe(true);
+    press();
+    expect(micTrack()!.enabled).toBe(true);
+    expect(server.mute).toBe(true); // dropped: no session yet
+
+    holdsTheSession();
+    transportCreated();
+    expect(server.mute).toBe(false);
+  });
+
+  it('a voice channel: a mute clicked meanwhile is told again', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await joinVoiceChannel();
+    expect(server.mute).toBe(false);
+    act(() => store().toggleMute());
+
+    holdsTheSession();
+    transportCreated();
+    expect(server.mute).toBe(true);
+  });
+
+  it('a voice channel: nothing changed, nothing more is sent; and it is told once only', async () => {
+    await joinVoiceChannel();
+    holdsTheSession();
+    const sent = socket.emit.mock.calls.length;
+    transportCreated();
+    const after = socket.emit.mock.calls.slice(sent).map(([event]) => event);
+    expect(after).not.toContain('voice:mute');
+    expect(after).not.toContain('voice:deaf');
+
+    // A second answer (a transport restart's) finds nothing left to tell
+    press();
+    const pressed = socket.emit.mock.calls.length;
+    transportCreated();
+    expect(socket.emit.mock.calls.slice(pressed).map(([event]) => event)).not.toContain('voice:mute');
+  });
+
+  it('a voice channel: a moderator\'s mute the server keeps for the member is what it holds, and nothing more is sent', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await joinVoiceChannel();
+    expect(server.mute).toBe(false);
+    holdsTheSession();
+    // The join's answer: the server re-applied the mute it keeps (the
+    // self-mute with it) and tells this client, which sets its flag
+    server.mute = true;
+    moderatorMutes(true);
+    expect(store().selfMute).toBe(true);
+    const sent = socket.emit.mock.calls.length;
+
+    transportCreated();
+    const after = socket.emit.mock.calls.slice(sent).map(([event]) => event);
+    expect(after).not.toContain('voice:mute');
+    expect(after).not.toContain('voice:deaf');
+    expectAgreement('joined under a moderator\'s mute');
+  });
+
+  it('a direct call: a key pressed meanwhile is told again when the call confirms the place, with the ring', async () => {
+    await act(async () => { await store().joinDMCall('conv-1'); });
+    server.live = false;
+    expect(server.mute).toBe(true);
+    press();
+
+    holdsTheSession();
+    act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: false } as never));
+    expect(server.mute).toBe(false);
+    expect(aa.resendSpeaking).toHaveBeenCalled();
+  });
+
+  it('a direct call: a deafen clicked meanwhile is told again, with its mute', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await act(async () => { await store().joinDMCall('conv-1'); });
+    server.live = false;
+    act(() => store().toggleDeaf());
+
+    holdsTheSession();
+    act(() => store().addDMCallUser({ id: 'me', selfMute: false, selfDeaf: false } as never));
+    expect(server).toMatchObject({ mute: true, deaf: true });
+
+    // The replay of the same place later sends nothing more
+    const sent = socket.emit.mock.calls.length;
+    act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: true } as never));
+    expect(socket.emit.mock.calls.length).toBe(sent);
   });
 });
 
