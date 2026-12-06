@@ -48,8 +48,10 @@ interface Props {
    */
   canReply?: boolean;
   /**
-   * The viewer may react in this channel. The server's toggle asks the bit to
-   * ADD and to REMOVE a reaction, so false also makes the chips display-only.
+   * The viewer may ADD reactions in this channel (ADD_REACTIONS). False removes
+   * the react control and the add button; only the chips of the viewer's own
+   * reactions stay active, since taking one's own reaction back needs only
+   * VIEW_CHANNEL.
    */
   canReact?: boolean;
 }
@@ -465,7 +467,7 @@ export const MessageItem = memo(function MessageItem({ message, showHeader, addT
                 )}
               </div>
             </div>
-            <ReactionDisplay reactions={message.reactions || []} messageId={message.id} channelId={channelId} conversationId={conversationId} readOnly={readOnly || !canReact} />
+            <ReactionDisplay reactions={message.reactions || []} messageId={message.id} channelId={channelId} conversationId={conversationId} readOnly={readOnly} canAdd={canReact} />
           </>
         ) : (
           <>
@@ -508,7 +510,7 @@ export const MessageItem = memo(function MessageItem({ message, showHeader, addT
                 </div>
               )}
             </div>
-            <ReactionDisplay reactions={message.reactions || []} messageId={message.id} channelId={channelId} conversationId={conversationId} readOnly={readOnly || !canReact} />
+            <ReactionDisplay reactions={message.reactions || []} messageId={message.id} channelId={channelId} conversationId={conversationId} readOnly={readOnly} canAdd={canReact} />
           </>
         )}
       </div>
