@@ -333,6 +333,9 @@ test.describe('E2E encrypted DMs — live two-client smoke test', () => {
     await page.locator('button[title="Manage devices"]').click();
     await expect(page.getByText('Your devices')).toBeVisible({ timeout: 10_000 });
     await page.locator('button[title="Revoke"]').first().click();
+    // the server removes a device only with the account password, typed in
+    // the confirmation itself
+    await page.getByTestId('e2e-revoke-password').fill(userA.password);
     await page.getByRole('button', { name: 'Confirm', exact: true }).click();
     await expect
       .poll(async () => (await getE2EDevices(dataA.user.id)).length, { timeout: 20_000 })
