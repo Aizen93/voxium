@@ -48,7 +48,7 @@ export async function initVoiceCluster(io: IO): Promise<void> {
         evictUserFromChannelVoice(io, msg.channelId, msg.userId);
       }
     } catch (err) {
-      console.warn('[VoiceCluster] Malformed cluster message:', err);
+      console.warn('[VoiceCluster] Malformed cluster message:', describeCaughtError(err));
     }
   });
 
@@ -60,13 +60,13 @@ export async function initVoiceCluster(io: IO): Promise<void> {
       await Promise.all([
         reapDeadNodeVoiceState(io, run).catch((err) => {
           run.fail(err);
-          console.warn('[VoiceCluster] Dead-node voice reap failed:', err);
+          console.warn('[VoiceCluster] Dead-node voice reap failed:', describeCaughtError(err));
         }),
         // Owner-side sweep: relayed participants whose HOME node crashed never send
         // a disconnect — tear down their sessions once their socket is gone
         reapOrphanedRemoteParticipants(io, run).catch((err) => {
           run.fail(err);
-          console.warn('[VoiceCluster] Orphaned-participant reap failed:', err);
+          console.warn('[VoiceCluster] Orphaned-participant reap failed:', describeCaughtError(err));
         }),
       ]);
     });
@@ -107,7 +107,7 @@ export async function broadcastServerVoiceCleanup(io: IO, serverId: string): Pro
     } satisfies ClusterMessage));
   } catch (err) {
     // Peers self-heal via the dead-channel paths; the local cleanup already ran.
-    console.warn('[VoiceCluster] Failed to broadcast server voice cleanup:', err);
+    console.warn('[VoiceCluster] Failed to broadcast server voice cleanup:', describeCaughtError(err));
   }
 }
 
@@ -125,7 +125,7 @@ export async function broadcastChannelVoiceCleanup(io: IO, channelId: string): P
       fromNode: NODE_ID(),
     } satisfies ClusterMessage));
   } catch (err) {
-    console.warn('[VoiceCluster] Failed to broadcast channel voice cleanup:', err);
+    console.warn('[VoiceCluster] Failed to broadcast channel voice cleanup:', describeCaughtError(err));
   }
 }
 
@@ -144,7 +144,7 @@ export async function broadcastVoiceEvictUser(io: IO, channelId: string, userId:
       fromNode: NODE_ID(),
     } satisfies ClusterMessage));
   } catch (err) {
-    console.warn('[VoiceCluster] Failed to broadcast voice eviction:', err);
+    console.warn('[VoiceCluster] Failed to broadcast voice eviction:', describeCaughtError(err));
   }
 }
 

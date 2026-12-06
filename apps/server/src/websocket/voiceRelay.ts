@@ -3,7 +3,7 @@ import type { ClientToServerEvents, ServerToClientEvents } from '@voxium/shared'
 import { getRedis, getRedisPubSub, getRedisConfigSub, NODE_ID, isNodeAlive } from '../utils/redis';
 import { reapChannelMirror, announceReapedDepartures, ownerKey, OWNER_CLAIM_TTL_S } from '../utils/voiceMirror';
 import type { VoiceSocket } from './voiceHandler';
-import { describeCaughtError } from '../utils/loggableError';
+import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
 
 type IO = SocketServer<ClientToServerEvents, ServerToClientEvents>;
 
@@ -167,7 +167,7 @@ export async function resolveOrClaimChannelOwner(
       try {
         announceReapedDepartures(io, channelId, takeover.occupants.filter(({ userId }) => !holdsSessionHere(userId)));
       } catch (err) {
-        console.warn(`[VoiceRelay] Announcing the departures from channel ${channelId} failed:`, err instanceof Error ? err.message : err);
+        console.warn(`[VoiceRelay] Announcing the departures from channel ${channelId} failed:`, describeCaughtError(err));
       }
       return NODE_ID();
     }
@@ -245,7 +245,7 @@ export async function relayVoiceEvent(
     const { pub } = getRedisPubSub();
     await pub.publish(`${RELAY_CHANNEL_PREFIX}${ownerNodeId}`, JSON.stringify(payload));
   } catch (err) {
-    console.error(`[VoiceRelay] Failed to relay ${event} to node ${ownerNodeId}:`, err);
+    console.error(`[VoiceRelay] Failed to relay ${event} to node ${ownerNodeId}:`, describeCaughtErrorWithStack(err));
     if (payload.id) {
       const pending = pendingAcks.get(payload.id);
       if (pending) {
@@ -297,9 +297,9 @@ export async function handleRelayMessage(raw: string): Promise<void> {
         try {
           const { pub } = getRedisPubSub();
           pub.publish(`${RELAY_CHANNEL_PREFIX}${fromNode}`, JSON.stringify({ kind: 'rep', id, response } satisfies RelayReply))
-            .catch((err) => console.warn('[VoiceRelay] Failed to publish relay reply:', err));
+            .catch((err) => console.warn('[VoiceRelay] Failed to publish relay reply:', describeCaughtError(err)));
         } catch (err) {
-          console.warn('[VoiceRelay] Failed to publish relay reply:', err);
+          console.warn('[VoiceRelay] Failed to publish relay reply:', describeCaughtError(err));
         }
       }
     : undefined;
@@ -307,7 +307,7 @@ export async function handleRelayMessage(raw: string): Promise<void> {
   try {
     await dispatcher(shim, event, args, ack);
   } catch (err) {
-    console.error(`[VoiceRelay] Dispatch of relayed ${event} failed:`, err);
+    console.error(`[VoiceRelay] Dispatch of relayed ${event} failed:`, describeCaughtErrorWithStack(err));
     ack?.(ackFailureResponse(event, 'Voice node error'));
   }
 
@@ -330,7 +330,7 @@ export async function initVoiceRelay(io: IO, d: VoiceDispatcher): Promise<void> 
   const sub = getRedisConfigSub();
   await sub.subscribe(`${RELAY_CHANNEL_PREFIX}${NODE_ID()}`, (message) => {
     handleRelayMessage(message).catch((err) =>
-      console.error('[VoiceRelay] Relay message handling failed:', err));
+      console.error('[VoiceRelay] Relay message handling failed:', describeCaughtErrorWithStack(err)));
   });
 }
 
