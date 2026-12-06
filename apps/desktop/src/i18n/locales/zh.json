@@ -1671,7 +1671,6 @@
     "e2eUpdateToSendChannel": "此频道已端到端加密；请更新应用以发送消息",
     "e2eUpdateToEdit": "此消息已端到端加密；请更新应用以编辑",
     "e2eUpdateToUpload": "此频道已端到端加密；请更新应用以上传文件",
-    "noAccessToMessage": "你无权访问此消息",
     "reportReasonTooShort": "原因至少需要 {{min}} 个字符",
     "reportReasonTooLong": "原因最多 {{max}} 个字符",
     "friendshipNotFound": "该好友关系已不存在",

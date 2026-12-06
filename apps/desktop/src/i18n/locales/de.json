@@ -1674,7 +1674,6 @@
     "e2eUpdateToSendChannel": "Dieser Kanal ist Ende-zu-Ende-verschlüsselt; aktualisiere die App, um Nachrichten zu senden",
     "e2eUpdateToEdit": "Diese Nachricht ist Ende-zu-Ende-verschlüsselt; aktualisiere die App, um sie zu bearbeiten",
     "e2eUpdateToUpload": "Dieser Kanal ist Ende-zu-Ende-verschlüsselt; aktualisiere die App, um Dateien hochzuladen",
-    "noAccessToMessage": "Du hast keinen Zugriff auf diese Nachricht",
     "reportReasonTooShort": "Der Grund muss mindestens {{min}} Zeichen lang sein",
     "reportReasonTooLong": "Der Grund darf höchstens {{max}} Zeichen lang sein",
     "friendshipNotFound": "Diese Freundschaft besteht nicht mehr",

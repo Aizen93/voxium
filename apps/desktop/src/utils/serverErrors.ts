@@ -362,7 +362,6 @@ const ERROR_MAP: Record<string, string> = {
   'This channel is end-to-end encrypted; update your client to send messages': 'e2eUpdateToSendChannel',
   'This message is end-to-end encrypted; update your client to edit it': 'e2eUpdateToEdit',
   'This channel is end-to-end encrypted; update your client to upload files': 'e2eUpdateToUpload',
-  'You do not have access to this message': 'noAccessToMessage',
   [`Reason must be at least ${LIMITS.REPORT_REASON_MIN} characters`]: 'reportReasonTooShort',
   [`Reason must be at most ${LIMITS.REPORT_REASON_MAX} characters`]: 'reportReasonTooLong',
   'Friendship not found': 'friendshipNotFound',
