@@ -1547,6 +1547,7 @@
     "e2eNoKeysAvailable": "No hay claves de cifrado disponibles para este dispositivo",
     "e2eUnknownDevice": "El servidor no reconoce este dispositivo",
     "e2eNoDevice": "El cifrado no está configurado en este dispositivo",
+    "devicePasswordRequired": "Se necesita tu contraseña para configurar el cifrado en este dispositivo",
     "e2eUnknownRecipientDevice": "El dispositivo de un destinatario es desconocido o se eliminó",
     "e2eRecipientNotParticipant": "El destinatario no forma parte de esta conversación",
     "accountBannedReason": "Cuenta suspendida: {{reason}}",

@@ -69,6 +69,9 @@ const EXACT: Row[] = [
   { msg: 'No keys available for this device', key: 'e2eNoKeysAvailable' },
   { msg: 'Unknown device', key: 'e2eUnknownDevice' },
   { msg: 'No E2E device registered', key: 'e2eNoDevice' },
+  // DEVICE_PASSWORD_REQUIRED_MESSAGE (shared): a new device, or new keys for
+  // one, from a session that proves neither the password nor a recent sign-in
+  { msg: 'Your password is required to set up encryption on this device', key: 'devicePasswordRequired' },
   { msg: 'Unknown recipient device', key: 'e2eUnknownRecipientDevice' },
   { msg: 'Recipient is not a participant of this conversation', key: 'e2eRecipientNotParticipant' },
   // The shared theme validators
@@ -467,6 +470,10 @@ function unclassified(scan: ServerSentenceScan): string[] {
 const UNSEEN_SITES: Record<string, number> = {
   'apps/server/src/app.ts': 2,
   'apps/server/src/middleware/errorHandler.ts': 2,
+  // chargeOrThrow's `new TooManyRequestsError(<seconds>)`: the argument is the
+  // wait, the sentence is the class's default, the limiters' own 429
+  // ('Too many requests. Please try again later.', mapped as tooManyRequests)
+  'apps/server/src/middleware/rateLimiter.ts': 1,
   'apps/server/src/middleware/requireFeature.ts': 1,
   'apps/server/src/routes/auth.ts': 2,
   'apps/server/src/routes/categories.ts': 2,

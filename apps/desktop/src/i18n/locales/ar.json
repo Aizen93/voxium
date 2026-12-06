@@ -1559,6 +1559,7 @@
     "e2eNoKeysAvailable": "لا تتوفر مفاتيح تشفير لهذا الجهاز",
     "e2eUnknownDevice": "هذا الجهاز غير معروف للخادم",
     "e2eNoDevice": "لم يتم إعداد التشفير على هذا الجهاز",
+    "devicePasswordRequired": "كلمة المرور مطلوبة لإعداد التشفير على هذا الجهاز",
     "e2eUnknownRecipientDevice": "جهاز أحد المستلمين غير معروف أو تمت إزالته",
     "e2eRecipientNotParticipant": "المستلم ليس جزءًا من هذه المحادثة",
     "accountBannedReason": "الحساب محظور: {{reason}}",

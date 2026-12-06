@@ -1547,6 +1547,7 @@
     "e2eNoKeysAvailable": "Für dieses Gerät sind keine Verschlüsselungsschlüssel verfügbar",
     "e2eUnknownDevice": "Dieses Gerät ist dem Server unbekannt",
     "e2eNoDevice": "Auf diesem Gerät ist die Verschlüsselung nicht eingerichtet",
+    "devicePasswordRequired": "Dein Passwort wird benötigt, um die Verschlüsselung auf diesem Gerät einzurichten",
     "e2eUnknownRecipientDevice": "Das Gerät eines Empfängers ist unbekannt oder wurde entfernt",
     "e2eRecipientNotParticipant": "Der Empfänger gehört nicht zu dieser Unterhaltung",
     "accountBannedReason": "Konto gesperrt: {{reason}}",

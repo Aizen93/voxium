@@ -1544,6 +1544,7 @@
     "e2eNoKeysAvailable": "이 기기에서 사용할 수 있는 암호화 키가 없습니다",
     "e2eUnknownDevice": "서버에서 이 기기를 알 수 없습니다",
     "e2eNoDevice": "이 기기에는 암호화가 설정되어 있지 않습니다",
+    "devicePasswordRequired": "이 기기에서 암호화를 설정하려면 비밀번호가 필요합니다",
     "e2eUnknownRecipientDevice": "수신자의 기기를 알 수 없거나 제거되었습니다",
     "e2eRecipientNotParticipant": "수신자는 이 대화의 참여자가 아닙니다",
     "accountBannedReason": "계정이 정지되었습니다: {{reason}}",

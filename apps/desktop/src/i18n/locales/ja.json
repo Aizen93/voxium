@@ -1544,6 +1544,7 @@
     "e2eNoKeysAvailable": "このデバイスで使用できる暗号鍵がありません",
     "e2eUnknownDevice": "このデバイスはサーバーに認識されていません",
     "e2eNoDevice": "このデバイスでは暗号化が設定されていません",
+    "devicePasswordRequired": "このデバイスで暗号化を設定するには、パスワードが必要です",
     "e2eUnknownRecipientDevice": "受信者のデバイスが不明か、削除されました",
     "e2eRecipientNotParticipant": "受信者はこの会話の参加者ではありません",
     "accountBannedReason": "アカウントが停止されています: {{reason}}",

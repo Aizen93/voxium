@@ -1544,6 +1544,7 @@
     "e2eNoKeysAvailable": "此设备没有可用的加密密钥",
     "e2eUnknownDevice": "服务器无法识别此设备",
     "e2eNoDevice": "此设备尚未设置加密",
+    "devicePasswordRequired": "需要你的密码才能在此设备上设置加密",
     "e2eUnknownRecipientDevice": "收件人的设备未知或已被移除",
     "e2eRecipientNotParticipant": "收件人不属于此对话",
     "accountBannedReason": "账号已被封禁：{{reason}}",

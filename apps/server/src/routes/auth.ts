@@ -4,9 +4,9 @@ import { loginUser, verifyLoginTOTP, requestPasswordReset, resetPassword, change
 import { setupTOTP, enableTOTP, disableTOTP } from '../services/totpService';
 import { startRegistration, completeRegistration, resendRegistrationCode } from '../services/signupService';
 import { refreshSession, endSessionWithRefreshToken, deriveSessionLabel, readClientHint, listSessions, type SessionLabel } from '../services/sessionService';
-import { PasswordStepUpError } from '../utils/errors';
+import { noteStepUp, stepUpPassword } from '../services/stepUp';
 import { authenticate } from '../middleware/auth';
-import { rateLimitRegister, rateLimitRegisterAttempt, rateLimitRegisterAttemptSubnet, rateLimitRegisterComplete, rateLimitRegisterResend, chargeRegistrationBudgets, rateLimitPowChallenge, getSubnetRegistrationPressure, rateLimitLogin, rateLimitLoginSubnet, rateLimitLoginAccount, rateLimitTotpAccount, rateLimitForgotPassword, rateLimitResetPassword, rateLimitRefresh, rateLimitLogout, rateLimitChangePassword, rateLimitSessionsRead, rateLimitPasswordStepUp, STEP_UP_REFUSED_LOCAL, rateLimitTOTP, rateLimitVerifyEmail, rateLimitMailBlock, rateLimitResendVerification, rateLimitConsent, rateLimitDeleteAccount, normalizeIp } from '../middleware/rateLimiter';
+import { rateLimitRegister, rateLimitRegisterAttempt, rateLimitRegisterAttemptSubnet, rateLimitRegisterComplete, rateLimitRegisterResend, chargeRegistrationBudgets, rateLimitPowChallenge, getSubnetRegistrationPressure, rateLimitLogin, rateLimitLoginSubnet, rateLimitLoginAccount, rateLimitTotpAccount, rateLimitForgotPassword, rateLimitResetPassword, rateLimitRefresh, rateLimitLogout, rateLimitChangePassword, rateLimitSessionsRead, rateLimitPasswordStepUp, rateLimitTOTP, rateLimitVerifyEmail, rateLimitMailBlock, rateLimitResendVerification, rateLimitConsent, rateLimitDeleteAccount, normalizeIp } from '../middleware/rateLimiter';
 import { issueRegistrationChallenge, verifyRegistrationPow } from '../utils/registrationPow';
 import { readMailBlockToken, isDigestSuppressed, suppressDigest, unsuppressDigest } from '../utils/mailSuppression';
 import { prisma } from '../utils/prisma';
@@ -16,7 +16,7 @@ import { sanitizeLabel } from '../utils/sanitize';
 import { validateDisplayName, REMEMBER_ME_INVALID_MESSAGE, TRUSTED_DEVICE_TOKEN_INVALID_MESSAGE } from '@voxium/shared';
 import type {
   ChangePasswordRequest, LoginRequest, LogoutRequest, RefreshRequest, RegisterCompleteRequest, RevokeOtherSessionsRequest,
-  RevokeSessionRequest, SessionClientField, TotpVerifyRequest,
+  SessionClientField, TotpVerifyRequest,
 } from '@voxium/shared';
 
 export const authRouter = Router();
@@ -234,26 +234,10 @@ authRouter.get('/sessions', authenticate, rateLimitSessionsRead, async (req: Req
   }
 });
 
-/** The step-up password of a body, or null after the 400 was sent. */
-function stepUpPassword(req: Request, res: Response): string | null {
-  // Both sign-outs' bodies carry it (RevokeSessionRequest,
-  // RevokeOtherSessionsRequest)
-  const password = (req.body as Unchecked<RevokeSessionRequest> | undefined)?.password;
-  if (typeof password !== 'string' || password.length === 0) {
-    res.status(400).json({ success: false, error: 'Password is required' });
-    return null;
-  }
-  return password;
-}
-
-/**
- * A wrong account password keeps its charge on the bucket
- * (rateLimitPasswordStepUp, shared by the two sign-outs and the password change);
- * every other outcome is given back.
- */
-function noteStepUp(res: Response, err: unknown): void {
-  if (err instanceof PasswordStepUpError) res.locals[STEP_UP_REFUSED_LOCAL] = true;
-}
+// Both sign-outs' bodies carry the password (RevokeSessionRequest,
+// RevokeOtherSessionsRequest), read by stepUpPassword; noteStepUp keeps the
+// step-up charge of a wrong one (services/stepUp.ts, shared with the device
+// routes).
 
 /** A trusted-device token is a JWT of a few hundred characters. */
 const TRUSTED_DEVICE_TOKEN_MAX_CHARS = 4096;

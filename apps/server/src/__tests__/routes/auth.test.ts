@@ -261,7 +261,7 @@ vi.mock('../../middleware/rateLimiter', () => ({
   rateLimitE2EDevice: passthroughMiddleware,
   rateLimitE2EDeviceAttempt: passthroughMiddleware,
   rateLimitE2EDeviceRevoke: passthroughMiddleware,
-  DEVICE_LIMIT_REFUSED_LOCAL: 'deviceLimitRefused',
+  DEVICE_REGISTRATION_NOT_COUNTED_LOCAL: 'deviceRegistrationNotCounted',
   rateLimitE2EKeys: passthroughMiddleware,
   rateLimitE2EBundle: passthroughMiddleware,
   rateLimitE2EStatus: passthroughMiddleware,

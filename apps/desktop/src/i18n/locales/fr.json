@@ -1547,6 +1547,7 @@
     "e2eNoKeysAvailable": "Aucune clé de chiffrement n’est disponible pour cet appareil",
     "e2eUnknownDevice": "Cet appareil est inconnu du serveur",
     "e2eNoDevice": "Le chiffrement n’est pas configuré sur cet appareil",
+    "devicePasswordRequired": "Votre mot de passe est nécessaire pour configurer le chiffrement sur cet appareil",
     "e2eUnknownRecipientDevice": "L’appareil d’un destinataire est inconnu ou a été supprimé",
     "e2eRecipientNotParticipant": "Le destinataire ne fait pas partie de cette conversation",
     "accountBannedReason": "Compte banni : {{reason}}",

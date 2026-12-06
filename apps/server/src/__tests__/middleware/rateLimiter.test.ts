@@ -1701,7 +1701,7 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
   it('registers the two buckets: the list 30 a minute, no block; the step-up 5 per 15 minutes, then 15 minutes blocked; both per session', () => {
     const byName = (name: string) => getAllRateLimits().find((l) => l.name === name);
     expect(byName('sessionsRead')).toMatchObject({ keyPrefix: 'rl:sessread', points: 30, duration: 60, blockDuration: 0, keyType: 'userId', label: 'Sign-in sessions: list (per session)' });
-    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs and password change (per session)' });
+    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device changes (per session)' });
   });
 
   it('the key is the account AND the caller\'s session; a token that names no session is keyed `nosid`; never the account alone', () => {
@@ -1849,9 +1849,47 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
     await mod.clearUserRateLimits('*');
     expect(scanIterator).not.toHaveBeenCalled();
   });
+
+  it('the in-handler charge (a registration that carries a password) takes the SAME bucket and key as the middleware, and gives back what it took', async () => {
+    // four wrong passwords through a sign-out leave one point for the session
+    for (let i = 0; i < 4; i++) {
+      const c = call('u-7', 's-7');
+      await rl.rateLimitPasswordStepUp(c.req, c.res, vi.fn());
+      c.res.locals[rl.STEP_UP_REFUSED_LOCAL] = true;
+      c.finished(400);
+    }
+    const inHandler = call('u-7', 's-7').req;
+    await expect(rl.chargePasswordStepUp(inHandler)).resolves.toBe(true);
+    expect(store.get('rl:sessrvk u-7|s-7')).toBe(5);
+    await rl.refundPasswordStepUp(inHandler);
+    expect(store.get('rl:sessrvk u-7|s-7')).toBe(4);
+    expect(rewards).toEqual([{ prefix: 'rl:sessrvk', key: 'u-7|s-7' }]);
+
+    // the fifth wrong one closes the bucket for the sign-outs and the
+    // registration alike: the refusal is the limiters' 429, with its wait
+    await rl.chargePasswordStepUp(inHandler);
+    const refused = await rl.chargePasswordStepUp(inHandler).catch((err: unknown) => err);
+    // (a fresh module instance: its error class is not the one this file imports)
+    const answer = refused as { constructor: { name: string }; statusCode: number; retryAfterSeconds: number; message: string };
+    expect(answer.constructor.name).toBe('TooManyRequestsError');
+    expect(answer.statusCode).toBe(429);
+    expect(answer.retryAfterSeconds).toBe(900);
+    expect(answer.message).toBe('Too many requests. Please try again later.');
+    expect(await passes(rl.rateLimitPasswordStepUp, call('u-7', 's-7'))).toBe(false);
+    // another session of the account is untouched
+    await expect(rl.chargePasswordStepUp(call('u-7', 's-8').req)).resolves.toBe(true);
+  });
+
+  it('chargeOrThrow: a store error charges nothing, lets the request through and says no point is held (logged by message)', async () => {
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new Error('store down'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(rl.chargeOrThrow('sessionRevoke', 'u-9|s-9')).resolves.toBe(false);
+    expect(warn).toHaveBeenCalledWith('[RateLimit] sessionRevoke limiter error, allowing request:', expect.stringContaining('store down'));
+    warn.mockRestore();
+  });
 });
 
-describe('device buckets: only a registration refused at the device limit gives its hourly point back', () => {
+describe('device buckets: only a registration marked as not counted (refused at the device limit or for its proof) gives its hourly point back', () => {
   let rl: RateLimiterModule;
   let store: Map<string, number>;
   let rewards: string[];
@@ -1905,7 +1943,7 @@ describe('device buckets: only a registration refused at the device limit gives 
     const next = vi.fn();
     await mw(c.req, c.res, next);
     if (next.mock.calls.length !== 1) return false;
-    if (mark !== undefined) c.res.locals[rl.DEVICE_LIMIT_REFUSED_LOCAL] = mark;
+    if (mark !== undefined) c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = mark;
     c.finished(status);
     return true;
   }
@@ -1934,7 +1972,7 @@ describe('device buckets: only a registration refused at the device limit gives 
   it('a request cut off before its response keeps its charge, marked or not', async () => {
     const c = call('u-1');
     await rl.rateLimitE2EDevice(c.req, c.res, vi.fn());
-    c.res.locals[rl.DEVICE_LIMIT_REFUSED_LOCAL] = true;
+    c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = true;
     // the connection went away first: 'close' without 'finish'
     c.aborted();
     expect(rewards).toEqual([]);
@@ -1983,7 +2021,7 @@ describe('device buckets: only a registration refused at the device limit gives 
     expect(refused).toBe(5);
     expect(store.get('rl:e2edev u-1')).toBe(5);
     for (const c of inFlight) {
-      c.res.locals[rl.DEVICE_LIMIT_REFUSED_LOCAL] = true;
+      c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = true;
       c.finished(409);
     }
     expect(store.get('rl:e2edev u-1')).toBe(0);

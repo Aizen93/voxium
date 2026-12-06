@@ -1547,6 +1547,7 @@
     "e2eNoKeysAvailable": "Não há chaves de criptografia disponíveis para este dispositivo",
     "e2eUnknownDevice": "Este dispositivo é desconhecido para o servidor",
     "e2eNoDevice": "A criptografia não está configurada neste dispositivo",
+    "devicePasswordRequired": "Sua senha é necessária para configurar a criptografia neste dispositivo",
     "e2eUnknownRecipientDevice": "O dispositivo de um destinatário é desconhecido ou foi removido",
     "e2eRecipientNotParticipant": "O destinatário não faz parte desta conversa",
     "accountBannedReason": "Conta banida: {{reason}}",

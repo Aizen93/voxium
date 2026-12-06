@@ -1,4 +1,4 @@
-import { SESSION_NOT_FOUND_MESSAGE, STEP_UP_PASSWORD_INCORRECT_MESSAGE } from '@voxium/shared';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE, SESSION_NOT_FOUND_MESSAGE, STEP_UP_PASSWORD_INCORRECT_MESSAGE } from '@voxium/shared';
 
 export class AppError extends Error {
   public statusCode: number;
@@ -63,9 +63,9 @@ export class OwnedServersError extends ConflictError {
 /**
  * 409 of a device registration refused because the account already holds the
  * most devices it may (PUT /e2e/devices): told apart from every other 409 so
- * that the registration's hourly bucket gives its point back for this outcome
- * alone, which wrote nothing. The message is the sentence the route's clients
- * match, passed in by the route.
+ * that the registration's hourly bucket gives its point back for this
+ * outcome, which wrote nothing. The message is the sentence the route's
+ * clients match, passed in by the route.
  */
 export class DeviceLimitError extends ConflictError {
   constructor(message: string) {
@@ -75,10 +75,25 @@ export class DeviceLimitError extends ConflictError {
 }
 
 /**
+ * 403 of a device registration that would add a device, or give one new
+ * identity keys, from a session that proves neither the account password nor
+ * a recent sign-in (PUT /e2e/devices): told apart from every other 403 so
+ * that the registration's hourly bucket gives its point back for this
+ * outcome, which wrote nothing (a client sends it again at every start).
+ */
+export class DevicePasswordRequiredError extends ForbiddenError {
+  constructor() {
+    super(DEVICE_PASSWORD_REQUIRED_MESSAGE);
+    this.name = 'DevicePasswordRequiredError';
+  }
+}
+
+/**
  * 400 for a wrong account password typed from a signed-in session (the two
- * session sign-outs and the password change, routes/auth.ts): told apart from
- * every other 400 so that their shared bucket keeps the charge for this
- * outcome alone. The message is the sentence the route's clients map.
+ * session sign-outs, the password change and the two device routes): told
+ * apart from every other 400 so that their shared bucket keeps the charge
+ * for this outcome alone. The message is the sentence the routes' clients
+ * map.
  */
 export class PasswordStepUpError extends BadRequestError {
   constructor(message: string = STEP_UP_PASSWORD_INCORRECT_MESSAGE) {

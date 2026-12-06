@@ -467,6 +467,13 @@ export interface E2EPreKey {
   signature: string;
 }
 
+/**
+ * `PUT /e2e/devices`: register or replace one of the caller's devices (spec
+ * §4.2). A request that would add a device, or give one new identity keys,
+ * needs proof: the account `password`, or a session opened by a sign-in at
+ * most DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS ago. The same device id with the
+ * same identity keys needs none.
+ */
 export interface E2EDeviceRegistration {
   deviceId: string;
   curve25519Key: string;
@@ -474,8 +481,29 @@ export interface E2EDeviceRegistration {
   deviceSignature: string;
   oneTimeKeys: E2EPreKey[];
   fallbackKey: E2EPreKey;
+  /** The account password, when the person typed it for this start. */
+  password?: string;
 }
 
+/** `DELETE /e2e/devices/me/:deviceId`: the account password, always. */
+export interface E2EDeviceRevokeRequest {
+  password: string;
+}
+
+/**
+ * How long after a sign-in its session may add a device, or give one new
+ * identity keys, without the account password: the life of a sign-in's first
+ * access token. Only a session opened by a sign-in with the account's
+ * credentials counts, never one an old refresh token was upgraded into.
+ */
+export const DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS = 900;
+
+/**
+ * The 403 of a device registration that would add a device, or give one new
+ * identity keys, from a session that proves neither (no password, and no
+ * sign-in within DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).
+ */
+export const DEVICE_PASSWORD_REQUIRED_MESSAGE = 'Your password is required to set up encryption on this device';
 
 /** One entry of a user's published device list. */
 export interface E2EDeviceEntry {
