@@ -524,6 +524,50 @@ describe('a moderator\'s mute sets the flag, and the server holds the self-mute 
   });
 });
 
+// ─── D: a change of mode or key while the key is involved ────────────────────
+
+describe('a switch of voice mode or of the push-to-talk key', () => {
+  it('to voice activity while the key holds the microphone open with no flag: it stays open and the server is told so', () => {
+    inVoiceChannel({ mute: true });
+    press();
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    expect(micTrack()!.enabled).toBe(true);
+    expectAgreement('switched to voice activity');
+  });
+
+  it('to voice activity while the key holds the microphone open under the flag: it closes, detection pauses, the hold ends', () => {
+    inVoiceChannel({ mute: true });
+    act(() => store().toggleMute());
+    press();
+    expect(lastPause()).toBe(false);
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    expect(micTrack()!.enabled).toBe(false);
+    expect(lastPause()).toBe(true);
+    expectAgreement('switched to voice activity under the flag');
+  });
+
+  it('to voice activity right after a release under the flag: the mute the release owed still reaches the server', () => {
+    inDirectCall({ mute: true });
+    act(() => store().toggleMute());
+    press();
+    expect(server.mute).toBe(false);
+    lift();
+    act(() => { vi.advanceTimersByTime(50); }); // inside the release's debounce
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    expectAgreement('switched to voice activity inside the debounce');
+  });
+
+  it('another key chosen right after a release: the mute the release owed is sent at once, not dropped', () => {
+    inVoiceChannel({ mute: true });
+    press();
+    lift();
+    act(() => { vi.advanceTimersByTime(50); });
+    act(() => { useSettingsStore.setState({ pushToTalkKey: 'KeyV' }); });
+    expect(server.mute).toBe(true);
+    expectAgreement('another key');
+  });
+});
+
 // ─── F: an un-mute under push-to-talk with the key up ───────────────────────
 
 describe('an un-mute clicked under push-to-talk with the key up', () => {
@@ -578,5 +622,103 @@ describe('a deafen in a direct call', () => {
     act(() => store().toggleDeaf());
     expect(emitted()).toEqual([['dm:voice:deaf', true]]);
     expectAgreement('deafened with the key up');
+  });
+});
+
+// ─── The two invariants, walked ─────────────────────────────────────────────
+
+describe('the microphone, the controls and the server agree after every step', () => {
+  it('a voice channel under push-to-talk', async () => {
+    inVoiceChannel({ mute: true });
+    expectAgreement('joined, key up');
+    press();
+    expectAgreement('key pressed');
+    act(() => store().toggleMute());
+    expectAgreement('mute clicked while held');
+    repeat();
+    repeat();
+    expectAgreement('repeats');
+    lift();
+    expectAgreement('released');
+    press();
+    expectAgreement('pressed under the flag');
+    act(() => store().toggleDeaf());
+    expectAgreement('deafened while held');
+    lift();
+    press();
+    expectAgreement('pressed while deafened');
+    lift();
+    expectAgreement('released while deafened');
+    act(() => store().toggleDeaf());
+    expectAgreement('un-deafened');
+    act(() => store().toggleMute());
+    expectAgreement('un-muted with the key up');
+    press();
+    expectAgreement('pressed');
+    await switchDevice('mic-b');
+    expectAgreement('device switched while held');
+    act(() => store().toggleMute());
+    expectAgreement('muted while held on the new device');
+    await switchDevice('mic-c');
+    expectAgreement('device switched after the mute, key still down');
+    lift();
+    act(() => store().toggleMute());
+    expectAgreement('un-muted, key up');
+    press();
+    moderatorMutes(true);
+    expectAgreement('a moderator\'s mute while held');
+    lift();
+    moderatorMutes(false);
+    expectAgreement('the moderator lifted it');
+    act(() => store().toggleMute());
+    expectAgreement('un-muted after the moderator');
+    press();
+    expectAgreement('pressed again');
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    expectAgreement('switched to voice activity while held');
+    act(() => store().toggleMute());
+    expectAgreement('muted under voice activity');
+    act(() => { useSettingsStore.setState({ voiceMode: 'push_to_talk' }); });
+    expectAgreement('back to push-to-talk');
+  });
+
+  it('a direct call under push-to-talk', async () => {
+    inDirectCall({ mute: true });
+    expectAgreement('in the call, key up');
+    press();
+    expectAgreement('key pressed');
+    act(() => store().toggleDeaf());
+    expectAgreement('deafened while held');
+    repeat();
+    lift();
+    expectAgreement('released after the deafen');
+    press();
+    expectAgreement('pressed while deafened');
+    lift();
+    act(() => store().toggleDeaf());
+    expectAgreement('un-deafened');
+    act(() => store().toggleMute());
+    expectAgreement('un-muted with the key up');
+    press();
+    await switchDevice('mic-b');
+    expectAgreement('device switched while held');
+    act(() => store().toggleMute());
+    expectAgreement('muted while held');
+    lift();
+    press();
+    expectAgreement('pressed under the flag');
+    lift();
+    act(() => { vi.advanceTimersByTime(50); });
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    expectAgreement('voice activity right after a release, under the flag');
+    act(() => store().toggleMute());
+    expectAgreement('un-muted under voice activity');
+    act(() => store().toggleDeaf());
+    expectAgreement('deafened under voice activity');
+    act(() => store().toggleDeaf());
+    act(() => store().toggleMute());
+    expectAgreement('un-deafened and un-muted');
+    act(() => { useSettingsStore.setState({ voiceMode: 'push_to_talk' }); });
+    expectAgreement('back to push-to-talk');
   });
 });

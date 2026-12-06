@@ -17,9 +17,25 @@ export function usePushToTalk() {
   const pushToTalkKey = useSettingsStore((s) => s.pushToTalkKey);
   const pressedRef = useRef(false);
   const muteTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The mute a release owes the server while its debounce runs, or null. */
+  const owedMuteRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (voiceMode !== 'push_to_talk') return;
+
+    /** Drop the release's mute still waiting: nothing is sent. */
+    function dropOwedMute() {
+      if (muteTimeoutRef.current) clearTimeout(muteTimeoutRef.current);
+      muteTimeoutRef.current = null;
+      owedMuteRef.current = null;
+    }
+
+    /** Send the release's mute still waiting now, rather than after its debounce. */
+    function sendOwedMuteNow() {
+      const owed = owedMuteRef.current;
+      dropOwedMute();
+      owed?.();
+    }
 
     function release() {
       if (!pressedRef.current) return;
@@ -43,15 +59,18 @@ export function usePushToTalk() {
       if (activeChannelId) pauseMicProducersOnPushToTalkRelease();
 
       // Debounce the mute emission to avoid flooding on rapid key taps
-      if (muteTimeoutRef.current) clearTimeout(muteTimeoutRef.current);
-      muteTimeoutRef.current = setTimeout(() => {
+      dropOwedMute();
+      const sendMute = () => {
+        muteTimeoutRef.current = null;
+        owedMuteRef.current = null;
         const socket = getSocket();
         if (socket) {
           if (activeChannelId) socket.emit('voice:mute', true);
           else if (dmCallConversationId) socket.emit('dm:voice:mute', true);
         }
-        muteTimeoutRef.current = null;
-      }, 150);
+      };
+      owedMuteRef.current = sendMute;
+      muteTimeoutRef.current = setTimeout(sendMute, 150);
     }
 
     function onKeyDown(e: KeyboardEvent) {
@@ -80,10 +99,7 @@ export function usePushToTalk() {
       useVoiceStore.setState({ pttActive: true });
 
       // Cancel any pending mute so we don't send mute→unmute back-to-back
-      if (muteTimeoutRef.current) {
-        clearTimeout(muteTimeoutRef.current);
-        muteTimeoutRef.current = null;
-      }
+      dropOwedMute();
 
       // A release's pause still waiting is dropped: the producer stays live
       cancelPendingMicPause();
@@ -134,8 +150,19 @@ export function usePushToTalk() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
-      if (muteTimeoutRef.current) clearTimeout(muteTimeoutRef.current);
+      if (useSettingsStore.getState().voiceMode !== 'push_to_talk') {
+        // The switch to voice activity (voiceStore's subscription to the
+        // mode, which runs first) has already set the microphone by the
+        // mute flag and told the server: the hold is over, and what a
+        // release owed is not sent after it
+        dropOwedMute();
+        pressedRef.current = false;
+        return;
+      }
+      // Another key, or the hook going away: the hold of this key ends, and
+      // the mute a release owes is sent now rather than dropped with its timer
       release();
+      sendOwedMuteNow();
     };
   }, [voiceMode, pushToTalkKey]);
 }

@@ -3776,6 +3776,10 @@ useSettingsStore.subscribe((state, prevState) => {
       }
     }
   } else {
+    // Voice activity has no hold: the microphone follows the mute flag
+    // alone from here, whatever the push-to-talk key was doing
+    const heldOpen = useVoiceStore.getState().pttActive;
+    if (heldOpen) useVoiceStore.setState({ pttActive: false });
     if (!selfMute) {
       localStream.getAudioTracks().forEach((track) => { track.enabled = true; });
       if (socket) {
@@ -3787,6 +3791,24 @@ useSettingsStore.subscribe((state, prevState) => {
         for (const producer of msProducers.values()) {
           if (isMicProducer(producer)) producer.resume();
         }
+      }
+    } else {
+      // Under the flag: a microphone the key held open closes, as a mute
+      // closes it, and the server is told the member is muted (a release's
+      // mute still in its debounce is not sent once the mode has left
+      // push-to-talk, and the key may have told it unmuted)
+      if (heldOpen) {
+        localStream.getAudioTracks().forEach((track) => { track.enabled = false; });
+        if (activeChannelId) {
+          for (const producer of msProducers.values()) {
+            if (isMicProducer(producer)) producer.pause();
+          }
+        }
+        setSpeakingDetectionPaused(true);
+      }
+      if (socket) {
+        if (activeChannelId) socket.emit('voice:mute', true);
+        else socket.emit('dm:voice:mute', true);
       }
     }
   }
