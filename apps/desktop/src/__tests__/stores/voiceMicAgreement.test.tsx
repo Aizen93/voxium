@@ -523,3 +523,60 @@ describe('a moderator\'s mute sets the flag, and the server holds the self-mute 
     expect(emitted()).not.toContainEqual(['voice:mute', true]);
   });
 });
+
+// ─── F: an un-mute under push-to-talk with the key up ───────────────────────
+
+describe('an un-mute clicked under push-to-talk with the key up', () => {
+  it('clears the flag only: the microphone stays closed and the server keeps the member muted', () => {
+    inVoiceChannel({ mute: true });
+    act(() => store().toggleMute());
+    expectAgreement('muted');
+    const resumed = producer.resume.mock.calls.length;
+
+    act(() => store().toggleMute());
+    expect(store().selfMute).toBe(false);
+    expect(emitted()).not.toContainEqual(['voice:mute', false]);
+    expect(producer.resume).toHaveBeenCalledTimes(resumed);
+    // Push-to-talk waiting for its key: the muted icon, not the manual mute
+    expect(shown()).toMatchObject({ off: true, manual: false, label: 'settings.audio.holdToTransmit' });
+    expectAgreement('un-muted with the key up');
+  });
+
+  it('a direct call: the same', () => {
+    inDirectCall({ mute: true });
+    act(() => store().toggleMute());
+    act(() => store().toggleMute());
+    expect(emitted()).not.toContainEqual(['dm:voice:mute', false]);
+    expectAgreement('un-muted with the key up');
+  });
+
+  it('outside push-to-talk the un-mute opens the microphone and tells the server, as always', () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    inVoiceChannel({ mute: true });
+    act(() => { useVoiceStore.setState({ selfMute: true }); });
+    act(() => store().toggleMute());
+    expect(emitted()).toContainEqual(['voice:mute', false]);
+    expect(micTrack()!.enabled).toBe(true);
+  });
+});
+
+// ─── J: a direct call's deafen ──────────────────────────────────────────────
+
+describe('a deafen in a direct call', () => {
+  it('that closes an open microphone tells the server the mute first, then the deafen', () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    inDirectCall({ mute: false });
+    act(() => { micTrack()!.enabled = true; });
+    act(() => store().toggleDeaf());
+    const calls = emitted();
+    expect(calls.slice(-2)).toEqual([['dm:voice:mute', true], ['dm:voice:deaf', true]]);
+    expectAgreement('deafened');
+  });
+
+  it('with push-to-talk\'s key up there is nothing to close: only the deafen is sent', () => {
+    inDirectCall({ mute: true });
+    act(() => store().toggleDeaf());
+    expect(emitted()).toEqual([['dm:voice:deaf', true]]);
+    expectAgreement('deafened with the key up');
+  });
+});

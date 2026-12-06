@@ -2499,6 +2499,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     // pause above): a release's pending pause happens now too
     pausePendingMicNow();
     const isPTT = useSettingsStore.getState().voiceMode === 'push_to_talk';
+    // Under push-to-talk with the key up the microphone stays closed whatever
+    // the flag says: an unmute then changes the flag only. The producer stays
+    // paused and the server, which shows the member muted, is told nothing:
+    // the key opens the microphone and tells it
+    const flagOnly = !newMute && isPTT && !get().pttActive;
 
     if (localStream) {
       if (isPTT) {
@@ -2514,7 +2519,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
 
     // Pause/resume the mediasoup MIC producer (server voice) — screen-share
     // system audio is independent of mute
-    if (activeChannelId) {
+    if (activeChannelId && !flagOnly) {
       for (const producer of msProducers.values()) {
         if (isMicProducer(producer)) {
           if (newMute) { producer.pause(); } else { producer.resume(); }
@@ -2522,7 +2527,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       }
     }
 
-    if (socket) {
+    if (socket && !flagOnly) {
       if (activeChannelId) {
         socket.emit('voice:mute', newMute);
       } else if (dmCallConversationId) {
@@ -2569,6 +2574,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     // under the flag, a deafen closes it the same way (a key press opens it
     // again)
     const { selfMute, msProducers, localStream } = get();
+    const micWasOpen = !!localStream && micShouldBeOpen();
     if (newDeaf && (!selfMute || get().pttActive)) {
       // Pause the mic producer (screen audio unaffected)
       if (get().activeChannelId) {
@@ -2589,6 +2595,10 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       if (get().activeChannelId) {
         socket.emit('voice:deaf', newDeaf);
       } else if (get().dmCallConversationId) {
+        // A direct call's deafen does not mute on the server (a voice
+        // channel's does): a deafen that closed an open microphone tells
+        // the mute first, so the other person is never shown it unmuted
+        if (newDeaf && micWasOpen) socket.emit('dm:voice:mute', true);
         socket.emit('dm:voice:deaf', newDeaf);
       }
     }
