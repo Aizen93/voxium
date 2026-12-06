@@ -18,8 +18,8 @@
 // What the scan does NOT see is written in `helpers/caughtErrorScan.ts`
 // (a value copied into another variable first, a logging wrapper, an alias of
 // `console.error`). Each list below names a file and the NUMBER of findings in
-// it, so a new one in a listed file fails too. The first list is the socket,
-// voice, media and boot code, which moves to the helper next and empties it.
+// it, so a new one in a listed file fails too. The first list is empty: every
+// server file describes its caught errors, and an entry added to it is a deliberate act.
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -36,12 +36,8 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-/** Not yet described: the next batch. Each entry names the NUMBER of calls. */
+/** Not yet described. Empty: an entry here is a deliberate act. Each entry names the NUMBER of calls. */
 const NOT_YET_DESCRIBED: Array<{ file: string; count: number; reason: string }> = [
-  { file: 'utils/redis.ts', count: 10, reason: 'Redis plumbing, moves to the helper with the socket and voice code' },
-  { file: 'websocket/voiceCluster.ts', count: 6, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/voiceHandler.ts', count: 28, reason: 'socket code, moves to the helper next' },
-  { file: 'websocket/voiceRelay.ts', count: 6, reason: 'socket code, moves to the helper next' },
 ];
 
 const SILENT_ON_PURPOSE: Array<{ file: string; count: number; reason: string }> = [

@@ -1,6 +1,7 @@
 import { createClient, type RedisClientType, type RedisFunctions, type RedisModules, type RedisScripts } from 'redis';
 import type { RedisClientOptions } from 'redis';
 import crypto from 'crypto';
+import { describeCaughtError } from './loggableError';
 
 /** Unique identifier for this server node (for multi-node coordination). */
 let _nodeId: string | null = null;
@@ -55,7 +56,7 @@ export async function initRedis(): Promise<RedisClientType> {
   const url = process.env.REDIS_URL || 'redis://localhost:6379';
 
   redisClient = createClient(redisClientOptions(url));
-  redisClient.on('error', (err) => console.error('[Redis] Error:', err));
+  redisClient.on('error', (err) => console.error('[Redis] Error:', describeCaughtError(err)));
   await redisClient.connect();
 
   // Dedicated pub/sub pair for Socket.IO Redis adapter
@@ -63,9 +64,9 @@ export async function initRedis(): Promise<RedisClientType> {
   redisSub = redisClient.duplicate();
   // Separate subscriber for config propagation (feature flags, rate limits)
   redisConfigSub = redisClient.duplicate();
-  redisPub.on('error', (err) => console.error('[Redis:pub] Error:', err));
-  redisSub.on('error', (err) => console.error('[Redis:sub] Error:', err));
-  redisConfigSub.on('error', (err) => console.error('[Redis:configSub] Error:', err));
+  redisPub.on('error', (err) => console.error('[Redis:pub] Error:', describeCaughtError(err)));
+  redisSub.on('error', (err) => console.error('[Redis:sub] Error:', describeCaughtError(err)));
+  redisConfigSub.on('error', (err) => console.error('[Redis:configSub] Error:', describeCaughtError(err)));
   await Promise.all([redisPub.connect(), redisSub.connect(), redisConfigSub.connect()]);
 
   return redisClient;
@@ -171,7 +172,7 @@ export async function startNodeHeartbeat(): Promise<void> {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(() => {
     writeHeartbeat(redis, key)
-      .catch((err) => console.warn('[Redis] Node heartbeat refresh failed:', err));
+      .catch((err) => console.warn('[Redis] Node heartbeat refresh failed:', describeCaughtError(err)));
   }, NODE_HEARTBEAT_INTERVAL_MS);
   // Don't keep the process alive just for the heartbeat
   heartbeatTimer.unref?.();
@@ -186,7 +187,7 @@ export async function stopNodeHeartbeat(): Promise<void> {
   }
   lastHeartbeatIssuedAt = null;
   await getRedis().del(heartbeatKey(NODE_ID()))
-    .catch((err) => console.warn('[Redis] Node heartbeat delete failed:', err));
+    .catch((err) => console.warn('[Redis] Node heartbeat delete failed:', describeCaughtError(err)));
 }
 
 /** True if the given node currently holds a live heartbeat. */
@@ -486,7 +487,7 @@ export async function clearPresenceState(
       // cluster it is being asked about. Acting on it would mark live users on
       // a peer offline, which is worse than leaving stale rows for the next
       // boot to clear.
-      console.warn('[Presence] Cluster socket snapshot unusable — skipping the scoped reap:', err instanceof Error ? err.message : err);
+      console.warn('[Presence] Cluster socket snapshot unusable — skipping the scoped reap:', describeCaughtError(err));
       return { skipped: true, offlineUserIds: [] };
     }
     if (live === null && requireSnapshot) {
@@ -506,7 +507,7 @@ export async function clearPresenceState(
         try {
           exists = await socketExistsInCluster(io, socketId);
         } catch (err) {
-          console.warn('[Presence] Cluster socket lookup failed, skipping reap for', socketId, err);
+          console.warn('[Presence] Cluster socket lookup failed, skipping reap for', socketId, describeCaughtError(err));
           liveUsers.add(userId); // unknown: never reconciled as a ghost either
           continue;
         }
@@ -524,7 +525,7 @@ export async function clearPresenceState(
         const result = await setUserOffline(socketId);
         if (result?.fullyOffline) fullyOffline.push(result.userId);
       } catch (err) {
-        console.warn('[Presence] Could not unregister dead socket', socketId, '(next tick):', err instanceof Error ? err.message : err);
+        console.warn('[Presence] Could not unregister dead socket', socketId, '(next tick):', describeCaughtError(err));
       }
     }
 
@@ -545,7 +546,7 @@ export async function clearPresenceState(
           });
           if (Number(cleared) === 1) fullyOffline.push(userId);
         } catch (err) {
-          console.warn('[Presence] Could not clear ghost user', userId, '(next tick):', err instanceof Error ? err.message : err);
+          console.warn('[Presence] Could not clear ghost user', userId, '(next tick):', describeCaughtError(err));
         }
       }
     }
