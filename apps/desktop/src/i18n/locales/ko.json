@@ -1671,7 +1671,6 @@
     "e2eUpdateToSendChannel": "이 채널은 종단 간 암호화되어 있습니다. 메시지를 보내려면 앱을 업데이트하세요",
     "e2eUpdateToEdit": "이 메시지는 종단 간 암호화되어 있습니다. 편집하려면 앱을 업데이트하세요",
     "e2eUpdateToUpload": "이 채널은 종단 간 암호화되어 있습니다. 파일을 업로드하려면 앱을 업데이트하세요",
-    "noAccessToMessage": "이 메시지에 접근할 수 없습니다",
     "reportReasonTooShort": "사유는 {{min}}자 이상이어야 합니다",
     "reportReasonTooLong": "사유는 {{max}}자 이하여야 합니다",
     "friendshipNotFound": "이 친구 관계는 더 이상 존재하지 않습니다",

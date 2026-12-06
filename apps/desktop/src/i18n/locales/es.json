@@ -1674,7 +1674,6 @@
     "e2eUpdateToSendChannel": "Este canal está cifrado de extremo a extremo; actualiza la app para enviar mensajes",
     "e2eUpdateToEdit": "Este mensaje está cifrado de extremo a extremo; actualiza la app para editarlo",
     "e2eUpdateToUpload": "Este canal está cifrado de extremo a extremo; actualiza la app para subir archivos",
-    "noAccessToMessage": "No tienes acceso a este mensaje",
     "reportReasonTooShort": "El motivo debe tener al menos {{min}} caracteres",
     "reportReasonTooLong": "El motivo debe tener como máximo {{max}} caracteres",
     "friendshipNotFound": "Esta amistad ya no existe",

@@ -2,11 +2,12 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import { rateLimitReport } from '../middleware/rateLimiter';
 import { prisma } from '../utils/prisma';
-import { BadRequestError, ForbiddenError, NotFoundError, violatesForeignKey, violatesUniqueIndex } from '../utils/errors';
+import { BadRequestError, NotFoundError, violatesForeignKey, violatesUniqueIndex } from '../utils/errors';
 import { sanitizeText } from '../utils/sanitize';
 import { isAboveFloor, readConversationView } from '../utils/conversationVisibility';
+import { hasChannelPermission } from '../utils/permissionCalculator';
 import { getIO } from '../websocket/socketServer';
-import { LIMITS } from '@voxium/shared';
+import { LIMITS, Permissions } from '@voxium/shared';
 
 export const reportsRouter = Router();
 
@@ -51,6 +52,11 @@ reportsRouter.post('/', rateLimitReport, async (req: Request, res: Response, nex
         throw new BadRequestError('reportedUserId is required');
       }
       reportedUserId = req.body.reportedUserId;
+    }
+    // A message report names its message as a string, checked before any
+    // statement is given the value
+    if (type === 'message' && (!messageId || typeof messageId !== 'string')) {
+      throw new BadRequestError('messageId is required for message reports');
     }
 
     // Validate reason
@@ -108,23 +114,22 @@ reportsRouter.post('/', rateLimitReport, async (req: Request, res: Response, nex
       if (!reportedUser) throw new NotFoundError('User');
       reportedUsername = reportedUser.username;
 
-      // Check for existing pending report from this user against the same target
-      const existingReport = await prisma.report.findFirst({
-        where: {
-          reporterId: userId,
-          reportedUserId,
-          status: 'pending',
-          ...(type === 'message' && messageId ? { messageId } : { type: 'user' }),
-        },
-      });
-      if (existingReport) {
-        throw new BadRequestError(DUPLICATE_REPORT_MESSAGE);
+      // One pending report per reporter and account. A message report makes
+      // its own look further down, once its reporter is known to see the
+      // message: a report keeps its link to a message only while the message
+      // exists, so that answer says the message is there.
+      if (type === 'user') {
+        const existingReport = await prisma.report.findFirst({
+          where: { reporterId: userId, reportedUserId, status: 'pending', type: 'user' },
+          select: { id: true },
+        });
+        if (existingReport) {
+          throw new BadRequestError(DUPLICATE_REPORT_MESSAGE);
+        }
       }
     }
 
     if (type === 'message') {
-      if (!messageId || typeof messageId !== 'string') throw new BadRequestError('messageId is required for message reports');
-
       const message = await prisma.message.findUnique({
         where: { id: messageId },
         select: {
@@ -140,11 +145,6 @@ reportsRouter.post('/', rateLimitReport, async (req: Request, res: Response, nex
       });
       if (!message) throw new NotFoundError('Message');
 
-      // Ensure the reported user is the actual author of the message
-      if (message.authorId !== reportedUserId) {
-        throw new BadRequestError('Reported user does not match message author');
-      }
-
       // Messages in a SECURE channel cannot be reported, by anyone. Their
       // content is not the server's to read, so a report could only ever carry
       // reporter-provided text nobody can verify — and moderation of a secure
@@ -156,20 +156,40 @@ reportsRouter.post('/', rateLimitReport, async (req: Request, res: Response, nex
       // that tells a prober a secure channel exists (same cost, same body).
       if (message.channel?.secure) throw new NotFoundError('Message');
 
-      // Verify the reporter has access to this message
-      if (message.channel?.serverId) {
-        const membership = await prisma.serverMember.findUnique({
-          where: { userId_serverId: { userId, serverId: message.channel.serverId } },
-          select: { userId: true },
-        });
-        if (!membership) throw new ForbiddenError('You do not have access to this message');
+      // Only a message its reporter can see is reported, and one they cannot
+      // see answers like a missing message, before anything else about it is
+      // said (its author, and whether a report of theirs on it is pending,
+      // both below): a channel's message needs VIEW_CHANNEL
+      // there, which a member of the space can lack and which nobody outside
+      // the space holds (the calculator answers no permission for a
+      // non-member); a conversation's message needs its reporter to be a
+      // participant, and the message to be above their floor (one they
+      // cleared from their history, utils/conversationVisibility.ts). A row
+      // that belongs to neither is nobody's to report.
+      if (message.channelId && message.channel) {
+        const canView = await hasChannelPermission(userId, message.channelId, message.channel.serverId, Permissions.VIEW_CHANNEL);
+        if (!canView) throw new NotFoundError('Message');
       } else if (message.conversationId) {
-        // A participant only, and only for a message above their floor: one
-        // they cleared from their history answers like a missing message
-        // (utils/conversationVisibility.ts)
         const view = await readConversationView(message.conversationId, userId);
-        if (!view) throw new ForbiddenError('You do not have access to this message');
-        if (!isAboveFloor(message.createdAt, view.floor)) throw new NotFoundError('Message');
+        if (!view || !isAboveFloor(message.createdAt, view.floor)) throw new NotFoundError('Message');
+      } else {
+        throw new NotFoundError('Message');
+      }
+
+      // The reported user is the message's author. Checked only once the
+      // reporter is known to see the message: the answer says who wrote it.
+      if (message.authorId !== reportedUserId) {
+        throw new BadRequestError('Reported user does not match message author');
+      }
+
+      // One pending report per reporter and message, looked for only now (the
+      // reason is beside the user report's look, above)
+      const existingReport = await prisma.report.findFirst({
+        where: { reporterId: userId, reportedUserId, messageId, status: 'pending' },
+        select: { id: true },
+      });
+      if (existingReport) {
+        throw new BadRequestError(DUPLICATE_REPORT_MESSAGE);
       }
 
       if (message.encrypted) {

@@ -1671,7 +1671,6 @@
     "e2eUpdateToSendChannel": "このチャンネルはエンドツーエンドで暗号化されています。メッセージを送信するにはアプリを更新してください",
     "e2eUpdateToEdit": "このメッセージはエンドツーエンドで暗号化されています。編集するにはアプリを更新してください",
     "e2eUpdateToUpload": "このチャンネルはエンドツーエンドで暗号化されています。ファイルをアップロードするにはアプリを更新してください",
-    "noAccessToMessage": "このメッセージにアクセスする権限がありません",
     "reportReasonTooShort": "理由は {{min}} 文字以上にしてください",
     "reportReasonTooLong": "理由は {{max}} 文字以内にしてください",
     "friendshipNotFound": "このフレンド関係は存在しません",
