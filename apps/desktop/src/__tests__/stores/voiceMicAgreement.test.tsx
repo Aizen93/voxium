@@ -336,7 +336,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-// ─── A: a mute or a deafen ends the hold ─────────────────────────────────────
+// ─── a mute or a deafen ends the hold ─────────────────────────────────────
 
 describe('a mute or a deafen clicked while the key holds the microphone open ends the hold', () => {
   it('a mute: the hold ends, the controls show the mute flag', () => {
@@ -397,7 +397,7 @@ describe('a mute or a deafen clicked while the key holds the microphone open end
   });
 });
 
-// ─── B: whatever else closes a microphone the key held open ──────────────────
+// ─── whatever else closes a microphone the key held open ──────────────────
 
 describe('whatever else closes a microphone the key held open ends the hold', () => {
   it('a moderator\'s mute arriving while the key holds the microphone open under the flag', () => {
@@ -436,7 +436,7 @@ describe('whatever else closes a microphone the key held open ends the hold', ()
   });
 });
 
-// ─── C: the key under a moderator's mute ────────────────────────────────────
+// ─── the key under a moderator's mute ────────────────────────────────────
 
 describe('the push-to-talk key under a moderator\'s mute', () => {
   it('is refused as the unmute click is: one notice a press, the key left alone, nothing opened or sent', () => {
@@ -495,7 +495,7 @@ describe('the push-to-talk key under a moderator\'s mute', () => {
   });
 });
 
-// ─── L: a moderator's mute sets the flag, and the server is told ─────────────
+// ─── a moderator's mute sets the flag, and the server is told ─────────────
 
 describe('a moderator\'s mute sets the flag, and the server holds the self-mute with it', () => {
   it('voice activity: the flag set by the mute is sent, so lifting the moderator\'s mute leaves the member shown muted', () => {
@@ -525,7 +525,7 @@ describe('a moderator\'s mute sets the flag, and the server holds the self-mute 
   });
 });
 
-// ─── D: a change of mode or key while the key is involved ────────────────────
+// ─── a change of mode or key while the key is involved ────────────────────
 
 describe('a switch of voice mode or of the push-to-talk key', () => {
   it('to voice activity while the key holds the microphone open with no flag: it stays open and the server is told so', () => {
@@ -569,7 +569,7 @@ describe('a switch of voice mode or of the push-to-talk key', () => {
   });
 });
 
-// ─── F: an un-mute under push-to-talk with the key up ───────────────────────
+// ─── an un-mute under push-to-talk with the key up ───────────────────────
 
 describe('an un-mute clicked under push-to-talk with the key up', () => {
   it('clears the flag only: the microphone stays closed and the server keeps the member muted', () => {
@@ -605,7 +605,7 @@ describe('an un-mute clicked under push-to-talk with the key up', () => {
   });
 });
 
-// ─── J: a direct call's deafen ──────────────────────────────────────────────
+// ─── a direct call's deafen ──────────────────────────────────────────────
 
 describe('a deafen in a direct call', () => {
   it('that closes an open microphone tells the server the mute first, then the deafen', () => {
@@ -626,7 +626,7 @@ describe('a deafen in a direct call', () => {
   });
 });
 
-// ─── E: what a join was not there to receive ────────────────────────────────
+// ─── what a join was not there to receive ────────────────────────────────
 
 describe('a mute, a deafen or a key press sent before the server holds the session', () => {
   /** The server answers the join: the session exists there from now on. */
@@ -732,6 +732,88 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     const sent = socket.emit.mock.calls.length;
     act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: true } as never));
     expect(socket.emit.mock.calls.length).toBe(sent);
+  });
+});
+
+// ─── a mute clicked while the join opens the microphone ──────────────────
+
+describe('a mute clicked while a join opens the microphone and its pipeline', () => {
+  function holdPipeline() {
+    let resolve!: () => void;
+    const gate = new Promise<void>((r) => { resolve = r; });
+    aa.applyNoiseSuppression.mockImplementationOnce(async (stream: MediaStream) => { await gate; return stream; });
+    return () => resolve();
+  }
+
+  it('a voice channel starts muted, and the join says so', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    const open = holdPipeline();
+    let joined!: Promise<void>;
+    act(() => { joined = store().joinChannel('ch-1', 'srv-1', { secure: false }); });
+    await flushAsync();
+    expect(aa.applyNoiseSuppression).toHaveBeenCalled();
+    act(() => store().toggleMute());
+    open();
+    await act(async () => { await joined; });
+
+    expect(store().selfMute).toBe(true);
+    expect(micTrack()!.enabled).toBe(false);
+    expect(server.mute).toBe(true);
+    expect(shown()).toMatchObject({ off: true, manual: true });
+  });
+
+  it('a direct call: the same', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    const open = holdPipeline();
+    let joined!: Promise<void>;
+    act(() => { joined = store().joinDMCall('conv-1'); });
+    await flushAsync();
+    expect(aa.applyNoiseSuppression).toHaveBeenCalled();
+    act(() => store().toggleMute());
+    open();
+    await act(async () => { await joined; });
+
+    expect(store().selfMute).toBe(true);
+    expect(micTrack()!.enabled).toBe(false);
+    expect(server.mute).toBe(true);
+  });
+
+  it('a deafen clicked meanwhile: the join states it deafened and muted, and the microphone is closed', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    const open = holdPipeline();
+    let joined!: Promise<void>;
+    act(() => { joined = store().joinChannel('ch-1', 'srv-1', { secure: false }); });
+    await flushAsync();
+    act(() => store().toggleDeaf());
+    open();
+    await act(async () => { await joined; });
+
+    expect(store()).toMatchObject({ selfMute: true, selfDeaf: true });
+    expect(micTrack()!.enabled).toBe(false);
+    expect(server).toMatchObject({ mute: true, deaf: true });
+  });
+
+  it('push-to-talk chosen meanwhile: the join states the key up and the microphone is closed', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    const open = holdPipeline();
+    let joined!: Promise<void>;
+    act(() => { joined = store().joinDMCall('conv-1'); });
+    await flushAsync();
+    act(() => { useSettingsStore.setState({ voiceMode: 'push_to_talk' }); });
+    open();
+    await act(async () => { await joined; });
+
+    expect(micTrack()!.enabled).toBe(false);
+    expect(server.mute).toBe(true);
+    expectAgreement('joined under push-to-talk');
+  });
+
+  it('nothing clicked: the join is the ordinary one', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await act(async () => { await store().joinChannel('ch-1', 'srv-1', { secure: false }); });
+    expect(store().selfMute).toBe(false);
+    expect(micTrack()!.enabled).toBe(true);
+    expect(server.mute).toBe(false);
   });
 });
 

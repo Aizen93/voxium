@@ -1768,9 +1768,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     }
     liveInputDeviceId = inputDeviceOf(opened, requestedInputDevice);
 
-    const { selfMute, selfDeaf } = get();
-    const isPTT = settings.voiceMode === 'push_to_talk';
-
     if (stream) {
       // RNNoise noise suppression, then speaking detection on its output (the
       // raw stream when suppression is off or failed; failing at this start,
@@ -1787,6 +1784,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       stream = built;
     }
 
+    // Read once the microphone and its pipeline are open: a mute clicked
+    // while they opened changed only the flag (no call is set up yet)
+    const { selfMute } = get();
+    const isPTT = useSettingsStore.getState().voiceMode === 'push_to_talk';
+
     if (stream) {
       if (isPTT) {
         stream.getAudioTracks().forEach((track) => { track.enabled = false; });
@@ -1797,9 +1799,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       }
       if (opened?.onSystemDefault) noticeSystemDefaultMic();
     }
-
-    const effectiveMute = stream ? selfMute : true;
-    const serverMute = isPTT ? true : effectiveMute;
 
     // Secure channels: the E2E media session MUST exist before voice:join —
     // key 0 is minted, the frame worker is live, and our deviceId is
@@ -1862,6 +1861,16 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         return;
       }
     }
+
+    // Read again after the secure session's waits: a mute, a deafen or a
+    // switch of voice mode clicked meanwhile is what the join states, and
+    // the microphone is settled from the same read, with nothing awaited
+    // before the join goes out
+    const { selfMute: muteNow, selfDeaf } = get();
+    const pushToTalkNow = useSettingsStore.getState().voiceMode === 'push_to_talk';
+    stream?.getAudioTracks().forEach((track) => { track.enabled = !pushToTalkNow && !muteNow; });
+    const effectiveMute = stream ? muteNow : true;
+    const serverMute = pushToTalkNow ? true : effectiveMute;
 
     set({ activeChannelId: channelId, activeVoiceServerId: serverId ?? null, localStream: stream, selfMute: effectiveMute, secureVoicePeerIssues: {}, secureVoiceActive: secure });
 
@@ -3205,9 +3214,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     }
     liveInputDeviceId = inputDeviceOf(opened, requestedInputDevice);
 
-    const { selfMute, selfDeaf } = get();
-    const isPTT = settings.voiceMode === 'push_to_talk';
-
     if (stream) {
       // RNNoise noise suppression, then speaking detection and the noise
       // gate on its output, whose gated stream the call sends. Failing at
@@ -3222,6 +3228,13 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       stream = built;
     }
 
+    // Read once the microphone and its pipeline are open: a mute clicked
+    // while they opened changed only the flag (no call is set up yet), and
+    // the microphone follows it from here (the call is set up with nothing
+    // awaited in between)
+    const { selfMute } = get();
+    const isPTT = useSettingsStore.getState().voiceMode === 'push_to_talk';
+
     if (stream) {
       if (isPTT) {
         stream.getAudioTracks().forEach((track) => { track.enabled = false; });
@@ -3234,7 +3247,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     }
 
     const effectiveMute = stream ? selfMute : true;
-    const serverMute = isPTT ? true : effectiveMute;
 
     set({
       dmCallConversationId: conversationId,
@@ -3288,8 +3300,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       return;
     }
 
-    socket.emit('dm:voice:join', conversationId, { selfMute: serverMute, selfDeaf, deviceId });
-    noteJoinStated('dm', serverMute, selfDeaf);
+    // What the microphone is as the join goes out, after the waits above (a
+    // mute, a deafen or a push-to-talk press during them acted on the call
+    // already set up here, and the server, holding no place yet, dropped
+    // what they sent)
+    const { localStream: micNow, selfDeaf } = get();
+    const muteNow = !micNow || !micShouldBeOpen();
+    socket.emit('dm:voice:join', conversationId, { selfMute: muteNow, selfDeaf, deviceId });
+    noteJoinStated('dm', muteNow, selfDeaf);
     get().startLatencyMeasurement();
     applyInputDeviceChosenDuringJoin(requestedInputDevice, switchesBeforeJoin);
   },
