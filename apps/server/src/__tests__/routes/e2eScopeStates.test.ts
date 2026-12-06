@@ -70,7 +70,7 @@ const limiters = vi.hoisted(() => {
   return {
     rateLimitE2EDevice: vi.fn(passthrough),
     rateLimitE2EDeviceAttempt: vi.fn(passthrough),
-    rateLimitE2EDeviceRevoke: vi.fn(passthrough),
+    chargeDeviceRevoke: vi.fn(async () => true),
     rateLimitPasswordStepUp: vi.fn(passthrough),
     rateLimitE2EKeys: vi.fn(passthrough),
     rateLimitE2EBundle: vi.fn(passthrough),

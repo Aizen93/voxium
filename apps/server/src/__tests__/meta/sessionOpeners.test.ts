@@ -121,4 +121,28 @@ describe('every place that opens a session is classified for the device registra
     const proof = statements.slice(statements.indexOf('export async function isRecentCredentialSession('));
     expect(proof).toMatch(/NOT EXISTS \(SELECT 1 FROM legacy_refresh_redemptions r WHERE r\.session_id = s\.id\)/);
   });
+
+  // The proof reads `created_at`. The list above pins who CALLS the opener;
+  // these pin that nothing else can write that column: one statement inserts
+  // a session row, no statement sets `created_at` afterwards, and no code
+  // writes the table through the typed client. (What a raw statement built
+  // from pieces at run time would do is not seen by a scan of the sources.)
+  it('one statement inserts a session row, in utils/sessionStore.ts, and no statement moves created_at', () => {
+    const inserts = files.flatMap((f) => [...f.text.matchAll(/INSERT\s+INTO\s+"?sessions"?\b/gi)].map(() => f.rel));
+    expect(inserts).toEqual(['utils/sessionStore.ts']);
+
+    for (const f of files) {
+      for (const m of f.text.matchAll(/UPDATE\s+"?sessions"?\b[\s\S]*?(?:`|;)/gi)) {
+        // the SET list of each UPDATE of the table: created_at is only ever READ there
+        const set = m[0].slice(m[0].search(/\bSET\b/i), m[0].search(/\bWHERE\b/i) === -1 ? undefined : m[0].search(/\bWHERE\b/i));
+        expect(set, `${f.rel}: ${m[0].slice(0, 60)}`).not.toMatch(/\bcreated_at\s*=/i);
+      }
+    }
+  });
+
+  it('nothing writes the sessions table through the typed client', () => {
+    const typed = files.flatMap((f) =>
+      [...f.text.matchAll(/\.session\.(create|createMany|update|updateMany|upsert)\(/g)].map((m) => `${f.rel} ${m[1]}`));
+    expect(typed).toEqual([]);
+  });
 });

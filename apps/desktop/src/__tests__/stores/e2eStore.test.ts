@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 
 // The store between the crypto service and the badge. Everything here is state
 // the user reads as a security signal, and most of it is computed at moments
@@ -1444,11 +1444,16 @@ describe('e2eStore start failure record', () => {
 });
 
 describe('e2eStore start that needs the account password', () => {
-  const refused = (status: number, data: unknown) =>
-    new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', undefined, undefined, {
+  // as axios hands a refusal over: the error holds the request it answers,
+  // the registration's body with the password included
+  const refused = (status: number, data: unknown) => {
+    const config = { data: JSON.stringify({ deviceId: 'd', password: PASSWORD }) } as InternalAxiosRequestConfig;
+    return new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', config, undefined, {
       status,
       data,
+      config,
     } as AxiosResponse);
+  };
   const LIMIT = 'Device limit reached (5) — revoke a device first';
   const PASSWORD = 'typed-for-this-start-91c2';
   const state = () => useE2EStore.getState();
@@ -1509,6 +1514,18 @@ describe('e2eStore start that needs the account password', () => {
     service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
     await state().initialize('carol');
     expect(toasts()).toHaveLength(2);
+  });
+
+  it('a start asked from the settings panel shows no notice (the panel shows the state), and the account then counts as told', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER, { fromPanel: true });
+    expect(state().startNeedsPassword).toBe(true);
+    expect(toasts()).toHaveLength(0);
+
+    // a later start elsewhere (a voice join) says nothing either: the person was where the notice sends them
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(0);
   });
 
   it.each([

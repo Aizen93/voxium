@@ -4,7 +4,7 @@ import {
   DEVICE_REGISTRATION_NOT_COUNTED_LOCAL,
   rateLimitE2EDevice,
   rateLimitE2EDeviceAttempt,
-  rateLimitE2EDeviceRevoke,
+  chargeDeviceRevoke,
   rateLimitPasswordStepUp,
   rateLimitE2EKeys,
   rateLimitE2EBundle,
@@ -23,8 +23,8 @@ import {
   PasswordStepUpError, TooManyRequestsError,
 } from '../utils/errors';
 import {
-  checkStepUpPasswordInHandler, noteStepUp, optionalStepUpPassword, requireAccountPassword, signedInRecently,
-  stepUpPassword,
+  assertDeviceChangeProofHolds, checkStepUpPasswordInHandler, noteStepUp, optionalStepUpPassword,
+  requireAccountPassword, signedInRecently, stepUpPassword,
 } from '../services/stepUp';
 import {
   E2E_KEY_B64_RE,
@@ -457,6 +457,16 @@ e2eRouter.put('/devices', rateLimitE2EDeviceAttempt, rateLimitE2EDevice, async (
         // a new device or new identity keys, from a session that proved
         // nothing, write nothing.
         if ((!existing || identityChanged) && !proven) throw new DevicePasswordRequiredError();
+        // The proof was read before this transaction (nothing slow is done
+        // while the account row is held), so it is asserted again on this
+        // attempt, now that the row is locked: a password proves the account
+        // as the token was admitted, and a recent sign-in is read again on
+        // this transaction's client.
+        if (!existing || identityChanged) {
+          await assertDeviceChangeProofHolds(tx, {
+            userId, sid: req.user!.sid, admittedVersion: req.user!.tokenVersion, byPassword: password !== undefined,
+          });
+        }
         // The same device id with the SAME identity keys (a retry whose first
         // answer was lost, a second instance over the same vault, another
         // client): nothing a peer reads as this account's device list changes.
@@ -629,17 +639,18 @@ e2eRouter.get('/devices/me', rateLimitE2EStatus, async (req: Request, res: Respo
 
 // ─── Revoke one of your own devices ──────────────────────────────────────────
 //
-// A bucket of its own (e2eDeviceRevoke): removing a device is the way out of
-// the device limit, so no registration request, refused or not, spends it.
-// Then the account password (E2EDeviceRevokeRequest), as the session
+// The account password first (E2EDeviceRevokeRequest), as the session
 // sign-outs ask it: the step-up bucket shared with them
 // (rateLimitPasswordStepUp) keeps the charge of a wrong password only, and
 // the password is checked BEFORE anything that reads the device id, so the
-// answer and its time never tell whether a device exists.
+// answer and its time never tell whether a device exists. Then a bucket of
+// the revoke's own (e2eDeviceRevoke, chargeDeviceRevoke): removing a device
+// is the way out of the device limit, so no registration request spends it,
+// and neither does a revoke refused for its password (it is charged only
+// once the password was found right).
 
 e2eRouter.delete(
   '/devices/me/:deviceId',
-  rateLimitE2EDeviceRevoke,
   rateLimitPasswordStepUp,
   async (req: Request<{ deviceId: string }>, res: Response, next: NextFunction) => {
     try {
@@ -647,6 +658,7 @@ e2eRouter.delete(
       const password = stepUpPassword(req, res);
       if (password === null) return;
       await requireAccountPassword(userId, password);
+      await chargeDeviceRevoke(req);
       const deviceId = validateDeviceId(req.params.deviceId);
 
       // Takes the device row first, then the registry row

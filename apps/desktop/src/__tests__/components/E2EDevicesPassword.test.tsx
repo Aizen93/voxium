@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import { DEVICE_PASSWORD_REQUIRED_MESSAGE, type User } from '@voxium/shared';
 
 // The account password in the devices panel: the ready panel's revoke
@@ -66,10 +66,13 @@ const trashOf = () => q('button[aria-label="e2e.revokeDevice"]') as HTMLButtonEl
 const cancelButton = () =>
   Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === 'common.cancel') ?? null;
 
+/** A refusal as axios hands it over: the error holds the request it answers, body included. */
 function httpError(status: number, error: string) {
-  return new AxiosError('failed', 'ERR_BAD_REQUEST', undefined, undefined, {
+  const config = { data: JSON.stringify({ password: PASSWORD }) } as InternalAxiosRequestConfig;
+  return new AxiosError('failed', 'ERR_BAD_REQUEST', config, undefined, {
     status,
     data: { success: false, error },
+    config,
   } as AxiosResponse);
 }
 
@@ -180,7 +183,7 @@ describe('the not-ready block when the server asks the account password', () => 
     expect(startButton()?.getAttribute('aria-disabled')).toBeNull();
     await click(startButton());
     expect(initialize).toHaveBeenCalledTimes(1);
-    expect(initialize).toHaveBeenCalledWith(USER_ID, { password: PASSWORD });
+    expect(initialize).toHaveBeenCalledWith(USER_ID, { password: PASSWORD, fromPanel: true });
     expect(startField()?.value ?? '').toBe('');
   });
 
@@ -190,7 +193,7 @@ describe('the not-ready block when the server asks the account password', () => 
     type(startField(), PASSWORD);
     await submit(startField());
     expect(initialize).toHaveBeenCalledTimes(1);
-    expect(initialize).toHaveBeenCalledWith(USER_ID, { password: PASSWORD });
+    expect(initialize).toHaveBeenCalledWith(USER_ID, { password: PASSWORD, fromPanel: true });
   });
 
   it('keeps the field and the button mounted during its attempt, says it is setting up, and a second click sends nothing', async () => {
@@ -286,8 +289,8 @@ describe('the not-ready block when the server asks the account password', () => 
     button.focus();
     await click(button);
 
-    // a Try again sends no password at all: one argument, the account
-    expect(initialize.mock.calls).toEqual([[USER_ID]]);
+    // a Try again sends no password at all: the account, and that the panel asked
+    expect(initialize.mock.calls).toEqual([[USER_ID, { fromPanel: true }]]);
     expect(status()?.textContent).toContain('e2e.startNeedsPassword');
     expect(startField()).not.toBeNull();
     expect(startButton()).toBe(button);
@@ -393,12 +396,19 @@ describe('the ready panel’s revoke confirmation', () => {
     ['a 429', httpError(429, 'Too many requests. Please try again later.'), 'serverErrors.tooManyRequests'],
     ['a client error with no answer', new Error('Cannot revoke the device you are using'), 'e2e.revokeFailed'],
   ])('%s keeps the confirmation open with the translated sentence and an empty, focused field', async (_n, err, shown) => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {})
+    );
     revokeDevice.mockRejectedValueOnce(err);
     readyWithTwoDevices();
     render();
     await click(trashOf());
     type(revokeField(), PASSWORD);
     await click(revokeConfirm());
+    // the refusal holds the request's body: nothing of it reaches the console
+    const logged = JSON.stringify(spies.map((spy) => spy.mock.calls));
+    for (const spy of spies) spy.mockRestore();
+    expect(logged).not.toContain(PASSWORD);
     expect(revokeError()).toBe(shown);
     expect(q('[data-testid="e2e-revoke-error"]')?.getAttribute('role')).toBe('alert');
     expect(revokeField()?.value).toBe('');

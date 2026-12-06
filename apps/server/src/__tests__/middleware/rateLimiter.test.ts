@@ -2075,25 +2075,33 @@ describe('device buckets: only a registration marked as not counted (refused at 
     expect(rewards).toEqual(['rl:e2edev u-1']);
   });
 
-  it('the attempts bucket and the revoke bucket give nothing back, whatever the response says', async () => {
+  it('the attempts bucket gives nothing back, whatever the response says, and a revoke charge takes one point of its own bucket', async () => {
     await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 409, true);
-    await request(rl.rateLimitE2EDeviceRevoke, 'u-1', 404, true);
-    await request(rl.rateLimitE2EDeviceRevoke, 'u-1', 200);
+    expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
+    expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
     expect(rewards).toEqual([]);
     expect(store.get('rl:e2edevtry u-1')).toBe(1);
     expect(store.get('rl:e2erevoke u-1')).toBe(2);
     expect(store.has('rl:e2edev u-1')).toBe(false);
   });
 
-  it('a request the attempts bucket or the revoke bucket refuses keeps the count its consume added', async () => {
-    for (const [mw, slot, points] of [
-      [rl.rateLimitE2EDeviceAttempt, 'rl:e2edevtry u-1', 30],
-      [rl.rateLimitE2EDeviceRevoke, 'rl:e2erevoke u-1', 10],
-    ] as const) {
-      for (let i = 0; i < points; i++) expect(await request(mw, 'u-1', 200)).toBe(true);
-      expect(await request(mw, 'u-1', 200), slot).toBe(false);
-      expect(store.get(slot), slot).toBe(points + 1);
-    }
+  it('a request the attempts bucket refuses keeps the count its consume added', async () => {
+    for (let i = 0; i < 30; i++) expect(await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 200)).toBe(true);
+    expect(await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 200)).toBe(false);
+    expect(store.get('rl:e2edevtry u-1')).toBe(31);
+    expect(rewards).toEqual([]);
+  });
+
+  it('the revoke charge refuses with the limiters\' own 429 once its ten are spent, per account, and lets a request through when the store fails', async () => {
+    for (let i = 0; i < 10; i++) expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
+    await expect(rl.chargeDeviceRevoke(call('u-1').req)).rejects.toMatchObject({ statusCode: 429, retryAfterSeconds: 60 });
+    // another account's bucket is its own
+    expect(await rl.chargeDeviceRevoke(call('u-2').req)).toBe(true);
+    // a store that cannot answer charges nothing and refuses nothing
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new Error('store unreachable'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await rl.chargeDeviceRevoke(call('u-3').req)).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
     expect(rewards).toEqual([]);
   });
 

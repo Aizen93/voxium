@@ -942,7 +942,8 @@ export function E2EDevicesSection() {
     setRetryWithPassword(password !== undefined);
     try {
       const store = useE2EStore.getState();
-      await (password !== undefined ? store.initialize(user.id, { password }) : store.initialize(user.id));
+      // from the panel: a refusal for want of the password is shown here, not as a notice
+      await store.initialize(user.id, password !== undefined ? { password, fromPanel: true } : { fromPanel: true });
     } catch (err) {
       console.warn('e2e: starting again failed:', err instanceof Error ? err.message : err);
     }

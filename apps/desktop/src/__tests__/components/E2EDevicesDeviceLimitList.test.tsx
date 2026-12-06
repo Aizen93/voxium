@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import type { User } from '@voxium/shared';
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -64,10 +64,13 @@ function listBody(devices: unknown[]) {
 }
 const deviceRow = (deviceId: unknown, createdAt: unknown = CREATED_A) => ({ deviceId, createdAt, curve25519Key: 'k' });
 
-function httpError(status: number, error?: string) {
-  return new AxiosError('failed', 'ERR_BAD_REQUEST', undefined, undefined, {
+/** A refusal as axios hands it over; `sentPassword`: the error then holds the request's body, as a real one does. */
+function httpError(status: number, error?: string, sentPassword?: string) {
+  const config = (sentPassword === undefined ? undefined : { data: JSON.stringify({ password: sentPassword }) }) as InternalAxiosRequestConfig | undefined;
+  return new AxiosError('failed', 'ERR_BAD_REQUEST', config, undefined, {
     status,
     data: error ? { success: false, error } : {},
+    ...(config ? { config } : {}),
   } as AxiosResponse);
 }
 
@@ -655,7 +658,7 @@ describe('removing a device', () => {
   it('never writes the password to the console', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    h.del.mockRejectedValueOnce(httpError(400, 'Password is incorrect'));
+    h.del.mockRejectedValueOnce(httpError(400, 'Password is incorrect', 'do-not-log-me'));
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[0]));

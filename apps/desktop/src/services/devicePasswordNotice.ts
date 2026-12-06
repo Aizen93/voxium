@@ -12,12 +12,18 @@ import { toast } from '../stores/toastStore';
  * the accounts already told live in this module's memory only (no storage
  * key), and a reload tells again. The sentence names where to go with the
  * same labels the screens show.
+ *
+ * A start the person asked for from the settings panel itself shows no
+ * notice: the panel shows the state, and the notice would send them where
+ * they already are. They count as told, so a later start elsewhere says
+ * nothing either.
  */
 const told = new Set<string>();
 
-export function tellDevicePasswordRequired(userId: string): void {
+export function tellDevicePasswordRequired(userId: string, askedFrom: 'panel' | 'elsewhere' = 'elsewhere'): void {
   if (told.has(userId)) return;
   told.add(userId);
+  if (askedFrom === 'panel') return;
   const t = i18n.t.bind(i18n);
   toast.info(
     t('e2e.devicePasswordNotice', {

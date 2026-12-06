@@ -260,24 +260,29 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // Three device buckets that must stay apart. e2eDevice counts the
   // registrations that were NOT refused at the device limit nor for want of
   // the account password (missing, wrong, or its own bucket spent): those
-  // wrote nothing and get
-  // their point back (rateLimitE2EDevice), because a client sends a
-  // registration at every start that finds no device of its own, so a device
-  // the limit or the missing password refuses would otherwise spend the
-  // hour's budget just by being opened. A request e2eDevice itself answers
-  // 429 gives back the point its refused consume added (refundRejected):
-  // several refused registrations in flight at once would otherwise leave the
-  // counter full after each got its own point back. e2eDeviceAttempt is
+  // wrote nothing and get their point back (rateLimitE2EDevice), because a
+  // client sends a registration at every start that finds no device of its
+  // own, so a device the limit or the missing password refuses would
+  // otherwise spend the hour's budget just by being opened. A request
+  // e2eDevice itself answers 429 gives back the point its refused consume
+  // added (refundRejected): several refused registrations in flight at once
+  // would otherwise leave the counter full after each got its own point
+  // back. e2eDeviceAttempt is
   // mounted in front of it and counts EVERY registration request, so the
   // refused ones keep a bound of their own (each takes the account row lock):
   // far above what a person does, over a short window; a wrong password is
   // bounded by the step-up bucket too (sessionRevoke, charged in the handler
   // only when a password is sent). e2eDeviceRevoke is the revoke's alone:
   // removing a device is the way out of the device limit, and no number of
-  // registration requests may spend it. Its default is the devices an
-  // account can hold (E2E_LIMITS.MAX_DEVICES) plus the registrations of one
-  // e2eDevice window: above what an hour of ordinary use needs (a revoke of
-  // a device already gone spends a point too).
+  // registration requests may spend it. It is charged inside the handler,
+  // once the account password was found right (chargeDeviceRevoke): a
+  // request refused for its password (missing, wrong, or the step-up bucket
+  // spent) removed nothing and spends none of it, so a person's own wrong
+  // passwords never close the way out for the account's other sessions. Its
+  // default is the devices an account can hold (E2E_LIMITS.MAX_DEVICES) plus
+  // the registrations of one e2eDevice window: above what an hour of
+  // ordinary use needs (a revoke of a device already gone spends a point
+  // too).
   e2eDevice:        { keyPrefix: 'rl:e2edev',    points: 5,  duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Register' },
   e2eDeviceAttempt: { keyPrefix: 'rl:e2edevtry', points: 30, duration: 600,  blockDuration: 0, keyType: 'userId', label: 'E2E Device Register (every request)' },
   e2eDeviceRevoke:  { keyPrefix: 'rl:e2erevoke', points: 10, duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Revoke' },
@@ -1249,8 +1254,13 @@ export const rateLimitE2EDevice = createMiddleware('e2eDevice', byUserId, {
   refundUnless: (res) => res.locals[DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] !== true,
   refundRejected: true,
 });
-/** The revoke's own bucket: no registration request spends it. */
-export const rateLimitE2EDeviceRevoke = createMiddleware('e2eDeviceRevoke', byUserId);
+/** The revoke's own bucket: no registration request spends it, and neither
+ *  does a revoke refused for its password. Charged inside the handler, after
+ *  the password check (see the three device buckets in the table above); a
+ *  refusal is the limiters' own 429 (chargeOrThrow). */
+export function chargeDeviceRevoke(req: Request): Promise<boolean> {
+  return chargeOrThrow('e2eDeviceRevoke', byUserId(req));
+}
 export const rateLimitE2EKeys = createMiddleware('e2eKeys', byUserId);
 export const rateLimitE2EBundle = createMiddleware('e2eBundle', byUserId);
 export const rateLimitE2EStatus = createMiddleware('e2eStatus', byUserId);

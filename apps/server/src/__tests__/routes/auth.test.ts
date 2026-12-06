@@ -260,7 +260,7 @@ vi.mock('../../middleware/rateLimiter', () => ({
   rateLimitDiscoveryJoin: passthroughMiddleware,
   rateLimitE2EDevice: passthroughMiddleware,
   rateLimitE2EDeviceAttempt: passthroughMiddleware,
-  rateLimitE2EDeviceRevoke: passthroughMiddleware,
+  chargeDeviceRevoke: async () => true,
   DEVICE_REGISTRATION_NOT_COUNTED_LOCAL: 'deviceRegistrationNotCounted',
   rateLimitE2EKeys: passthroughMiddleware,
   rateLimitE2EBundle: passthroughMiddleware,

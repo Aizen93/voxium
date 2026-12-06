@@ -4,7 +4,8 @@ import type { Request, Response } from 'express';
 import { DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS } from '@voxium/shared';
 import type { E2EDeviceRevokeRequest, RevokeSessionRequest } from '@voxium/shared';
 import { prisma } from '../utils/prisma';
-import { PasswordStepUpError, UnauthorizedError } from '../utils/errors';
+import type { Prisma } from '../generated/prisma/client';
+import { DevicePasswordRequiredError, PasswordStepUpError, UnauthorizedError } from '../utils/errors';
 import { isRecentCredentialSession } from '../utils/sessionStore';
 import { STEP_UP_REFUSED_LOCAL, chargePasswordStepUp, refundPasswordStepUp } from '../middleware/rateLimiter';
 import { describeCaughtErrorWithStack } from '../utils/loggableError';
@@ -145,4 +146,30 @@ export async function checkStepUpPasswordInHandler(req: Request, password: strin
 export async function signedInRecently(userId: string, sid: string | undefined): Promise<boolean> {
   if (sid === undefined) return false;
   return isRecentCredentialSession(prisma, sid, userId, DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS);
+}
+
+/**
+ * The proof of a device change, asserted again INSIDE its transaction once
+ * the account row is locked, on each attempt: the proof read before the
+ * transaction is only the early answer. A password proved the account as the
+ * caller's token was admitted: a password change, a reset or a ban since then
+ * moved the account's token version, and the request is then the one of a
+ * session that has ended (401 'Session invalidated', what the next request of
+ * that session is answered). A recent sign-in is read again on the
+ * transaction's client (the statement holds the token version too): no
+ * longer true, the request is refused as one without proof.
+ */
+export async function assertDeviceChangeProofHolds(
+  tx: Prisma.TransactionClient,
+  proof: { userId: string; sid: string | undefined; admittedVersion: number; byPassword: boolean },
+): Promise<void> {
+  if (proof.byPassword) {
+    const account = await tx.user.findUnique({ where: { id: proof.userId }, select: { tokenVersion: true } });
+    if (!account) throw new UnauthorizedError('User not found');
+    if (account.tokenVersion !== proof.admittedVersion) throw new UnauthorizedError('Session invalidated');
+    return;
+  }
+  const recent = proof.sid !== undefined
+    && await isRecentCredentialSession(tx, proof.sid, proof.userId, DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS);
+  if (!recent) throw new DevicePasswordRequiredError();
 }

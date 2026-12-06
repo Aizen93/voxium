@@ -10419,7 +10419,13 @@ describe('E2EService — the account password typed for a start', () => {
         calls.push({ verb: name, url, args: args.slice(1) });
         if (name === 'put' && url === '/e2e/devices' && refuse) {
           refuse = false;
-          throw new Error('400: Password is incorrect');
+          // as the HTTP client hands a refusal over: the error holds the
+          // request it answers, body included
+          throw Object.assign(new Error('400: Password is incorrect'), {
+            isAxiosError: true,
+            config: { data: JSON.stringify(args[1]) },
+            response: { status: 400, data: { success: false, error: 'Password is incorrect' } },
+          });
         }
         return (base[name] as (...callArgs: unknown[]) => Promise<unknown>)(...args);
       };

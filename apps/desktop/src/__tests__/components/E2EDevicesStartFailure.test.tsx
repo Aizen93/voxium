@@ -170,7 +170,7 @@ describe('the devices panel before encryption is ready', () => {
     render();
     await click(retryButton());
     expect(initialize).toHaveBeenCalledTimes(1);
-    expect(initialize).toHaveBeenCalledWith(USER_ID);
+    expect(initialize).toHaveBeenCalledWith(USER_ID, { fromPanel: true });
   });
 
   it('says encryption is setting up, not the old failure, while a retry runs, and keeps the button', async () => {

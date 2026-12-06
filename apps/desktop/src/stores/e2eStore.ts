@@ -273,7 +273,8 @@ interface E2EState {
    * account password for this start, reaches that start's one registration
    * request and nothing else.
    */
-  initialize: (userId: string, opts?: { password?: string }) => Promise<void>;
+  /** `password`: the account password, for this one start. `fromPanel`: asked from the settings panel, which shows a refusal itself. */
+  initialize: (userId: string, opts?: { password?: string; fromPanel?: boolean }) => Promise<void>;
   flagIdentityChanged: (peerUserId: string) => void;
   acceptNewIdentity: (userId: string, peerUserId: string) => Promise<void>;
   refreshDeviceList: (userId: string, peerUserId: string) => Promise<void>;
@@ -319,7 +320,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   keyBackupAttempt: null,
   keyBackupJudged: false,
 
-  initialize: async (userId: string, opts: { password?: string } = {}) => {
+  initialize: async (userId: string, opts: { password?: string; fromPanel?: boolean } = {}) => {
     if (get().ready || get().initializing) return;
     // Only the one start this call makes carries the password: it is passed as
     // an argument, never kept in the store, and a later start sends none.
@@ -441,7 +442,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
         // wrong password, a 429, no answer) keeps asking for it
         startNeedsPassword: passwordRequired || (withPassword && get().startNeedsPassword),
       });
-      if (passwordRequired) tellDevicePasswordRequired(userId);
+      if (passwordRequired) tellDevicePasswordRequired(userId, opts.fromPanel ? 'panel' : 'elsewhere');
     }
   },
 
