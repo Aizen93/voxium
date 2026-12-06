@@ -11,9 +11,9 @@ import type { ReactionGroup } from '@voxium/shared';
 
 /**
  * How long a toggle that has no answer yet holds its emoji back on this
- * message. Past it the chip takes a click again: a request that never
- * answers must not leave a reaction unusable for as long as its row stays
- * mounted.
+ * message. Past it the chip takes a click again: a request with no answer
+ * yet (the API client ends one only after minutes, services/apiTimeouts.ts)
+ * must not leave a reaction unusable for that long.
  */
 export const REACTION_TOGGLE_HOLD_MS = 10_000;
 

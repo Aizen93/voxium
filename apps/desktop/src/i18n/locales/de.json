@@ -24,6 +24,7 @@
     "settings": "Einstellungen",
     "logout": "Abmelden",
     "somethingWentWrong": "Etwas ist schiefgelaufen. Bitte versuche es erneut.",
+    "requestTimedOut": "Der Server hat nicht rechtzeitig geantwortet. Prüfe deine Verbindung und versuche es erneut.",
     "changePassword": "Passwort ändern",
     "reset": "Zurücksetzen",
     "saving": "Wird gespeichert...",

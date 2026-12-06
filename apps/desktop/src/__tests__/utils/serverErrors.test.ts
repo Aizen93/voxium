@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import type { TFunction } from 'i18next';
 import { LIMITS } from '@voxium/shared';
-import { translateServerError, getTranslatedError, DISCOVERY_ERROR_KEYS, WEBHOOK_ERROR_KEYS } from '../../utils/serverErrors';
+import { translateServerError, getTranslatedError, getTranslatedActionError, DISCOVERY_ERROR_KEYS, WEBHOOK_ERROR_KEYS } from '../../utils/serverErrors';
 
 /**
  * The shared validators build their messages from LIMITS; the client maps
@@ -101,6 +101,45 @@ describe('translateServerError — incoming webhooks', () => {
     // anchored: a lookalike is not rewritten
     expect(translateServerError('Server can have at most 3 webhooks!', t)).toBe('Server can have at most 3 webhooks!');
     expect(translateServerError('Server can have at most many webhooks', t)).toBe('Server can have at most many webhooks');
+  });
+});
+
+describe('getTranslatedError — a request that got no answer within its bound', () => {
+  const timedOut = () => Object.assign(new Error('timeout of 60000ms exceeded'), { isAxiosError: true, code: 'ETIMEDOUT' });
+
+  it("says so with its own sentence, whatever the action's own failure key is", () => {
+    expect(getTranslatedError(timedOut(), t)).toBe('common.requestTimedOut|{}');
+    expect(getTranslatedError(timedOut(), t, 'webhooks.create.failed')).toBe('common.requestTimedOut|{}');
+    expect(getTranslatedActionError(timedOut(), t, 'chat.sendFailed')).toBe('common.requestTimedOut|{}');
+  });
+
+  it("keeps the action's own key for a request the browser ended by itself and for a network error", () => {
+    const aborted = Object.assign(new Error('Request aborted'), { isAxiosError: true, code: 'ECONNABORTED' });
+    const offline = Object.assign(new Error('Network Error'), { isAxiosError: true, code: 'ERR_NETWORK' });
+    expect(getTranslatedError(aborted, t, 'webhooks.create.failed')).toBe('webhooks.create.failed|{}');
+    expect(getTranslatedError(offline, t, 'webhooks.create.failed')).toBe('webhooks.create.failed|{}');
+  });
+
+  it("an answer that arrived is still read as the server's sentence, a 504 included", () => {
+    const answered = Object.assign(new Error('Request failed with status code 504'), {
+      isAxiosError: true,
+      code: 'ETIMEDOUT',
+      response: { status: 504, data: { success: false, error: 'Too many requests. Please try again later.' } },
+    });
+    expect(getTranslatedError(answered, t, 'x.fallback')).toMatch(/^serverErrors\.tooManyRequests\|/);
+  });
+
+  it('is translated in all 11 locales, with no placeholder', () => {
+    const dir = join(__dirname, '..', '..', 'i18n', 'locales');
+    const langs = readdirSync(dir).filter((f) => f.endsWith('.json'));
+    expect(langs).toHaveLength(11);
+    const english = JSON.parse(readFileSync(join(dir, 'en.json'), 'utf8')).common.requestTimedOut as string;
+    for (const file of langs) {
+      const text = JSON.parse(readFileSync(join(dir, file), 'utf8')).common?.requestTimedOut;
+      expect(typeof text === 'string' && text.length > 0, file).toBe(true);
+      expect(text, file).not.toMatch(/\{\{/);
+      if (file !== 'en.json') expect(text, file).not.toBe(english);
+    }
   });
 });
 

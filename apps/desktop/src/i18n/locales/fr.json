@@ -24,6 +24,7 @@
     "settings": "Paramètres",
     "logout": "Se déconnecter",
     "somethingWentWrong": "Une erreur est survenue. Veuillez réessayer.",
+    "requestTimedOut": "Le serveur n’a pas répondu à temps. Vérifiez votre connexion et réessayez.",
     "changePassword": "Changer le mot de passe",
     "reset": "Réinitialiser",
     "saving": "Enregistrement…",

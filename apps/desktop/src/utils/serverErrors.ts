@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 import { DMConversationReadOnlyError } from './dmParticipant';
+import { isRequestTimeout } from '../services/apiTimeouts';
 import axios from 'axios';
 import {
   LIMITS, USERNAME_TAKEN_MESSAGE, SIGNUP_CODE_INVALID_MESSAGE, SIGNUP_EMAIL_REGISTERED_MESSAGE, VOICE_SPEAK_REFUSED_MESSAGE, CONVERSATION_READ_ONLY_MESSAGE,
@@ -587,6 +588,10 @@ export function getTranslatedError(
   t: TFunction,
   fallbackKey = 'common.somethingWentWrong',
 ): string {
+  // No answer within the request's bound (services/apiTimeouts.ts): said as
+  // what it is, whatever the action was. Whether the request reached the
+  // server is not known, and the sentence says only that no answer came.
+  if (isRequestTimeout(err)) return t('common.requestTimedOut');
   if (axios.isAxiosError(err)) {
     return translateServerError(err.response?.data?.error, t, fallbackKey);
   }

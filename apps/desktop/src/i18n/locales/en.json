@@ -23,6 +23,7 @@
     "settings": "Settings",
     "logout": "Log out",
     "somethingWentWrong": "Something went wrong. Please try again.",
+    "requestTimedOut": "The server did not answer in time. Check your connection and try again.",
     "changePassword": "Change Password",
     "reset": "Reset",
     "saving": "Saving...",

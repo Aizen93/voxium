@@ -197,6 +197,9 @@ describe('a force:logout during an account deletion of this client', () => {
 
     const deletion = useAuthStore.getState().deleteAccount('password123');
     expect(accountDeletionInFlight()).toBe(true);
+    // the request waits for its answer under the deletion's own bound (the
+    // clean-up below runs only on that answer), not under a write's default
+    expect(api.delete).toHaveBeenCalledWith('/auth/account', { data: { password: 'password123' }, timeout: 600_000 });
     // the server's first one, before its transaction
     forceLogout({ reason: 'Your account has been deleted' });
     await settle();
@@ -434,5 +437,13 @@ describe('a lost session during an account deletion of this client', () => {
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(events.at(-1)).toBe('navigated to /login');
     expect(events.indexOf('vault key removed')).toBeLessThan(events.indexOf('navigated to /login'));
+  });
+});
+
+describe('asking for the verification mail again', () => {
+  it("waits under the long bound: the route answers once the mail is handed over, and a second request would replace the first mail's link", async () => {
+    api.post.mockResolvedValueOnce({ data: { success: true } });
+    await useAuthStore.getState().resendVerification();
+    expect(api.post).toHaveBeenCalledWith('/auth/resend-verification', undefined, { timeout: 600_000 });
   });
 });

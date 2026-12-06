@@ -3,6 +3,7 @@ import { connectSocket } from './socket';
 import { getAccessToken, getRefreshToken, isTokenOfAnotherAccount, reloadAfterSessionChange } from './tokenStorage';
 import { userIdOf } from './tokenClaims';
 import { API_BASE, isAccessTokenFresh, shouldRenewBeforeSending, refreshAccessToken, currentSessionEpoch, SessionLostError } from './session';
+import { API_WRITE_TIMEOUT_MS, defaultTimeoutFor } from './apiTimeouts';
 
 // The REST base; defined with the session module (which cannot import this
 // file) and re-exported for the callers that always took it from here
@@ -46,6 +47,17 @@ export const api = axios.create({
   // triggers strict CORS (origin must be exact, not "*") which breaks on
   // Linux webkit2gtk where the Tauri custom protocol origin may not be echoed
   // correctly by the server.
+  //
+  // Every request but an attachment download has a bound
+  // (services/apiTimeouts.ts holds the figures and their reasons). The default
+  // here is the longer one, so a request that reached the transport without
+  // passing the interceptor below would still end; the interceptor gives a
+  // read its shorter bound.
+  timeout: API_WRITE_TIMEOUT_MS,
+  // A timeout is reported with a code of its own (ETIMEDOUT), apart from a
+  // request the browser ended by itself. axios merges this option field by
+  // field, so its other defaults stand.
+  transitional: { clarifyTimeoutError: true },
 });
 
 // Attach the auth token to every request. A token known to be expired (the
@@ -53,6 +65,13 @@ export const api = axios.create({
 // the request then succeeds on its first trip instead of a 401 and a retry,
 // and the renewal failing leaves the request to the 401 path below.
 api.interceptors.request.use(async (config) => {
+  // A request that names no bound of its own carries the client's default
+  // here: a read takes the shorter one. A caller's own value stands, 0 (no
+  // bound: a download) included; a read that names exactly the default is
+  // read as naming none. The time counts from the moment the request is
+  // sent, so a renewal awaited below is not part of it, and a request sent
+  // again after a 401 keeps the bound it had.
+  if (config.timeout === API_WRITE_TIMEOUT_MS) config.timeout = defaultTimeoutFor(config.method);
   let token = getAccessToken();
   if (token && !(config as SessionRequestConfig)._noRenewal && shouldRenewBeforeSending(token)) {
     try {
