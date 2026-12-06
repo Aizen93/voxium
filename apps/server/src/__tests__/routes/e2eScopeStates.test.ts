@@ -69,6 +69,8 @@ const limiters = vi.hoisted(() => {
   const passthrough = (_req: any, _res: any, next: any) => next();
   return {
     rateLimitE2EDevice: vi.fn(passthrough),
+    rateLimitE2EDeviceAttempt: vi.fn(passthrough),
+    rateLimitE2EDeviceRevoke: vi.fn(passthrough),
     rateLimitE2EKeys: vi.fn(passthrough),
     rateLimitE2EBundle: vi.fn(passthrough),
     rateLimitE2EStatus: vi.fn(passthrough),
@@ -78,7 +80,9 @@ const limiters = vi.hoisted(() => {
     rateLimitE2EApprove: vi.fn(passthrough),
   };
 });
-vi.mock('../../middleware/rateLimiter', () => limiters);
+// The mark is a plain string the route file imports beside the limiters; it is
+// kept out of `limiters`, which the test below walks as mocks
+vi.mock('../../middleware/rateLimiter', () => ({ ...limiters, DEVICE_LIMIT_REFUSED_LOCAL: 'deviceLimitRefused' }));
 
 import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';
