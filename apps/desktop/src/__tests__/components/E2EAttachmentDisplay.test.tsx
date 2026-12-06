@@ -109,7 +109,7 @@ describe('E2EAttachmentDisplay', () => {
     expect(h.decryptAttachment).not.toHaveBeenCalled();
     await click();
     expect(h.apiGet).toHaveBeenCalledTimes(1);
-    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${m.s3Key}`, { responseType: 'arraybuffer' });
+    expect(h.apiGet).toHaveBeenCalledWith(`/uploads/${m.s3Key}`, { responseType: 'arraybuffer', timeout: 0 });
     expect(h.decryptAttachment).toHaveBeenCalledTimes(1);
     expect(h.decryptAttachment).toHaveBeenCalledWith(expect.any(Uint8Array), 'k', 'i');
     expect(host.querySelector(tag)).not.toBeNull();

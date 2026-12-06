@@ -200,11 +200,11 @@ describe('management calls', () => {
   it('deletes without purge by default, with ?purge=1 when asked', async () => {
     mock(api.delete).mockResolvedValue({ data: { success: true, data: { deletedMessages: 0 } } });
     await deleteWebhook('srv-1', 'wh-1', false);
-    expect(api.delete).toHaveBeenLastCalledWith('/servers/srv-1/webhooks/wh-1', undefined);
+    expect(api.delete).toHaveBeenLastCalledWith('/servers/srv-1/webhooks/wh-1', { timeout: 600_000 });
 
     mock(api.delete).mockResolvedValue({ data: { success: true, data: { deletedMessages: 7 } } });
     await expect(deleteWebhook('srv-1', 'wh-1', true)).resolves.toEqual({ deletedMessages: 7 });
-    expect(api.delete).toHaveBeenLastCalledWith('/servers/srv-1/webhooks/wh-1', { params: { purge: '1' } });
+    expect(api.delete).toHaveBeenLastCalledWith('/servers/srv-1/webhooks/wh-1', { params: { purge: '1' }, timeout: 600_000 });
   });
 
   it('lets a refusal through untouched (the caller decides between OFF state and toast)', async () => {
