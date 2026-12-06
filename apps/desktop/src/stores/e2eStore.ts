@@ -11,6 +11,8 @@ import {
 } from '../services/e2e/e2eService';
 import { watchKeyArrivals } from '../services/e2e/redecryptOnKeyArrival';
 import { isE2ESessionEnded } from '../services/e2e/session';
+import { tellDevicePasswordRequired } from '../services/devicePasswordNotice';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 
 // UI-facing E2E state. The crypto itself lives in services/e2e — this store
 // only tracks readiness and per-peer identity warnings so components can
@@ -176,6 +178,14 @@ interface E2EState {
    * (shown through the translator); null for a failure with no answer.
    */
   startFailureServerMessage: string | null;
+  /**
+   * The last start was refused because the server asks the account password
+   * to set this device up (`DEVICE_PASSWORD_REQUIRED_MESSAGE`), or was a start
+   * made WITH a password while that was already so (a wrong password, a 429, a
+   * lost answer): the panel then asks for the password. Decided only when a
+   * start settles, so a start running keeps the last value.
+   */
+  startNeedsPassword: boolean;
   /** this device holds the account master key (spec §14) — it is cross-signed */
   masterReady: boolean;
   /** …and can therefore approve other devices of this account (D6) */
@@ -258,13 +268,19 @@ interface E2EState {
    */
   keyBackupJudged: boolean;
 
-  initialize: (userId: string) => Promise<void>;
+  /**
+   * Start this device's encryption. `password`, when the person typed the
+   * account password for this start, reaches that start's one registration
+   * request and nothing else.
+   */
+  initialize: (userId: string, opts?: { password?: string }) => Promise<void>;
   flagIdentityChanged: (peerUserId: string) => void;
   acceptNewIdentity: (userId: string, peerUserId: string) => Promise<void>;
   refreshDeviceList: (userId: string, peerUserId: string) => Promise<void>;
   acknowledgeDeviceList: (userId: string, peerUserId: string, seenDeviceIds?: string[]) => Promise<void>;
   loadOwnDevices: (userId: string) => Promise<void>;
-  revokeDevice: (userId: string, deviceId: string) => Promise<void>;
+  /** Revoke one of the account's other devices; the server asks the account password. */
+  revokeDevice: (userId: string, deviceId: string, password: string) => Promise<void>;
   approveDevice: (userId: string, deviceId: string, linkingCode?: string) => Promise<void>;
   linkDevice: (userId: string, code: string) => Promise<E2ELinkableDevice>;
   approveLinkedDevice: (userId: string, deviceId: string, linkingCode?: string) => Promise<void>;
@@ -285,6 +301,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   error: null,
   startFailed: false,
   startFailureServerMessage: null,
+  startNeedsPassword: false,
   masterReady: false,
   canApprove: false,
   identityWarnings: {},
@@ -302,8 +319,11 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   keyBackupAttempt: null,
   keyBackupJudged: false,
 
-  initialize: async (userId: string) => {
+  initialize: async (userId: string, opts: { password?: string } = {}) => {
     if (get().ready || get().initializing) return;
+    // Only the one start this call makes carries the password: it is passed as
+    // an argument, never kept in the store, and a later start sends none.
+    const withPassword = opts.password !== undefined;
     set({ initializing: true, error: null, startFailed: false, startFailureServerMessage: null });
     // A logout while this runs ends the session that asked for it: from then on
     // the store belongs to the next one, and nothing below may write to it.
@@ -349,11 +369,12 @@ export const useE2EStore = create<E2EState>((set, get) => ({
       // kept from an earlier start included) can open rows already on screen.
       // A retry after a failed start keeps the same watch (watchKeyArrivals).
       stopKeyArrivalWatch = watchKeyArrivals(userId, service);
-      await service.initialize();
+      await (withPassword ? service.initialize({ password: opts.password }) : service.initialize());
       if (!current()) return;
       set({
         ready: true,
         initializing: false,
+        startNeedsPassword: false,
         masterReady: service.hasMasterSecret(),
         canApprove: service.canApproveDevices(),
         masterKeyConflict: service.hasMasterKeyConflict(),
@@ -400,7 +421,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
         // screen says so instead of the app, and a reload starts again here
         console.warn('e2e: initialization ended: this tab does not own the vault:', message);
         unsubscribeDeviceList();
-        set({ ready: false, initializing: false });
+        set({ ready: false, initializing: false, startNeedsPassword: false });
         return;
       }
       console.warn('e2e: initialization failed:', message);
@@ -408,13 +429,19 @@ export const useE2EStore = create<E2EState>((set, get) => ({
       // subscribes again. The key-arrival watch stays: the service stays
       // active, and a session its decrypts store meanwhile is announced once.
       unsubscribeDeviceList();
+      const sentence = serverSentenceOf(err);
+      const passwordRequired = sentence === DEVICE_PASSWORD_REQUIRED_MESSAGE;
       set({
         ready: false,
         initializing: false,
         error: message,
         startFailed: true,
-        startFailureServerMessage: serverSentenceOf(err),
+        startFailureServerMessage: sentence,
+        // A start made with the password that failed for another reason (a
+        // wrong password, a 429, no answer) keeps asking for it
+        startNeedsPassword: passwordRequired || (withPassword && get().startNeedsPassword),
       });
+      if (passwordRequired) tellDevicePasswordRequired(userId);
     }
   },
 
@@ -528,10 +555,10 @@ export const useE2EStore = create<E2EState>((set, get) => ({
     }
   },
 
-  revokeDevice: async (userId: string, deviceId: string) => {
+  revokeDevice: async (userId: string, deviceId: string, password: string) => {
     const live = sessionCheck();
     const service = getE2EService(userId);
-    await service.revokeDevice(deviceId);
+    await service.revokeDevice(deviceId, password);
     if (!live()) return;
     await get().loadOwnDevices(userId);
     if (!live()) return;

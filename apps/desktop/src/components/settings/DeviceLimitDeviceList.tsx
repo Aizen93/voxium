@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { flushSync } from 'react-dom';
 import axios from 'axios';
 import { Trash2 } from 'lucide-react';
-import { E2E_DEVICE_ID_RE } from '@voxium/shared';
+import { E2E_DEVICE_ID_RE, type E2EDeviceRevokeRequest } from '@voxium/shared';
 import { api } from '../../services/api';
+import { DeviceRevokeConfirm } from './DeviceRevokeConfirm';
 import { useAuthStore } from '../../stores/authStore';
 import { shortDeviceId } from '../../utils/deviceId';
 import { formatDate } from '../../utils/formatDate';
@@ -13,9 +14,10 @@ import { getTranslatedActionError } from '../../utils/serverErrors';
 /**
  * The way out of the device limit for a device that has no encryption keys yet.
  *
- * The server lets any signed-in session of the account list and revoke the
- * account's devices (`GET /e2e/devices/me`, `DELETE /e2e/devices/me/:deviceId`),
- * so a person whose other devices are lost can still make room from here. What
+ * The server lets any signed-in session of the account list the account's
+ * devices (`GET /e2e/devices/me`) and revoke one with the account password
+ * (`DELETE /e2e/devices/me/:deviceId`, typed in the confirmation), so a person
+ * whose other devices are lost can still make room from here. What
  * is listed is the SERVER's word: this device has no keys to check any row
  * with, so a row carries its short id and the date the server registered it,
  * and no mark of trust.
@@ -24,6 +26,8 @@ import { getTranslatedActionError } from '../../utils/serverErrors';
  * is the one entry into that state: one request then, one more after a revoke
  * and one for each click on "Load again", never a poll and never a retry by
  * itself. Nothing starts the encryption again; "Try again" stays the only way.
+ * A failed revoke keeps the confirmation open with its sentence; the list's
+ * own status line says only that a device was removed.
  */
 
 interface ListedDevice {
@@ -73,12 +77,10 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
   // The "could not be loaded" block stays mounted while a reload started from
   // it runs, so its button keeps focus and is only aria-disabled.
   const [failedBlock, setFailedBlock] = useState(false);
-  const confirmTextId = useId();
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const busyRef = useRef(false);
-  const confirmRef = useRef<HTMLDivElement>(null);
   const revokeButtons = useRef(new Map<string, HTMLButtonElement>());
   const reloadRef = useRef<HTMLButtonElement>(null);
 
@@ -127,26 +129,29 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
     };
   }, [load]);
 
-  // Opening the confirmation moves focus into it.
-  useEffect(() => {
-    if (confirmingId) confirmRef.current?.focus();
-  }, [confirmingId]);
-
   const cancelConfirm = (deviceId: string) => {
     flushSync(() => setConfirmingId(null));
     revokeButtons.current.get(deviceId)?.focus();
   };
 
-  const confirmRevoke = async (deviceId: string) => {
+  /**
+   * One revoke with the password typed in the confirmation. Answers null when
+   * the device is gone (the confirmation then closes), or the sentence the
+   * confirmation shows while it stays open (a wrong password, a 429, any other
+   * refusal). The password goes into this one request body and nowhere else.
+   */
+  const confirmRevoke = async (deviceId: string, password: string): Promise<string | null> => {
     const userId = useAuthStore.getState().user?.id;
-    if (!userId || busyRef.current) return;
+    if (!userId || busyRef.current) return null;
     busyRef.current = true;
     setBusyId(deviceId);
     setMessage(null);
     const stillHere = () => mountedRef.current && useAuthStore.getState().user?.id === userId;
     let removed = false;
+    let failure: string | null = null;
     try {
-      await api.delete(`/e2e/devices/me/${encodeURIComponent(deviceId)}`);
+      const body: E2EDeviceRevokeRequest = { password };
+      await api.delete(`/e2e/devices/me/${encodeURIComponent(deviceId)}`, { data: body });
       removed = true;
     } catch (err) {
       // A device that is already gone is what the person wanted, but only the
@@ -155,7 +160,7 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
         removed = true;
       } else {
         console.warn('e2e: removing a device failed:', err instanceof Error ? err.message : String(err));
-        if (stillHere()) setMessage(getTranslatedActionError(err, t, 'e2e.revokeFailed'));
+        failure = getTranslatedActionError(err, t, 'e2e.revokeFailed');
       }
     } finally {
       busyRef.current = false;
@@ -172,7 +177,9 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
       // The row is about to go: focus waits at the section's heading.
       headingRef.current?.focus();
       await load();
+      return null;
     }
+    return failure;
   };
 
   const reloading = loadState === 'loading';
@@ -217,7 +224,6 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
         <ul className="mt-1 space-y-2">
           {devices.map((device) => {
             const confirming = confirmingId === device.deviceId;
-            const busy = busyId === device.deviceId;
             return (
               <li
                 key={device.deviceId}
@@ -254,34 +260,11 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
                   )}
                 </div>
                 {confirming && (
-                  <div
-                    ref={confirmRef}
-                    tabIndex={-1}
-                    role="group"
-                    aria-label={t('e2e.revokeDevice')}
-                    aria-describedby={confirmTextId}
-                    className="mt-2 rounded-md bg-vox-accent-danger/10 p-2 text-xs text-vox-accent-danger"
-                  >
-                    <p id={confirmTextId} className="mb-2">{t('e2e.revokeConfirm')}</p>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => cancelConfirm(device.deviceId)}
-                        className="rounded px-2 py-1 text-vox-text-secondary hover:bg-vox-bg-hover"
-                      >
-                        {t('common.cancel')}
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="e2e-device-limit-confirm"
-                        aria-disabled={anyBusy ? true : undefined}
-                        onClick={() => void confirmRevoke(device.deviceId)}
-                        className="rounded bg-vox-accent-danger px-2 py-1 font-medium text-white hover:opacity-90 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
-                      >
-                        {busy ? t('common.loading') : t('common.confirm')}
-                      </button>
-                    </div>
-                  </div>
+                  <DeviceRevokeConfirm
+                    confirmTestId="e2e-device-limit-confirm"
+                    onCancel={() => cancelConfirm(device.deviceId)}
+                    onConfirm={(password) => confirmRevoke(device.deviceId, password)}
+                  />
                 )}
               </li>
             );

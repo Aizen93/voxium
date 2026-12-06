@@ -100,6 +100,25 @@ async function click(el: Element | null) {
 const limitState = () => setStore({ startFailed: true, startFailureServerMessage: LIMIT });
 const getCalls = () => h.get.mock.calls.filter((c) => c[0] === '/e2e/devices/me');
 
+// The revoke confirmation asks for the account password (the route refuses a
+// revoke without it)
+const PASSWORD = 'the account password';
+const passwordField = () => q('[data-testid="e2e-revoke-password"]') as HTMLInputElement | null;
+// trimmed: the translator mock leaves a space where it dropped `defaultValue`
+const confirmError = () => (q('[data-testid="e2e-revoke-error"]')?.textContent ?? '').trim();
+function typePassword(value = PASSWORD) {
+  const input = passwordField();
+  expect(input, 'the confirmation has no password field').not.toBeNull();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+async function confirmWithPassword(value = PASSWORD) {
+  typePassword(value);
+  await click(confirmButton());
+}
+
 beforeEach(() => {
   initialize = vi.fn<(userId: string) => Promise<void>>(async () => {});
   h.get.mockReset();
@@ -371,24 +390,54 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    expect(document.activeElement).toBe(confirmBox());
+    // opening it puts focus in the one field it needs
+    expect(document.activeElement).toBe(passwordField());
+    expect(confirmBox()?.contains(passwordField())).toBe(true);
+    typePassword();
     await click(cancelButton());
     expect(confirmBox()).toBeNull();
     expect(h.del).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(revokeOf(rows()[1]));
   });
 
-  it('confirming sends ONE delete to the encoded id, and two fast confirms still send one', async () => {
+  it('the password field is a current-password field, and it is empty again when the confirmation is opened again', async () => {
+    limitState();
+    await renderAndSettle();
+    await click(revokeOf(rows()[1]));
+    expect(passwordField()?.type).toBe('password');
+    expect(passwordField()?.getAttribute('autocomplete')).toBe('current-password');
+    typePassword();
+    expect(passwordField()?.value).toBe(PASSWORD);
+    await click(cancelButton());
+    await click(revokeOf(rows()[1]));
+    expect(passwordField()?.value).toBe('');
+    expect(text()).not.toContain(PASSWORD);
+  });
+
+  it('an empty password sends nothing', async () => {
+    limitState();
+    await renderAndSettle();
+    await click(revokeOf(rows()[1]));
+    expect(confirmButton()?.getAttribute('aria-disabled')).toBe('true');
+    await click(confirmButton());
+    expect(h.del).not.toHaveBeenCalled();
+    expect(confirmBox()).not.toBeNull();
+  });
+
+  it('confirming sends ONE delete to the encoded id with the password in its body, and two fast confirms still send one', async () => {
     let finish!: (v: unknown) => void;
     h.del.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
     const button = confirmButton()!;
+    typePassword();
     await click(button);
     await click(button);
     expect(h.del).toHaveBeenCalledTimes(1);
-    expect(h.del).toHaveBeenCalledWith(`/e2e/devices/me/${encodeURIComponent(ID_B)}`);
+    expect(h.del).toHaveBeenCalledWith(`/e2e/devices/me/${encodeURIComponent(ID_B)}`, { data: { password: PASSWORD } });
+    // the field is emptied as the request goes
+    expect(passwordField()?.value).toBe('');
     expect(confirmButton()).toBe(button);
     expect(button.getAttribute('aria-disabled')).toBe('true');
     expect(button.disabled).toBe(false);
@@ -405,7 +454,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
 
     expect(getCalls()).toHaveLength(2);
@@ -424,7 +473,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
     expect(message()).toBe('e2e.deviceLimitRemoved');
     expect(getCalls()).toHaveLength(2);
@@ -436,10 +485,11 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
-    expect(message()).not.toBe('e2e.deviceLimitRemoved');
-    expect(message()).not.toBe('');
+    expect(message()).toBe('');
+    expect(confirmError()).not.toBe('');
+    expect(confirmError()).not.toBe('e2e.deviceLimitRemoved');
     expect(rows()).toHaveLength(2);
     expect(confirmBox()).not.toBeNull();
     expect(getCalls()).toHaveLength(1);
@@ -453,7 +503,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
     expect(rows().map((r) => r.dataset.deviceId)).toEqual([ID_A]);
     expect(message()).toBe('e2e.deviceLimitRemoved');
@@ -468,7 +518,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[1]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
     expect(message()).toBe('e2e.deviceLimitRemoved');
     expect(text()).toContain('e2e.deviceLimitListFailed');
@@ -483,7 +533,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     const other = revokeOf(rows()[1])!;
     expect(other.getAttribute('aria-disabled')).toBe('true');
     await click(other);
@@ -510,13 +560,13 @@ describe('removing a device', () => {
     await renderAndSettle();
 
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
     expect(reloads).toHaveLength(1);
     expect(rows().map((r) => r.dataset.deviceId)).toEqual([ID_B, ID_C]);
 
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
     expect(reloads).toHaveLength(2);
     expect(h.del).toHaveBeenCalledTimes(2);
@@ -537,7 +587,7 @@ describe('removing a device', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     act(() => {
       useAuthStore.setState({ user: { id: 'someone-else' } as User });
     });
@@ -549,6 +599,8 @@ describe('removing a device', () => {
     expect(getCalls()).toHaveLength(1);
     expect(rows()).toHaveLength(2);
     expect(revokeOf(rows()[1])?.getAttribute('aria-disabled')).toBeNull();
+    // not busy any more: a password typed again makes it usable
+    typePassword();
     expect(confirmButton()?.getAttribute('aria-disabled')).toBeNull();
   });
 
@@ -560,19 +612,60 @@ describe('removing a device', () => {
     expect(document.getElementById(id)?.textContent).toBe('e2e.revokeConfirm');
   });
 
-  it('shows the server’s reason on another failure, keeps the row and the confirmation, and loads nothing again', async () => {
+  it('shows the server’s reason for a 429 in the confirmation, keeps the row and the confirmation, and loads nothing again', async () => {
     h.del.mockRejectedValueOnce(httpError(429, 'Too many requests. Please try again later.'));
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     await settle();
-    expect(message().trim()).toBe('serverErrors.tooManyRequests');
+    expect(confirmError()).toBe('serverErrors.tooManyRequests');
+    expect(q('[data-testid="e2e-revoke-error"]')?.getAttribute('role')).toBe('alert');
+    // said once, in the confirmation, not again in the list's status line
+    expect(message()).toBe('');
     expect(rows()).toHaveLength(2);
     expect(confirmBox()).not.toBeNull();
     expect(getCalls()).toHaveLength(1);
-    expect(confirmButton()?.getAttribute('aria-disabled')).toBeNull();
     expect(initialize).not.toHaveBeenCalled();
+    // the field is empty and has focus; a password typed again sends again
+    expect(passwordField()?.value).toBe('');
+    expect(document.activeElement).toBe(passwordField());
+    expect(confirmButton()?.getAttribute('aria-disabled')).toBe('true');
+    await confirmWithPassword('second try');
+    expect(h.del).toHaveBeenCalledTimes(2);
+    expect(h.del).toHaveBeenLastCalledWith(`/e2e/devices/me/${encodeURIComponent(ID_A)}`, { data: { password: 'second try' } });
+  });
+
+  it('a wrong password keeps the confirmation open with the server’s sentence translated, and removes nothing', async () => {
+    h.del.mockRejectedValueOnce(httpError(400, 'Password is incorrect'));
+    limitState();
+    await renderAndSettle();
+    await click(revokeOf(rows()[0]));
+    await confirmWithPassword('wrong');
+    await settle();
+    expect(confirmError()).toBe('serverErrors.passwordIncorrect');
+    expect(passwordField()?.getAttribute('aria-invalid')).toBe('true');
+    expect(rows()).toHaveLength(2);
+    expect(confirmBox()).not.toBeNull();
+    expect(message()).toBe('');
+    expect(getCalls()).toHaveLength(1);
+    expect(text()).not.toContain('wrong');
+  });
+
+  it('never writes the password to the console', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    h.del.mockRejectedValueOnce(httpError(400, 'Password is incorrect'));
+    limitState();
+    await renderAndSettle();
+    await click(revokeOf(rows()[0]));
+    await confirmWithPassword('do-not-log-me');
+    await settle();
+    const logged = JSON.stringify([...warn.mock.calls, ...error.mock.calls]);
+    expect(warn).toHaveBeenCalled();
+    expect(logged).not.toContain('do-not-log-me');
+    warn.mockRestore();
+    error.mockRestore();
   });
 });
 
@@ -635,7 +728,7 @@ describe('an answer that comes too late', () => {
     limitState();
     await renderAndSettle();
     await click(revokeOf(rows()[0]));
-    await click(confirmButton());
+    await confirmWithPassword();
     act(() => {
       useAuthStore.setState({ user: { id: 'someone-else' } as User });
     });
