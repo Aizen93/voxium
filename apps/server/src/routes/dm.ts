@@ -725,7 +725,13 @@ dmRouter.delete('/:conversationId/messages/:messageId', rateLimitInteract, async
 dmRouter.put('/:conversationId/messages/:messageId/reactions/:emoji', rateLimitInteract, async (req: Request<{ conversationId: string; messageId: string; emoji: string }>, res: Response, next: NextFunction) => {
   try {
     const { conversationId, messageId } = req.params;
-    const emoji = decodeURIComponent(req.params.emoji);
+    // Express decoded the parameter once; a stray % left over makes this second decode throw: an invalid emoji, not a 500
+    let emoji: string;
+    try {
+      emoji = decodeURIComponent(req.params.emoji);
+    } catch {
+      throw new BadRequestError('Invalid emoji');
+    }
     const userId = req.user!.userId;
 
     const emojiErr = validateEmoji(emoji);

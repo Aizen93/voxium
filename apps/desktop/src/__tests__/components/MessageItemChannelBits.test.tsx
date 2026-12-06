@@ -69,9 +69,10 @@ import { MessageItem } from '../../components/chat/MessageItem';
 
 /**
  * Reply and reactions follow the viewer's bits in the CHANNEL (the server
- * judges SEND_MESSAGES for a reply and ADD_REACTIONS for a reaction toggle,
- * adding AND removing). The props are false only when the bits are known and
- * lack the bit; every other caller keeps the old behaviour by default.
+ * judges SEND_MESSAGES for a reply and ADD_REACTIONS to add a reaction;
+ * taking one's own reaction back needs only VIEW_CHANNEL). The props are false
+ * only when the bits are known and lack the bit; every other caller keeps the
+ * old behaviour by default.
  */
 
 const CONV = 'c-1';
@@ -159,12 +160,32 @@ describe('MessageItem: reactions follow canReact', () => {
     expect(q('[data-testid="emoji-picker"]')).toBeNull();
   });
 
-  it('existing chips stay shown but inert without the bit: the server refuses a removal too', () => {
+  it('without the bit the chip of one\'s own reaction stays active: taking it back needs no permission', () => {
     item({ canReact: false });
+    expect(button('messageItem.addReaction')).toBeNull();
+    expect(chip().disabled).toBe(false);
+    act(() => chip().click());
+    expect(chat.toggleReaction).toHaveBeenCalledTimes(1);
+    expect(chat.toggleReaction).toHaveBeenCalledWith('ch-plain', 'm-1', '👍');
+  });
+
+  it('without the bit another person\'s chip is shown but inert: a click would add', () => {
+    item({ canReact: false, message: msg({ reactions: [{ emoji: '👍', count: 1, userIds: ['u-x'] }] }) });
     expect(chip()).toBeTruthy();
     expect(chip().disabled).toBe(true);
     act(() => chip().click());
     expect(chat.toggleReaction).not.toHaveBeenCalled();
+  });
+
+  it('without the bit, in one row: the toolbar react control is absent, own chip active, other chip inert', () => {
+    item({ canReact: false, message: msg({ reactions: [
+      { emoji: '👍', count: 1, userIds: ['me'] },
+      { emoji: '🎉', count: 2, userIds: ['u-x', 'u-y'] },
+    ] }) });
+    expect(toolbarReact()).toBeNull();
+    const other = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('🎉')) as HTMLButtonElement;
+    expect(chip().disabled).toBe(false);
+    expect(other.disabled).toBe(true);
   });
 
   it('with the bit a chip click toggles the reaction (adds, or takes one\'s own back)', () => {

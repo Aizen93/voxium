@@ -617,6 +617,16 @@ describe('DM routes — PUT /:conversationId/messages/:messageId/reactions/:emoj
     expect(mockEmit).toHaveBeenCalledWith('dm:message:reaction_update', expect.objectContaining({ action: 'add' }));
   });
 
+  it('a malformed emoji parameter (a path ending in %25) answers 400, nothing looked up', async () => {
+    const app = createApp();
+    const res = await request(app).put('/api/v1/dm/conv-1/messages/msg-1/reactions/%25');
+
+    expect(res.status).toBe(400);
+    expect(prisma.message.findUnique).not.toHaveBeenCalled();
+    expect(prisma.messageReaction.createMany).not.toHaveBeenCalled();
+    expect(mockEmit).not.toHaveBeenCalled();
+  });
+
   it('race idempotency: responds 200 with action "add" when the concurrent duplicate already holds the row (the insert skips it)', async () => {
     vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
     vi.mocked(prisma.message.findUnique).mockResolvedValueOnce({ id: 'msg-1', conversationId: 'conv-1' } as any);

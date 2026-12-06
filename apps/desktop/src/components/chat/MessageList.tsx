@@ -45,8 +45,9 @@ export function MessageList() {
   // offers a power, so it waits for the answer. A secure channel is never
   // asked (null): its rule is below.
   const channelPerms = useChannelPermissions(activeServerId, activeChannelId, user?.id);
-  // Reply (the server judges SEND_MESSAGES) and reactions (ADD_REACTIONS, for
-  // adding and for removing) only PREVENT a refusal: usable while the bits are
+  // Reply (the server judges SEND_MESSAGES) and adding a reaction
+  // (ADD_REACTIONS; taking one's own back needs only VIEW_CHANNEL) only
+  // PREVENT a refusal: usable while the bits are
   // unknown (null: not loaded, a failed fetch, a secure channel), absent only
   // when they are known and lack the bit.
   const canReply = channelPerms === null || hasPermission(channelPerms, Permissions.SEND_MESSAGES);

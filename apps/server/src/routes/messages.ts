@@ -2,7 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from 'express'
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import { rateLimitMessageSend, rateLimitInteract } from '../middleware/rateLimiter';
 import { prisma } from '../utils/prisma';
-import { BadRequestError, ForbiddenError, NotFoundError, parseDateParam, prismaErrorCode } from '../utils/errors';
+import { BadRequestError, ForbiddenError, NotFoundError, parseDateParam, prismaErrorCode, violatesForeignKey } from '../utils/errors';
 import { validateMessageContent, validateEmoji, LIMITS, ALLOWED_ATTACHMENT_TYPES, getMaxAttachmentSize, Permissions, parseE2EEnvelope, E2E_ATTACHMENT_MIME, E2E_ATTACHMENT_NAME, E2E_GCM_TAG_BYTES, mentionsEveryone as contentMentionsEveryone, type Message } from '@voxium/shared';
 import { getIO } from '../websocket/socketServer';
 import { aggregateReactions, reactionInclude } from '../utils/reactions';
@@ -442,7 +442,13 @@ messageRouter.patch('/:messageId', rateLimitInteract, async (req: Request<{ chan
 messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req: Request<{ channelId: string; messageId: string; emoji: string }>, res: Response, next: NextFunction) => {
   try {
     const { channelId, messageId } = req.params;
-    const emoji = decodeURIComponent(req.params.emoji);
+    // Express decoded the parameter once; a stray % left over makes this second decode throw: an invalid emoji, not a 500
+    let emoji: string;
+    try {
+      emoji = decodeURIComponent(req.params.emoji);
+    } catch {
+      throw new BadRequestError('Invalid emoji');
+    }
     const userId = req.user!.userId;
 
     const emojiErr = validateEmoji(emoji);
@@ -462,11 +468,12 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
       throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('Not a member of this server');
     }
 
-    // Check ADD_REACTIONS permission
-    const canReact = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.ADD_REACTIONS);
-    if (!canReact) {
-      throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('You do not have permission to add reactions in this channel');
-    }
+    // A person who cannot see the channel learns nothing about reactions in
+    // it: this comes before the lookup of their own reaction, so no status or
+    // sentence tells "your reaction is there" from "it is not". For a secure
+    // channel the permission IS the channel membership.
+    const canView = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.VIEW_CHANNEL);
+    if (!canView) throw new NotFoundError('Message');
 
     const existing = await prisma.messageReaction.findUnique({
       where: { messageId_userId_emoji: { messageId, userId, emoji } },
@@ -480,6 +487,14 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
       await prisma.messageReaction.deleteMany({ where: { messageId, userId, emoji } });
       action = 'remove';
     } else {
+      // Taking back one's own reaction needs no ADD_REACTIONS (a member whose
+      // permission was removed can still remove what they added earlier);
+      // only an ADD asks for it
+      const canReact = await hasChannelPermission(userId, channelId, message.channel.serverId, Permissions.ADD_REACTIONS);
+      if (!canReact) {
+        throw message.channel.secure ? new NotFoundError('Message') : new ForbiddenError('You do not have permission to add reactions in this channel');
+      }
+
       // Check distinct emoji count limit
       const distinctCount = await prisma.messageReaction.groupBy({
         by: ['emoji'],
@@ -492,6 +507,8 @@ messageRouter.put('/:messageId/reactions/:emoji', rateLimitInteract, async (req:
         await prisma.messageReaction.create({ data: { messageId, userId, emoji } });
       } catch (err) {
         // P2002: the concurrent duplicate add won the race — same outcome
+        // P2003: the message was deleted after the lookup above (its key refused): a missing message
+        if (violatesForeignKey(err, 'message_reactions_message_id_fkey')) throw new NotFoundError('Message');
         if (!(err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'P2002')) throw err;
       }
       action = 'add';
