@@ -432,7 +432,9 @@ export const useAdminStore = create<AdminState>((set, get) => ({
 
   fetchMessagesPerHour: async (hours = 24) => {
     try {
-      const { data } = await api.get(`/admin/messages-per-hour?hours=${hours}`);
+      // Long work: every message of the period is counted (up to a week's
+      // traffic), so its length is the installation's volume
+      const { data } = await api.get(`/admin/messages-per-hour?hours=${hours}`, { timeout: API_LONG_WORK_TIMEOUT_MS });
       set({ messagesData: data.data });
     } catch {
       console.error('Failed to fetch messages data');

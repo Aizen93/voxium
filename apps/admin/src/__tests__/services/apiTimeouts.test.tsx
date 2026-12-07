@@ -191,6 +191,7 @@ describe('long work — each call site sends the long bound', () => {
     ['cleanupOrphans', () => state().cleanupOrphans(), 'POST', '/admin/storage/cleanup-orphans'],
     ['fetchStats', () => state().fetchStats(), 'GET', '/admin/stats'],
     ['fetchTopServers', () => state().fetchTopServers(), 'GET', '/admin/top-servers'],
+    ['fetchMessagesPerHour', () => state().fetchMessagesPerHour(168), 'GET', '/admin/messages-per-hour'],
     ['fetchServers', () => state().fetchServers(1), 'GET', '/admin/servers'],
     ['exportUsers', () => state().exportUsers(), 'GET', '/admin/export/users'],
     ['exportServers', () => state().exportServers(), 'GET', '/admin/export/servers'],
