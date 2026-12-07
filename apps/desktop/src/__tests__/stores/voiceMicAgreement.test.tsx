@@ -169,9 +169,12 @@ function serverReceives(event: string, ...args: unknown[]) {
       server.deaf = state.selfDeaf;
       // A voice channel's join re-applies a moderator's mute or deafen the
       // server keeps for the member: the self-mute with it, and for a
-      // deafen the self-deafen too
+      // deafen the self-deafen and the moderator's mute too
       if (event === 'voice:join' && (server.moderatorMuted || server.moderatorDeafened)) server.mute = true;
-      if (event === 'voice:join' && server.moderatorDeafened) server.deaf = true;
+      if (event === 'voice:join' && server.moderatorDeafened) {
+        server.deaf = true;
+        server.moderatorMuted = true;
+      }
       return;
     }
     case 'voice:mute':
@@ -285,9 +288,11 @@ function inDirectCall(told: { mute: boolean; deaf?: boolean }) {
   server.deaf = told.deaf ?? false;
 }
 
+/** A moderator's mute or its lift, told to this client with the deafen the
+ *  server keeps for the member as it is. */
 const moderatorMutes = (muted: boolean) => {
   server.moderatorMuted = muted;
-  act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, muted, false); });
+  act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, muted, server.moderatorDeafened); });
 };
 
 /** A moderator's deafen (their mute with it) or its lift, applied as the
@@ -1244,9 +1249,11 @@ describe('a person\'s own deafen survives a moderator\'s deafen and its lift', (
   });
 
   it('joined hearing under a moderator\'s deafen: that deafen is the moderator\'s, and the lift gives the hearing back and tells the server', async () => {
-    Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
+    // The deafen the server keeps; its re-apply brings the moderator's mute
+    server.moderatorDeafened = true;
     await joinVoiceChannel();
     expect(socket.emit.mock.calls.filter(([event]) => event === 'voice:join').at(-1)?.[2]).toMatchObject({ selfDeaf: false });
+    expect(server).toMatchObject({ mute: true, deaf: true, moderatorMuted: true });
     joinAnswered();
     expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
     const audio = otherMemberHeard();
@@ -1255,10 +1262,11 @@ describe('a person\'s own deafen survives a moderator\'s deafen and its lift', (
     const sent = socket.emit.mock.calls.length;
     moderatorDeafens(false);
     expect(deafSentSince(sent)).toEqual([['voice:deaf', false]]);
-    expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false });
+    expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false, selfMute: true });
     expect(audio.muted).toBe(false);
-    expect(server.deaf).toBe(false);
+    expect(server).toMatchObject({ deaf: false, mute: true, moderatorMuted: true });
     expectDeafAgreement('the deafen lifted');
+    expectAgreement('the deafen lifted');
   });
 
   it('a moderator\'s deafen is not saved as the person\'s own preference', async () => {
@@ -1267,8 +1275,10 @@ describe('a person\'s own deafen survives a moderator\'s deafen and its lift', (
     joinAnswered();
     moderatorDeafens(true);
     // The moderator lifts the mute and keeps the deafen; the person un-mutes
-    server.moderatorMuted = false;
-    act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, false, true); });
+    const sent = socket.emit.mock.calls.length;
+    moderatorMutes(false);
+    expect(deafSentSince(sent)).toEqual([]);
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
     act(() => store().toggleMute());
     expect(store()).toMatchObject({ selfMute: false, selfDeaf: true });
     expect(JSON.parse(localStorage.getItem('voxium_voice_prefs') ?? '{}')).toEqual({ selfMute: false, selfDeaf: false });
