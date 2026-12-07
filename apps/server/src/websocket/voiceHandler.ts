@@ -530,11 +530,15 @@ export function createVoiceHandlers(
     // OTHER occupants: the joiner's own session in this channel is replaced by
     // this join (the force-leave below), so a re-join at the cap (a transport
     // restart, a second device of the same account) is not refused for the
-    // seat it already holds. A limit of 0 still refuses everyone.
+    // seat it already holds. A limit of 0 still refuses everyone. Whether the
+    // joiner holds a seat here is read now, before any await: the seat is
+    // given up at the force-leave and taken again only at the insert below,
+    // where a newcomer is checked a second time (heldSeat)
     const existingChannel = voiceChannelUsers.get(channelId);
+    const heldSeat = existingChannel?.has(userId) === true;
     const limits = await getEffectiveLimits(channel.serverId);
     const otherOccupants = existingChannel
-      ? existingChannel.size - (existingChannel.has(userId) ? 1 : 0)
+      ? existingChannel.size - (heldSeat ? 1 : 0)
       : 0;
     if (otherOccupants >= limits.maxVoiceUsersPerChannel) {
       socket.emit('voice:error', { message: 'Voice channel is full' });
@@ -617,6 +621,34 @@ export function createVoiceHandlers(
       ...(e2eDeviceId && { e2eDeviceId }),
       ...(e2eEpoch && { e2eEpoch }),
     };
+
+    // The seat is taken here, and the cap was checked before the awaits above:
+    // two newcomers can both have passed it for the last seat, and a member
+    // re-joining at the cap gave their seat up at the force-leave, where a
+    // newcomer could pass it too. A newcomer is checked again against the
+    // live occupants, in the same step as the insert, and refused like the
+    // first check (its transports closed, the voice room left; the channel
+    // room stays, a viewer keeps its events). What its join set up stays for
+    // the channel, which still has occupants (at least the limit, which the
+    // first check found above zero): the map, its server, the secure mark,
+    // the router. A member who held a seat here is never refused: when
+    // a newcomer took the seat meanwhile, the channel is one over the cap
+    // until someone leaves. The cap is never exceeded by a newcomer, and a
+    // member is never thrown out of their own call by a race.
+    if (!heldSeat) {
+      const occupantsNow = voiceChannelUsers.get(channelId);
+      const othersNow = occupantsNow
+        ? occupantsNow.size - (occupantsNow.has(userId) ? 1 : 0)
+        : 0;
+      if (othersNow >= limits.maxVoiceUsersPerChannel) {
+        sendTransport.close();
+        recvTransport.close();
+        socket.leave(`voice:${channelId}`);
+        socket.data.voiceChannelId = undefined;
+        socket.emit('voice:error', { message: 'Voice channel is full' });
+        return;
+      }
+    }
 
     // Defensive: the channel Map was created before the awaits above; re-ensure it exists
     // in case a concurrent leave/disconnect drained it mid-join, so this never throws or

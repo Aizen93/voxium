@@ -1081,7 +1081,7 @@ describe('voiceHandler — server-muted blocks self-unmute (voice:mute)', () => 
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { hasChannelPermission } from '../../utils/permissionCalculator';
-import { createWebRtcTransport } from '../../mediasoup/mediasoupManager';
+import { createWebRtcTransport, getOrCreateRouter } from '../../mediasoup/mediasoupManager';
 import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds, heartbeatProvablyFresh as redisHeartbeatFresh } from '../../utils/redis';
 
 /** All transports created since the last vi.clearAllMocks(), in creation order:
@@ -3576,6 +3576,104 @@ describe('voiceHandler — the voice user cap counts the other occupants', () =>
     expect(a.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
     expect(transportsSentTo(a.socket)).toBe(0);
     expect(a.socket.data.voiceChannelId).toBeUndefined();
+  });
+
+  // The cap is checked before the join's awaits and the seat is taken at the
+  // insert after them: a join parked on the router lets another one through.
+  describe('a race for a seat between the check and the insert', () => {
+    beforeEach(() => {
+      // Each joiner's own row, so the arrivals announced can be told apart
+      vi.mocked(prisma.user.findUnique).mockImplementation((async (args: { where: { id: string } }) => (
+        { id: args.where.id, username: args.where.id, displayName: args.where.id, avatarUrl: null }
+      )) as never);
+    });
+
+    afterEach(() => {
+      mockJoinablePrisma();
+    });
+
+    /** The next router lookup waits until the returned function is called. */
+    function parkNextRouter(): () => void {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      vi.mocked(getOrCreateRouter).mockImplementationOnce((async () => { await gate; return mockRouter; }) as never);
+      return release;
+    }
+
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const occupants = (channelId: string) =>
+      (getVoiceDiagnostics().find((entry) => entry.channelId === channelId)?.users ?? []).map((u) => u.userId).sort();
+
+    const arrivalsAnnounced = (io: ReturnType<typeof createMockIO>, userId: string) =>
+      io._emit.mock.calls.filter((call: unknown[]) =>
+        call[0] === 'voice:user_joined' && (call[1] as { user: { id: string } }).user.id === userId).length;
+
+    it('refuses a newcomer whose check passed for the last seat another newcomer took first', async () => {
+      const io = createMockIO();
+      const a = participant(io, 'cap5-a', 'sock-cap5-a');
+      const b = participant(io, 'cap5-b', 'sock-cap5-b');
+      const c = participant(io, 'cap5-c', 'sock-cap5-c');
+      await a.handlers.get('voice:join')!('ch-cap-5');
+
+      // B passes the check for the last seat, then waits for the router
+      const releaseRouter = parkNextRouter();
+      const bJoin = b.handlers.get('voice:join')!('ch-cap-5');
+      await flush();
+      expect(getOrCreateRouter).toHaveBeenLastCalledWith('ch-cap-5');
+      expect(b.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+
+      // C takes the last seat meanwhile
+      await c.handlers.get('voice:join')!('ch-cap-5');
+      expect(transportsSentTo(c.socket)).toBe(1);
+      const madeBeforeB = vi.mocked(createWebRtcTransport).mock.results.length;
+
+      releaseRouter();
+      await bJoin;
+
+      expect(b.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+      expect(transportsSentTo(b.socket)).toBe(0);
+      const madeForB = await Promise.all(vi.mocked(createWebRtcTransport).mock.results.slice(madeBeforeB).map((r) => r.value));
+      expect(madeForB).toHaveLength(2);
+      for (const transport of madeForB) expect(transport.close).toHaveBeenCalled();
+      expect(b.socket.data.voiceChannelId).toBeUndefined();
+      expect(b.socket.leave).toHaveBeenCalledWith('voice:ch-cap-5');
+      // A viewer of the channel keeps its events
+      expect(b.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-5');
+      expect(occupants('ch-cap-5')).toEqual(['cap5-a', 'cap5-c']);
+      expect(arrivalsAnnounced(io, 'cap5-b')).toBe(0);
+      expect(arrivalsAnnounced(io, 'cap5-c')).toBe(1);
+      cleanupChannelVoice(io as any, 'ch-cap-5');
+    });
+
+    it('lets a member re-joining at the cap back in when a newcomer took the seat meanwhile: one over the cap until someone leaves', async () => {
+      const io = createMockIO();
+      const a = participant(io, 'cap6-a', 'sock-cap6-a');
+      const b = participant(io, 'cap6-b', 'sock-cap6-b');
+      const c = participant(io, 'cap6-c', 'sock-cap6-c');
+      await a.handlers.get('voice:join')!('ch-cap-6');
+      await b.handlers.get('voice:join')!('ch-cap-6');
+
+      // A re-joins at the cap: its seat is its own, given up at the
+      // force-leave, and it waits for the router
+      const releaseRouter = parkNextRouter();
+      const aRejoin = a.handlers.get('voice:join')!('ch-cap-6');
+      await flush();
+      expect(occupants('ch-cap-6')).toEqual(['cap6-b']);
+
+      // C finds the seat free and takes it
+      await c.handlers.get('voice:join')!('ch-cap-6');
+      expect(c.socket.data.voiceChannelId).toBe('ch-cap-6');
+
+      releaseRouter();
+      await aRejoin;
+
+      expect(a.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+      expect(transportsSentTo(a.socket)).toBe(2);
+      expect(a.socket.data.voiceChannelId).toBe('ch-cap-6');
+      expect(occupants('ch-cap-6')).toEqual(['cap6-a', 'cap6-b', 'cap6-c']);
+      cleanupChannelVoice(io as any, 'ch-cap-6');
+    });
   });
 });
 
