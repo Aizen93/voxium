@@ -1701,7 +1701,7 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
   it('registers the two buckets: the list 30 a minute, no block; the step-up 5 per 15 minutes, then 15 minutes blocked; both per session', () => {
     const byName = (name: string) => getAllRateLimits().find((l) => l.name === name);
     expect(byName('sessionsRead')).toMatchObject({ keyPrefix: 'rl:sessread', points: 30, duration: 60, blockDuration: 0, keyType: 'userId', label: 'Sign-in sessions: list (per session)' });
-    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device changes (per session)' });
+    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device and account key changes (per session)' });
   });
 
   it('the key is the account AND the caller\'s session; a token that names no session is keyed `nosid`; never the account alone', () => {

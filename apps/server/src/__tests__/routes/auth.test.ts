@@ -269,6 +269,7 @@ vi.mock('../../middleware/rateLimiter', () => ({
   rateLimitE2EShareAck: passthroughMiddleware,
   rateLimitE2EScopeStates: passthroughMiddleware,
   rateLimitE2EApprove: passthroughMiddleware,
+  E2E_APPROVE_NOT_COUNTED_LOCAL: 'e2eApproveNotCounted',
   rateLimitWebhookExecuteIp: passthroughMiddleware,
   rateLimitWebhookExecute: passthroughMiddleware,
   rateLimitWebhookSignature: () => passthroughMiddleware,

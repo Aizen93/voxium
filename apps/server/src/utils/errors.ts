@@ -1,4 +1,7 @@
-import { DEVICE_PASSWORD_REQUIRED_MESSAGE, SESSION_NOT_FOUND_MESSAGE, STEP_UP_PASSWORD_INCORRECT_MESSAGE } from '@voxium/shared';
+import {
+  DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE, SESSION_NOT_FOUND_MESSAGE,
+  STEP_UP_PASSWORD_INCORRECT_MESSAGE,
+} from '@voxium/shared';
 
 export class AppError extends Error {
   public statusCode: number;
@@ -89,11 +92,25 @@ export class DevicePasswordRequiredError extends ForbiddenError {
 }
 
 /**
+ * 403 of a request that would replace the account's published key, or
+ * replace or delete its key backup or its message-key backups, from a
+ * session that proves neither the account password nor a recent sign-in
+ * (PUT /e2e/master-key, PUT and DELETE /e2e/backup, DELETE
+ * /e2e/message-keys). Nothing is written.
+ */
+export class KeyChangePasswordRequiredError extends ForbiddenError {
+  constructor() {
+    super(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+    this.name = 'KeyChangePasswordRequiredError';
+  }
+}
+
+/**
  * 400 for a wrong account password typed from a signed-in session (the two
- * session sign-outs, the password change and the two device routes): told
- * apart from every other 400 so that their shared bucket keeps the charge
- * for this outcome alone. The message is the sentence the routes' clients
- * map.
+ * session sign-outs, the password change, the two device routes, and the
+ * routes that replace the account's key or change its backups): told apart
+ * from every other 400 so that their shared bucket keeps the charge for this
+ * outcome alone. The message is the sentence the routes' clients map.
  */
 export class PasswordStepUpError extends BadRequestError {
   constructor(message: string = STEP_UP_PASSWORD_INCORRECT_MESSAGE) {

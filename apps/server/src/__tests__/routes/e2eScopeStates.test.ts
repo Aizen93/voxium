@@ -81,9 +81,13 @@ const limiters = vi.hoisted(() => {
     rateLimitE2EApprove: vi.fn(passthrough),
   };
 });
-// The mark is a plain string the route file imports beside the limiters; it is
-// kept out of `limiters`, which the test below walks as mocks
-vi.mock('../../middleware/rateLimiter', () => ({ ...limiters, DEVICE_REGISTRATION_NOT_COUNTED_LOCAL: 'deviceRegistrationNotCounted' }));
+// The marks are plain strings the route file imports beside the limiters; they
+// are kept out of `limiters`, which the test below walks as mocks
+vi.mock('../../middleware/rateLimiter', () => ({
+  ...limiters,
+  DEVICE_REGISTRATION_NOT_COUNTED_LOCAL: 'deviceRegistrationNotCounted',
+  E2E_APPROVE_NOT_COUNTED_LOCAL: 'e2eApproveNotCounted',
+}));
 
 import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';

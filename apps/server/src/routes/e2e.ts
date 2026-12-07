@@ -13,17 +13,18 @@ import {
   rateLimitE2EShareAck,
   rateLimitE2EScopeStates,
   rateLimitE2EApprove,
+  E2E_APPROVE_NOT_COUNTED_LOCAL,
 } from '../middleware/rateLimiter';
 import { prisma } from '../utils/prisma';
 import { lockAccountRows } from '../utils/accountRowLocks';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from '../utils/transactionRetry';
 import { acknowledgeKeyShares, claimAndDeleteKeyShares, leaseKeyShares } from '../utils/keyShareInbox';
 import {
-  BadRequestError, ConflictError, DeviceLimitError, DevicePasswordRequiredError, ForbiddenError, NotFoundError,
-  PasswordStepUpError, TooManyRequestsError,
+  BadRequestError, ConflictError, DeviceLimitError, DevicePasswordRequiredError, ForbiddenError,
+  KeyChangePasswordRequiredError, NotFoundError, PasswordStepUpError, TooManyRequestsError,
 } from '../utils/errors';
 import {
-  assertDeviceChangeProofHolds, checkStepUpPasswordInHandler, noteStepUp, optionalStepUpPassword,
+  assertCredentialProofHolds, checkStepUpPasswordInHandler, noteStepUp, optionalStepUpPassword,
   requireAccountPassword, signedInRecently, stepUpPassword,
 } from '../services/stepUp';
 import {
@@ -309,7 +310,7 @@ async function getMasterKeyInfo(userId: string): Promise<{ masterKey: string | n
 // that would ADD a device row, or give an existing one new identity keys,
 // needs proof: the account password in the body, or a session opened by a
 // sign-in with the account's credentials at most
-// DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS ago (signedInRecently: a new install
+// FRESH_SIGN_IN_PROOF_SECONDS ago (signedInRecently: a new install
 // signed in a moment ago is never asked twice). The same device id with the
 // same identity keys needs none: it is what a retry, a second start and the
 // key refresh of a device already there send. The proof is read BEFORE the
@@ -463,9 +464,9 @@ e2eRouter.put('/devices', rateLimitE2EDeviceAttempt, rateLimitE2EDevice, async (
         // as the token was admitted, and a recent sign-in is read again on
         // this transaction's client.
         if (!existing || identityChanged) {
-          await assertDeviceChangeProofHolds(tx, {
+          await assertCredentialProofHolds(tx, {
             userId, sid: req.user!.sid, admittedVersion: req.user!.tokenVersion, byPassword: password !== undefined,
-          });
+          }, () => new DevicePasswordRequiredError());
         }
         // The same device id with the SAME identity keys (a retry whose first
         // answer was lost, a second instance over the same vault, another
@@ -818,10 +819,111 @@ e2eRouter.get('/channels/:channelId/devices', rateLimitE2EStatus, async (req: Re
   }
 });
 
+// ─── The account's key and its backups change only with proof ───────────────
+//
+// A session alone does not replace an account's key, nor replace or delete
+// its backups. PUT /master-key with a key other than the one published, PUT
+// /backup with a blob other than the one stored, DELETE /backup while a blob
+// is stored and DELETE /message-keys while rows are stored need the proof a
+// device change needs: the account password in the body, or a session opened
+// by a sign-in with the account's credentials at most
+// FRESH_SIGN_IN_PROOF_SECONDS ago. What destroys nothing needs none and is
+// answered as before, for every client: the first key, the key already
+// published (with or without device signatures), the first backup, the blob
+// already stored, a delete that finds nothing to delete. Without proof the
+// answer is 403 KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE and nothing is written.
+// That refusal tells the session nothing it cannot read already: GET
+// /devices/me serves the published key, GET /backup the stored blob, GET
+// /message-keys the stored rows.
+//
+// The proof is read BEFORE the transaction (the password's hash work and the
+// session read hold no row); the transaction decides whether the request
+// needs it, on what it reads under the lock below, and asserts it again there
+// on each attempt.
+//
+// Each of these transactions takes the caller's ACCOUNT row first (FOR NO KEY
+// UPDATE, lockAccountRows), as the device registration does: an account's
+// writes of its key and of its backups then run one after the other, each one
+// deciding on what the ones before it committed, a first write included,
+// which has no row of its own to lock; and an account deleted since the
+// request was authenticated is answered 404 User, where a publication used to
+// leave a key row behind (e2e_master_keys has no key to the account). Where
+// that stands in an account deletion's lock order (deleteAccountRows,
+// utils/accountDeletion.ts): the deletion takes the account row at its step 4
+// and reaches both backup tables only through the cascade of its user delete,
+// its last step, so for the backup routes this is the deletion's own order and
+// the later of the two waits for the other. The master key is deleted at its
+// step 3, before it takes the account row, so the publication takes the two
+// in the opposite order, as the registration takes the device rows: the two
+// CAN deadlock, PostgreSQL then aborts one of them, and both run under
+// retryOnTransactionConflict; a retried publication waits for the deletion to
+// commit and then finds no account (404 User).
+
+/** The proof a request carries, read before its transaction. */
+interface KeyChangeProof {
+  /** The body carried the account password, found right. */
+  byPassword: boolean;
+  /** The password was right, or the session was opened by a recent sign-in. */
+  proven: boolean;
+}
+
+/**
+ * The proof of a request that may replace the account's key or change its
+ * backups, read before its transaction. A password in the body is checked
+ * here, whatever the request turns out to need (charged to the step-up bucket
+ * inside the handler and given back unless it is wrong; a wrong one is
+ * PasswordStepUpError before anything else is read), and goes no further than
+ * this check. Without one, the session is read: opened by a sign-in minutes
+ * ago or not (a token naming no session reads nothing and proves nothing).
+ * Null once the 400 of a password that is empty or not a string was sent.
+ */
+async function readKeyChangeProof(req: Request, res: Response): Promise<KeyChangeProof | null> {
+  const password = optionalStepUpPassword(req, res);
+  if (password === null) return null;
+  if (password !== undefined) {
+    await checkStepUpPasswordInHandler(req, password);
+    return { byPassword: true, proven: true };
+  }
+  return { byPassword: false, proven: await signedInRecently(req.user!.userId, req.user!.sid) };
+}
+
+/**
+ * Inside the transaction, for a request found to replace or delete: refused
+ * without proof (403, nothing written), else the proof asserted again on this
+ * attempt, now that the account row is held (assertCredentialProofHolds).
+ */
+async function requireKeyChangeProof(tx: TxClient, req: Request, proof: KeyChangeProof): Promise<void> {
+  if (!proof.proven) throw new KeyChangePasswordRequiredError();
+  await assertCredentialProofHolds(tx, {
+    userId: req.user!.userId,
+    sid: req.user!.sid,
+    admittedVersion: req.user!.tokenVersion,
+    byPassword: proof.byPassword,
+  }, () => new KeyChangePasswordRequiredError());
+}
+
+/** The caller's account row, the first lock of these transactions; gone, 404 User. */
+async function lockOwnAccountRow(tx: TxClient, userId: string): Promise<void> {
+  const locked = await lockAccountRows(tx, [{ id: userId, mode: 'update' }]);
+  if (!locked.has(userId)) throw new NotFoundError('User');
+}
+
+/**
+ * A request refused for its password (a wrong one, or the step-up bucket's
+ * 429, the only TooManyRequestsError these handlers throw) gets its point of
+ * the approval bucket back (rateLimitE2EApprove).
+ */
+function notePasswordRefusal(res: Response, err: unknown): void {
+  if (err instanceof PasswordStepUpError || err instanceof TooManyRequestsError) {
+    res.locals[E2E_APPROVE_NOT_COUNTED_LOCAL] = true;
+  }
+}
+
 // ─── Cross-signing: publish the account master key (spec §14) ────────────────
 // Upsert of the caller's own master key plus, optionally, cross-signatures for
 // devices the caller just approved — one transaction, one registry bump, so a
 // peer can never observe a master key without the signatures minted under it.
+// A key other than the one published replaces it: only with proof (above).
 
 interface RawDeviceSignature {
   deviceId?: unknown;
@@ -866,18 +968,27 @@ e2eRouter.put('/master-key', rateLimitE2EApprove, async (req: Request, res: Resp
       if (unique.size !== pending.length) throw new BadRequestError('Duplicate deviceSignatures entries');
     }
 
-    // With device signatures (or a replaced key) this takes device rows and
-    // then the registry row (bumpDeviceListVersion), while an account deletion
-    // takes the registry row (its second delete, under the account row)
-    // before the device rows its user delete reaches through the cascade
-    // (deleteAccountRows, utils/accountDeletion.ts): PostgreSQL may abort this
-    // one, which then runs again whole, every check made again on the
-    // attempt's own reads (the existing key, the devices to sign). The
-    // deletion holds those rows through its cascade, hence the lock-wait
-    // budget.
+    const proof = await readKeyChangeProof(req, res);
+    if (proof === null) return;
+
+    // The caller's account row first (see the proof section above), then the
+    // master-key row. With device signatures (or a replaced key) this takes
+    // device rows and then the registry row (bumpDeviceListVersion), while an
+    // account deletion takes the registry row (its second delete, under the
+    // account row) before the device rows its user delete reaches through the
+    // cascade (deleteAccountRows, utils/accountDeletion.ts): PostgreSQL may
+    // abort this one, which then runs again whole, every check made again on
+    // the attempt's own reads (the account, the existing key and the proof it
+    // calls for, the devices to sign). The deletion holds those rows through
+    // its cascade, hence the lock-wait budget.
     const result = await retryOnTransactionConflict(() => prisma.$transaction(async (tx) => {
+      await lockOwnAccountRow(tx, userId);
       const existing = await tx.e2EMasterKey.findUnique({ where: { userId }, select: { publicKey: true } });
       const replacing = existing !== null && existing !== undefined && existing.publicKey !== masterKey;
+      // Read under the account row, which every other publication of this
+      // account waits for: a key other than the published one replaces it,
+      // and only with proof (refused, nothing is written).
+      if (replacing) await requireKeyChangeProof(tx, req, proof);
 
       const saved = await tx.e2EMasterKey.upsert({
         where: { userId },
@@ -895,14 +1006,15 @@ e2eRouter.put('/master-key', rateLimitE2EApprove, async (req: Request, res: Resp
         // a subkey derived from the master seed, so every row this account has
         // just became undecryptable — by anyone, forever.
         //
-        // The client does try to drop them (resetAccountIdentity), but that is
-        // a separate best-effort request with no retry, and the branch it lives
-        // in never runs again: once this device holds the new key, `held` is
+        // Clients once dropped them with a separate best-effort request
+        // (DELETE /message-keys) after the reset, with no retry, in a branch
+        // that never runs again: once a device holds the new key, `held` is
         // true on every later launch. So a single 500 or dropped connection
         // left the rows behind permanently, counting against the per-account
         // cap — which REFUSES rather than evicts — until backup stopped
         // accepting anything at all. Doing it here makes it atomic with the
-        // replacement that orphaned them, which is the only place it can be.
+        // replacement that orphaned them, which is the only place it can be
+        // (and the proof this replacement needed covers it).
         await tx.e2EMessageKeyBackup.deleteMany({ where: { userId } });
       }
 
@@ -953,6 +1065,7 @@ e2eRouter.put('/master-key', rateLimitE2EApprove, async (req: Request, res: Resp
       },
     });
   } catch (err) {
+    notePasswordRefusal(res, err);
     next(err);
   }
 });
@@ -1794,23 +1907,34 @@ e2eRouter.put('/backup', rateLimitE2EApprove, async (req: Request, res: Response
   try {
     const userId = req.user!.userId;
     const blob = validateBackupBlob((req.body ?? {}).blob);
+    const proof = await readKeyChangeProof(req, res);
+    if (proof === null) return;
 
     // Replacing is the expected case, not a conflict: minting a new recovery
     // key invalidates the old blob, and there is exactly one backup per
     // account. A 409 here would leave a client holding a fresh recovery key it
-    // could not store.
-    const saved = await prisma.e2EKeyBackup.upsert({
-      where: { userId },
-      create: { userId, blob },
-      update: { blob },
-      select: { createdAt: true, updatedAt: true },
-    });
+    // could not store. But replacing the blob ends the recovery key that opened
+    // it, so a blob other than the stored one needs proof (the section above),
+    // decided under the caller's account row on the row this write overwrites;
+    // the first blob, and the stored one again, need none.
+    const saved = await retryOnTransactionConflict(() => prisma.$transaction(async (tx) => {
+      await lockOwnAccountRow(tx, userId);
+      const stored = await tx.e2EKeyBackup.findUnique({ where: { userId }, select: { blob: true } });
+      if (stored && stored.blob !== blob) await requireKeyChangeProof(tx, req, proof);
+      return tx.e2EKeyBackup.upsert({
+        where: { userId },
+        create: { userId, blob },
+        update: { blob },
+        select: { createdAt: true, updatedAt: true },
+      });
+    }, LOCK_WAIT_TRANSACTION_OPTIONS), `[E2E] The key backup write for ${userId}`);
 
     res.json({
       success: true,
       data: { createdAt: saved.createdAt.toISOString(), updatedAt: saved.updatedAt.toISOString() },
     });
   } catch (err) {
+    notePasswordRefusal(res, err);
     next(err);
   }
 });
@@ -1845,14 +1969,26 @@ e2eRouter.get('/backup', rateLimitE2EStatus, async (req: Request, res: Response,
 e2eRouter.delete('/backup', rateLimitE2EApprove, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
+    const proof = await readKeyChangeProof(req, res);
+    if (proof === null) return;
 
-    // deleteMany, not delete: idempotent by construction (a missing row is
-    // `deleted: false`, never a P2025), and the userId comes from the session
-    // so the clause can only ever reach the caller's own row.
-    const { count } = await prisma.e2EKeyBackup.deleteMany({ where: { userId } });
+    // A stored blob is deleted only with proof (the section above), decided
+    // under the caller's account row. With none stored nothing is deleted and
+    // none is needed: `deleted: false`, as before. deleteMany, not delete: a
+    // row gone meanwhile is `deleted: false`, never a P2025, and the userId
+    // comes from the session so the clause can only reach the caller's row.
+    const deleted = await retryOnTransactionConflict(() => prisma.$transaction(async (tx) => {
+      await lockOwnAccountRow(tx, userId);
+      const stored = await tx.e2EKeyBackup.findUnique({ where: { userId }, select: { id: true } });
+      if (!stored) return false;
+      await requireKeyChangeProof(tx, req, proof);
+      const { count } = await tx.e2EKeyBackup.deleteMany({ where: { userId } });
+      return count > 0;
+    }, LOCK_WAIT_TRANSACTION_OPTIONS), `[E2E] The key backup delete for ${userId}`);
 
-    res.json({ success: true, data: { deleted: count > 0 } });
+    res.json({ success: true, data: { deleted } });
   } catch (err) {
+    notePasswordRefusal(res, err);
     next(err);
   }
 });
@@ -2058,24 +2194,36 @@ e2eRouter.get('/message-keys', rateLimitE2EStatus, async (req: Request, res: Res
 /**
  * Drop every backed-up message key for the caller's account.
  *
- * Needed on an identity reset (§14.4): the message-backup key is derived from
- * the account master secret, so a new identity leaves every stored row
- * permanently unreadable — sealed history nobody, including the owner, can ever
- * open again. Unlike the §15 blob (which the server must never destroy on the
- * client's behalf, because it may be the backup of the very key being
- * re-published), these rows are worthless the moment the secret behind them
- * changes, so clearing them is the client's call and this is how it makes it.
+ * Clients sent it after an identity reset (§14.4): the message-backup key is
+ * derived from the account master secret, so a new identity leaves every
+ * stored row permanently unreadable. The replacement of the key (PUT
+ * /master-key) now deletes them in its own transaction, so a client of this
+ * version no longer sends it; a 2.1.x client still does, after a reset, and
+ * finds nothing left to delete. Stored rows are the account's history for
+ * every device that joins later, so deleting them needs proof (the section
+ * above), decided under the caller's account row; with none stored nothing is
+ * deleted and none is needed (`deleted: 0`, as before). Its own limiter, as
+ * before (e2eShares, a per-minute bucket); a refusal costs one point of it.
  */
 e2eRouter.delete('/message-keys', rateLimitE2EShares, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
+    const proof = await readKeyChangeProof(req, res);
+    if (proof === null) return;
 
-    // deleteMany with the session's userId: idempotent (an empty account is
-    // `deleted: 0`, never a P2025) and the clause can only ever reach the
-    // caller's own rows.
-    const { count } = await prisma.e2EMessageKeyBackup.deleteMany({ where: { userId } });
+    // deleteMany with the session's userId: the clause can only ever reach
+    // the caller's own rows. A row stored after the check below is deleted
+    // only by a request that holds the proof; one without deletes nothing.
+    const deleted = await retryOnTransactionConflict(() => prisma.$transaction(async (tx) => {
+      await lockOwnAccountRow(tx, userId);
+      const stored = await tx.e2EMessageKeyBackup.findFirst({ where: { userId }, select: { id: true } });
+      if (!stored) return 0;
+      await requireKeyChangeProof(tx, req, proof);
+      const { count } = await tx.e2EMessageKeyBackup.deleteMany({ where: { userId } });
+      return count;
+    }, LOCK_WAIT_TRANSACTION_OPTIONS), `[E2E] The message-key backup delete for ${userId}`);
 
-    res.json({ success: true, data: { deleted: count } });
+    res.json({ success: true, data: { deleted } });
   } catch (err) {
     next(err);
   }
