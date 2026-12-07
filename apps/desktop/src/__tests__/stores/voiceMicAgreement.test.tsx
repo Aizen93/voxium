@@ -1160,19 +1160,26 @@ describe('a moderator\'s deafen lifted: the server is told the self-deafen ends,
     expectAgreement('the deafen lifted');
   });
 
-  it('a lift that does not concern the session held (another channel) sends nothing', () => {
+  it('a lift that does not concern the session held (another channel) sends nothing and gives no hearing back', () => {
     inVoiceChannel({ mute: false });
+    const audio = otherMemberHeard();
+    // Deafened by a moderator in the channel held
+    moderatorDeafens(true);
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+    // This client also lists itself deafened in another channel
     act(() => {
       useVoiceStore.setState({
         channelUsers: new Map([
-          ['ch-1', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
-          ['ch-other', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
+          ...store().channelUsers,
+          ['ch-other', [{ id: 'me', selfMute: true, selfDeaf: true, serverMuted: true, serverDeafened: true } as never]],
         ]),
       });
     });
-    act(() => { store().updateUserState('ch-other', 'me', false, false, true, true); });
-    act(() => { store().updateUserState('ch-other', 'me', false, false, true, false); });
-    expect(emitted()).not.toContainEqual(['voice:deaf', false]);
+    const sent = socket.emit.mock.calls.length;
+    act(() => { store().updateUserState('ch-other', 'me', true, true, true, false); });
+    expect(socket.emit.mock.calls.slice(sent).map((call) => call.slice(0, 2))).not.toContainEqual(['voice:deaf', false]);
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+    expect(audio.muted).toBe(true);
   });
 });
 
@@ -1315,6 +1322,47 @@ describe('a person\'s own deafen survives a moderator\'s deafen and its lift', (
     expect(deafSentSince(sent)).toEqual([]);
     expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false });
     expect(audio.muted).toBe(false);
+  });
+
+  it('a moderator\'s deafen ends with the session on a direct switch too: the next channel is joined hearing', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    moderatorDeafens(true);
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+
+    // Another channel joined straight from this one, with no leave first
+    Object.assign(server, { moderatorMuted: false, moderatorDeafened: false });
+    await act(async () => { await store().joinChannel('ch-2', 'srv-1', { secure: false }); });
+    expect(socket.emit.mock.calls.filter(([event]) => event === 'voice:join').at(-1)?.slice(1)).toEqual(['ch-2', expect.objectContaining({ selfDeaf: false })]);
+    expect(store()).toMatchObject({ activeChannelId: 'ch-2', selfDeaf: false, deafenedByModerator: false });
+  });
+
+  it('the person\'s own deafen toggle makes the deafen theirs, even after a lift this client never received', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    moderatorDeafens(true);
+    // The moderator lifts the deafen and the row comes back in a list (a
+    // replay), not as the lift's event: this client never applies the lift
+    server.moderatorDeafened = false;
+    act(() => {
+      useVoiceStore.setState({
+        channelUsers: new Map([['ch-1', [{ id: 'me', selfMute: true, selfDeaf: true, serverMuted: true, serverDeafened: false } as never]]]),
+      });
+    });
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+
+    // Un-deafened, then deafened again, by the person
+    act(() => store().toggleDeaf());
+    act(() => store().toggleDeaf());
+    const audio = otherMemberHeard();
+    expect(server.deaf).toBe(true);
+
+    // A moderator's deafen and its lift leave that deafen alone
+    moderatorDeafens(true);
+    const sent = socket.emit.mock.calls.length;
+    moderatorDeafens(false);
+    expect(deafSentSince(sent)).toEqual([]);
+    expectOwnDeafenKept('the moderator\'s deafen lifted', audio);
   });
 
   it('a moderator\'s deafen about another channel changes nothing here', () => {
