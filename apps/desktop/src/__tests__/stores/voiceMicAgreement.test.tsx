@@ -611,7 +611,10 @@ describe('the push-to-talk key under a moderator\'s mute', () => {
     expectAgreement('the mode switched away and back');
   });
 
-  it('a refused press whose release never reached the page: once the moderator lifts the mute, a new press opens the microphone', () => {
+  it('behaviour pin: a refused press whose release never reached the page, then the lift: the next press opens the microphone and its release closes it', () => {
+    // This pins what the person gets, not the clear of the refused press:
+    // each press is judged afresh by the refusal check, so it passes with or
+    // without that clear. The text-field test below is the one that holds it
     inVoiceChannel({ mute: true });
     moderatorMutes(true);
     expect(press()).toBe(true);
