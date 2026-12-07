@@ -86,8 +86,11 @@ vi.mock('../../stores/authStore', () => ({ useAuthStore: { getState: () => ({ us
 vi.mock('../../services/e2e/e2eService', () => ({
   getE2EService: () => ({ deviceId: 'device-me000001', fetchDeviceList: vi.fn(async () => ({})) }),
 }));
+// `ready` false holds a direct call's join before it goes out (it waits for
+// encryption to start, up to its timeout)
+const e2e = vi.hoisted(() => ({ ready: true }));
 vi.mock('../../stores/e2eStore', () => ({
-  useE2EStore: { getState: () => ({ ready: true, error: null, initialize: vi.fn() }), subscribe: () => () => {} },
+  useE2EStore: { getState: () => ({ ready: e2e.ready, error: null, initialize: vi.fn(async () => {}) }), subscribe: () => () => {} },
 }));
 vi.mock('@timephy/rnnoise-wasm', () => ({ NoiseSuppressorWorklet_Name: 'NoiseSuppressorWorklet' }));
 vi.mock('@timephy/rnnoise-wasm/NoiseSuppressorWorklet?worker&url', () => ({ default: 'mock-url' }));
@@ -289,6 +292,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   aa.state.decider = 'audio-thread';
   aa.state.mode = null;
+  e2e.ready = true;
   server.live = true;
   server.mute = true;
   server.deaf = false;
@@ -739,6 +743,62 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     expectAgreement('joined under a moderator\'s mute');
   });
 
+  it('a voice channel: a moderator\'s deafen the server keeps for the member is what it holds, and nothing more is sent', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await joinVoiceChannel();
+    expect(server).toMatchObject({ mute: false, deaf: false });
+    holdsTheSession();
+    // The join's answer: the server re-applied the deafen it keeps (its
+    // mute, the self-mute and the self-deafen with it) and tells this client,
+    // which sets both flags
+    Object.assign(server, { mute: true, deaf: true, moderatorMuted: true });
+    act(() => { store().updateUserState('ch-1', 'me', true, true, true, true); });
+    expect(store()).toMatchObject({ selfMute: true, selfDeaf: true });
+    const sent = socket.emit.mock.calls.length;
+
+    transportCreated();
+    const after = socket.emit.mock.calls.slice(sent).map(([event]) => event);
+    expect(after).not.toContain('voice:mute');
+    expect(after).not.toContain('voice:deaf');
+    expectAgreement('joined under a moderator\'s deafen');
+  });
+
+  it('a voice channel: a deafen, then the key pressed, while the join is answered: heard, shown deafened and not muted', async () => {
+    await joinVoiceChannel();
+    act(() => store().toggleDeaf());
+    press();
+    expect(micTrack()!.enabled).toBe(true);
+
+    holdsTheSession();
+    transportCreated();
+    expect(server).toMatchObject({ mute: false, deaf: true });
+    expect(store()).toMatchObject({ pttActive: true, selfDeaf: true });
+    expect(shown()).toMatchObject({ off: false });
+  });
+
+  it('a voice channel: the same after a join that stated the microphone open (a restart taken with the key held): the deafen counts as a mute there too', async () => {
+    await joinVoiceChannel();
+    holdsTheSession();
+    transportCreated();
+    press();
+    // The restart's join states what the key does: the microphone open
+    act(() => { store().handleVoiceRejoin('ch-1'); });
+    expect(server).toMatchObject({ mute: false, deaf: false });
+    server.live = false;
+
+    act(() => store().toggleDeaf()); // closes the microphone, ends the hold
+    lift();
+    press(); // the key under the flag: heard, deafened
+    expect(micTrack()!.enabled).toBe(true);
+
+    holdsTheSession();
+    transportCreated();
+    // The deafen muted the session on the server, and the open microphone is told after it
+    expect(server).toMatchObject({ mute: false, deaf: true });
+    expect(store()).toMatchObject({ pttActive: true, selfDeaf: true });
+    expect(shown()).toMatchObject({ off: false });
+  });
+
   it('a direct call: a key pressed meanwhile is told again when the call confirms the place, with the ring', async () => {
     await act(async () => { await store().joinDMCall('conv-1'); });
     server.live = false;
@@ -767,6 +827,41 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: true } as never));
     expect(socket.emit.mock.calls.slice(sent).map((call) => call.slice(0, 2))).toEqual([['dm:voice:mute', true], ['dm:voice:deaf', true]]);
     expect(server).toMatchObject({ mute: true, deaf: true });
+  });
+
+  it('a direct call: an answer that arrives after its call ended, while another call to the same person is set up, sends nothing', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    await act(async () => { await store().joinDMCall('conv-1'); }); // states the microphone open
+    act(() => store().leaveDMCall());
+    act(() => store().toggleMute()); // the flag, set between the two calls
+    // The second call waits for encryption to start before its join goes out
+    e2e.ready = false;
+    let joined!: Promise<void>;
+    act(() => { joined = store().joinDMCall('conv-1'); });
+    await flushAsync();
+    expect(store().dmCallConversationId).toBe('conv-1');
+    const sent = socket.emit.mock.calls.length;
+
+    // The first call's own place, confirmed late
+    act(() => store().addDMCallUser({ id: 'me', selfMute: false, selfDeaf: false } as never));
+    expect(socket.emit.mock.calls.length).toBe(sent);
+
+    e2e.ready = true;
+    await act(async () => { vi.advanceTimersByTime(10_000); await joined; });
+    // The second call's own join goes out, and states the flag
+    expect(socket.emit.mock.calls.slice(sent).map(([event]) => event)).toContain('dm:voice:join');
+    expect(server.mute).toBe(true);
+  });
+
+  it('an answer of one kind of call never tells what a join of the other kind stated', async () => {
+    await joinVoiceChannel(); // states the key up, not deafened
+    // A direct call's place confirmed in the same session, the store's call
+    // fields set directly: every path of the app that changes the kind of
+    // call also moves the session, which the check of the session covers
+    act(() => { useVoiceStore.setState({ activeChannelId: null, dmCallConversationId: 'conv-1', selfDeaf: true }); });
+    const sent = socket.emit.mock.calls.length;
+    act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: true } as never));
+    expect(socket.emit.mock.calls.length).toBe(sent);
   });
 });
 
