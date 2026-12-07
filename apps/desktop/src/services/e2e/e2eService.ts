@@ -2042,6 +2042,10 @@ export class E2EService {
       published = undefined;
     }
     if (published === null || published === made.publicKey()) return false;
+    // The vault holds one sealed account key: delete it only while it is the
+    // one this start made (spec §14.2, rule 1's one exception). Nothing else
+    // installs a key during a start, so this is a guard, not a branch.
+    if (this.masterKey !== made) return false;
     await this.vault.deleteMasterSecret();
     this.assertLive();
     if (this.masterKey === made) this.masterKey = null;

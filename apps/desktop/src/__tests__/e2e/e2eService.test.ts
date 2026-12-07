@@ -4086,7 +4086,7 @@ describe('E2EService — the account password in a change of the account key or 
   async function startHeldAcross(
     server: Server,
     userId: string,
-    meanwhile: () => Promise<void>,
+    meanwhile: (device: ReturnType<typeof makeDevice>) => Promise<void>,
     opts: { putAnswer?: () => Promise<unknown>; failReadAfterRefusal?: boolean } = {},
   ) {
     let release!: () => void;
@@ -4124,7 +4124,7 @@ describe('E2EService — the account password in a change of the account key or 
     const device = makeDevice(server, userId, { api });
     const start = device.service.initialize();
     await held;
-    await meanwhile();
+    await meanwhile(device);
     release();
     await start;
     await flushQueue();
@@ -4177,6 +4177,34 @@ describe('E2EService — the account password in a change of the account key or 
     expect(restarted.service.hasMasterKeyConflict()).toBe(false);
     expect(server.userOf(aliceId).masterKey).toBe(accountKey);
     expect(server.userOf(aliceId).devices.get(restarted.service.deviceId)?.masterSignature).toBeTruthy();
+  });
+
+  it('deletes the sealed key only while it is the one this start made (the one exception to rule 1 stays that narrow)', async () => {
+    // Nothing installs another key during a start today: the guard is forced
+    // here by replacing the service's key while the publication is held
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async (held) => {
+        const laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+        (held.service as unknown as { masterKey: unknown }).masterKey = null;
+      });
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatchObject({ response: { status: 403, data: { error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } } });
+
+      // The sealed copy stays: a second start of the same device still holds a key
+      const restarted = makeDevice(server, aliceId, {
+        keyProvider: phone.keyProvider,
+        vaultNamespace: phone.vaultNamespace,
+      });
+      await restarted.service.initialize();
+      await flushQueue();
+      expect(restarted.service.hasMasterSecret()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('keeps the key it made, as before, when the key stored meanwhile does not verify', async () => {
