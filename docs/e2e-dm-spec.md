@@ -275,8 +275,8 @@ registration that would **add** a device, or give an existing `deviceId`
   `Password is required`;
 - or a session opened by a credential sign-in (the password, the two-factor
   step, the sign-up completion, a password change or a sign-out of every other
-  session) at most `DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS` (900 seconds, the
-  life of a sign-in's first access token) ago, judged on the database's clock.
+  session) at most `FRESH_SIGN_IN_PROOF_SECONDS` (900 seconds, the life of a
+  sign-in's first access token) ago, judged on the database's clock.
   A session that an old refresh token, issued before sessions existed, was
   upgraded into proves nothing, and neither does a token that names no
   session.
@@ -296,6 +296,9 @@ logs it and never sends it again on a later request by itself. Wrong passwords
 count against the same per-session budget as the other routes that ask a
 signed-in session for the account password (`rateLimitPasswordStepUp`); a
 registration that carries no password never spends it.
+
+The same two proofs, and nothing less, replace the account's key (§14.6) and
+replace or delete its backups (§15.5, §16.2).
 
 ### 4.3 Bundle claim (`POST /api/v1/e2e/bundles/:userId/:deviceId`)
 
@@ -1822,7 +1825,10 @@ cap and the retention sweep, so keeping them is the cheap side of the trade.
 **Recovery.** If no approved device is available — a reinstall that lost the
 vault, a lost keychain, an account key this device cannot prove — the honest
 outcome is a new account identity: `resetAccountIdentity` mints and publishes a
-fresh master key, and peers see the safety number change.
+fresh master key, and peers see the safety number change. The person confirms
+the reset with the account password, which goes into the key publication and
+into the delete of the backup the new key makes useless (§14.6, §15.5), and
+nowhere else.
 
 **Holding the key changes the remedy.** If this device still holds the account
 key and the server has published something else, the fix is to publish ours
@@ -1867,6 +1873,41 @@ Cross-signing writes use their own rate limiter: sharing the 5/hour device
 registration bucket made a normal multi-device setup 429 halfway through an
 approval.
 
+#### Replacing the account key
+
+A signed-in session alone does not replace an account's key. `PUT
+/e2e/master-key` with a key other than the one the account publishes is
+accepted only with one of the two proofs of §4.2: the account password in the
+body (`password`, an optional string of `E2EMasterKeyPublication`), or a
+session opened by a credential sign-in at most `FRESH_SIGN_IN_PROOF_SECONDS`
+ago. Without either the server answers 403
+`Your password is required to change your account's encryption key or its backups`
+(`KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE`) and writes nothing. The first key, and
+the key already published sent again (with or without device signatures),
+need no proof and are answered as before.
+
+- A password in the body is checked whatever the request turns out to need,
+  before anything is read: a wrong one is 400 `Password is incorrect`, an
+  empty one 400 `Password is required`. Wrong passwords count against the
+  per-session budget of §4.2 (`rateLimitPasswordStepUp`); a request refused
+  for its password gives its point of the approval limiter back.
+- Whether the request replaces the key is decided inside its transaction,
+  which takes the caller's account row first: an account's publications and
+  its backup writes (§15.5) run one after the other, each deciding on what the
+  ones before it committed. The proof is asserted again there: with a
+  password, a session whose token version moved since its token was admitted
+  is 401 `Session invalidated`; with a session, one no longer recent is the
+  403.
+- A replacement clears, in the same transaction, every device cross-signature
+  the old key made and every message-key backup sealed under it (§16.1).
+
+A client sends the password only with an action the person confirmed with it
+(the identity reset, §14.4), and never stores or logs it. The publications a
+device makes by itself (the first key at a start, the published key sent
+again) need no proof and never ask; one that a start makes over a key the
+server already stores is refused outside the window, and §14.7 says what that
+leaves.
+
 ### 14.7 Known gaps
 
 - Fanout is unchanged: unsigned devices still receive session keys (warn, don't
@@ -1877,6 +1918,27 @@ approval.
 - An account with no approved device online and no recovery key (§15) starts a
   new identity rather than recovering the old one (§14.4 makes that an
   explicit action instead of a dead end).
+- A start that finds no key it can verify makes one and publishes it. Over a
+  key the server already stores, that publication is a replacement (§14.6),
+  accepted only within `FRESH_SIGN_IN_PROOF_SECONDS` of a sign-in; later the
+  server refuses it, the start goes on, the key the account publishes is
+  unchanged and the device keeps the key it made, unpublished and unsigned.
+  Two cases reach this:
+  - Two devices of an account that holds no key start at once, and the second
+    publication arrives after the first. The account keeps the first key, so
+    no device that pinned it sees a change. From its next start the refused
+    device reports that the account publishes a key it did not create; an
+    approval does not hand it the account key (a device that holds a key
+    imports none), so its way out is the reset confirmed with the password,
+    which publishes its own key in place of the first, and the device that
+    published first then reports the same. Before this rule the later
+    publication replaced the first key without asking, and the device that
+    published first was left reporting it.
+  - The server stores a key whose signature the device cannot verify, which a
+    device reads as no key. The refused device has no conflict to report,
+    holds the key so the reset is not offered, and publishes the same key
+    again at each start: the first start within the window of a sign-in
+    publishes it.
 - The engine ships as a committed WASM binary, so CI enforces that
   `pkg/.source-hash` matches the Rust source
   (`pnpm --filter @voxium/crypto-engine check:wasm-fresh`). Without it, a fix
@@ -1964,6 +2026,30 @@ backup reads), so the reads that judge a write spend none of the approval
 budget. The server stores ciphertext and a timestamp.
 There is no server-side recovery, no passphrase hint, and no escrow: an operator
 with the whole database learns only that a backup exists.
+
+A signed-in session alone does not replace or delete a stored backup: either
+ends the recovery key that opened it. A `PUT` whose blob differs from the
+stored one, and a `DELETE` while a blob is stored, are accepted only with one
+of the two proofs of §4.2: the account password in the body (`password` in
+`E2EKeyBackupWrite`, and in `E2EKeyChangeProof`, the `DELETE`'s body), or a
+session opened by a credential sign-in at most `FRESH_SIGN_IN_PROOF_SECONDS`
+ago. Without either the answer is the 403 of §14.6
+(`KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE`) and nothing is written. The first
+blob, the stored blob sent again, and a `DELETE` that finds nothing stored
+need none. The password is checked, the step-up budget charged and the
+approval limiter's point given back exactly as for the key (§14.6), and the
+decision is made on the row the request overwrites, inside a transaction that
+takes the caller's account row first.
+
+The client asks for the password in the confirmation of the actions that need
+it, and sends it with that one request: a new recovery key over a backup that
+is stored, or that it could not read, and turning recovery off. A first
+backup asks nothing; when the server answers it with the 403 (a backup was
+stored meanwhile), the client reads the backup again and opens the
+confirmation: the one that says the recovery key of the stored backup stops
+working, or, while a write of this device is in doubt (§15.7) and may be what
+was stored, the one that says a stored backup is replaced. The identity
+reset's delete carries the reset's password (§14.4).
 
 A reset that mints a NEW identity deletes the blob, because it could then only
 ever fail to open. A reset that merely re-publishes a key this device already
@@ -2167,6 +2253,12 @@ their scope no longer exists (a conversation id that names no conversation,
 or `ch:` and an id that names no secure channel), in a nightly job an
 administrator switches on: such an id never comes back, so those rows open
 nothing for anyone.
+
+`DELETE /e2e/message-keys` deletes an account's stored rows only with one of
+the two proofs of §4.2, as a backup delete does (§15.5); without either the
+answer is the 403 of §14.6 and nothing is deleted. With no row stored it
+deletes nothing and needs none. A client no longer sends it: the replacement
+of the account key deletes the rows in its own transaction (§14.6).
 
 That binding is load-bearing. Without it a server could move rows between
 conversations, and a restoring client would decrypt one conversation's history
