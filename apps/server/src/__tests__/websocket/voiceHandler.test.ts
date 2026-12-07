@@ -1420,13 +1420,29 @@ describe('voiceHandler — "speaking" is broadcast only for a session holding a 
       expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-nomic-m1']));
     });
 
-    it('server mute while not speaking emits none', async () => {
+    it('server mute while the latest state sent is "not speaking" still emits one "not speaking" (the one sent may be held, the ring lit)', async () => {
       const { io, handlers, moderator } = await speakerAndModerator('nomic-m2');
       handlers.get('voice:speaking')!(true);
       handlers.get('voice:speaking')!(false);
       io._emit.mockClear();
       await moderator.get('voice:server_mute')!({ userId: 'nomic-m2', muted: true });
-      expect(speakingBroadcasts(io)).toEqual([]);
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2')]);
+    });
+
+    it('server deafen while the latest state sent is "not speaking" still emits one "not speaking"', async () => {
+      const { io, handlers, moderator } = await speakerAndModerator('nomic-m2b');
+      handlers.get('voice:speaking')!(true);
+      handlers.get('voice:speaking')!(false);
+      io._emit.mockClear();
+      await moderator.get('voice:server_deafen')!({ userId: 'nomic-m2b', deafened: true });
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2b')]);
+    });
+
+    it('server mute of a participant who never sent a state emits one "not speaking"', async () => {
+      const { io, moderator } = await speakerAndModerator('nomic-m2c');
+      io._emit.mockClear();
+      await moderator.get('voice:server_mute')!({ userId: 'nomic-m2c', muted: true });
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2c')]);
     });
 
     it('server deafen while shown speaking emits one "not speaking"', async () => {
@@ -3616,6 +3632,33 @@ describe('voiceHandler — voice:speaking keeps the latest state over the rate l
     io._emit.mockClear();
 
     handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([false]);
+  });
+
+  /** A moderator in the speaker's channel, on the speaker's io. */
+  async function moderatorIn(io: ReturnType<typeof createMockIO>, id: string) {
+    const moderator = createMockSocket(`mod-${id}`, `sock-mod-${id}`);
+    handleVoiceEvents(io as any, moderator.socket as any);
+    await moderator.handlers.get('voice:join')!(`ch-${id}`);
+    return moderator.handlers;
+  }
+
+  it.each([
+    ['mute', 'voice:server_mute', (id: string) => ({ userId: id, muted: true })],
+    ['deafen', 'voice:server_deafen', (id: string) => ({ userId: id, deafened: true })],
+  ] as const)('a moderator\'s %s switched on while the budget holds a "not speaking" turns the lit ring off at once', async (kind, event, payload) => {
+    const id = `sp-7e-${kind}`;
+    const { io, handlers } = await joinedSpeaker(id);
+    const moderator = await moderatorIn(io, id);
+    toggles((s) => handlers.get('voice:speaking')!(s), 359); // ends on true
+    handlers.get('voice:speaking')!(true); // the 360th, the last the budget lets through
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    expect(speakingBroadcasts(io).at(-1)).toBe(true); // the ring is lit
+    handlers.get('voice:speaking')!(false); // held until the window ends
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    io._emit.mockClear();
+
+    await moderator.get(event)!(payload(id));
     expect(speakingBroadcasts(io)).toEqual([false]);
   });
 

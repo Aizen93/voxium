@@ -1251,12 +1251,12 @@ export function createVoiceHandlers(
 
     if (muted) {
       pauseUserAudio(targetMedia);
-      // The ring of a target shown speaking goes off now, not at its next
-      // state change. No notice on un-mute: the gate lets its next "speaking"
-      // through.
-      if (targetMedia.speakingRequested === true) {
-        io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
-      }
+      // The target's ring goes off now, whatever its latest state: that state
+      // is the latest SENT, not the latest broadcast, and a "not speaking" the
+      // indicator's budget is holding leaves the ring lit until its window
+      // ends (a "not speaking" more is harmless). No notice on un-mute: the
+      // gate lets its next "speaking" through.
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
     } else {
       resumeUserAudioIfAllowed(targetMedia);
     }
@@ -1313,9 +1313,10 @@ export function createVoiceHandlers(
       pauseUserAudio(targetMedia);
     }
 
-    // Deafen implies mute: the ring of a target shown speaking goes off now.
-    // No notice on un-deafen: the gate lets its next "speaking" through.
-    if (deafened && targetMedia.speakingRequested === true) {
+    // Deafen implies mute: the target's ring goes off now, whatever its latest
+    // state (as at a server mute, above). No notice on un-deafen: the gate
+    // lets its next "speaking" through.
+    if (deafened) {
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
     }
 
