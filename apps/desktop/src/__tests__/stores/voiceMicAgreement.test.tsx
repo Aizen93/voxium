@@ -632,6 +632,20 @@ describe('a switch of voice mode or of the push-to-talk key', () => {
     expectAgreement('switched to voice activity inside the debounce');
   });
 
+  it('to voice activity with the release\'s timer firing before the hook\'s clean-up: the mute it owed is not sent over the open microphone', () => {
+    inVoiceChannel({ mute: true });
+    press();
+    lift();
+    // One step: the switch, then the timer, before React runs the clean-up
+    act(() => {
+      useSettingsStore.setState({ voiceMode: 'voice_activity' });
+      vi.advanceTimersByTime(200);
+    });
+    expect(micTrack()!.enabled).toBe(true);
+    expect(emitted().at(-1)).toEqual(['voice:mute', false]);
+    expectAgreement('switched to voice activity as the release\'s timer fired');
+  });
+
   it('another key chosen right after a release: the mute the release owed is sent at once, not dropped', () => {
     inVoiceChannel({ mute: true });
     press();

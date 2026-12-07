@@ -65,6 +65,9 @@ export function usePushToTalk() {
       const sendMute = () => {
         muteTimeoutRef.current = null;
         owedMuteRef.current = null;
+        // Voice activity chosen since the release, its timer fired before this
+        // hook's clean-up ran: the switch has told the server already
+        if (useSettingsStore.getState().voiceMode !== 'push_to_talk') return;
         const socket = getSocket();
         if (socket) {
           if (activeChannelId) socket.emit('voice:mute', true);
