@@ -245,8 +245,9 @@ function createFakeServer() {
   /** Every acknowledgement the server took, in order (routes/e2e.ts POST /keyshares/ack). */
   const shareAcks: Array<{ userId: string; deviceId: string; ids: string[]; cleared: number }> = [];
   /** Shaped like the axios error the real client throws: the status on `response`. */
+  // the shape axios gives a refusal: the status, and the server's sentence in the body
   const httpError = (status: number, message: string) =>
-    Object.assign(new Error(`${status}: ${message}`), { response: { status } });
+    Object.assign(new Error(`${status}: ${message}`), { response: { status, data: { success: false, error: message } } });
   const hiddenDevices = new Set<string>();
   const backups = new Map<string, { blob: string; updatedAt: string }>();
   interface StoredMessageKey {
@@ -265,9 +266,19 @@ function createFakeServer() {
    * false answers as for a session signed in longer ago than that.
    */
   let recentSignIn = true;
-  const proves = (body: unknown) => {
+  /**
+   * The proof a key or backup change carries, read as the route reads it
+   * (routes/e2e.ts readKeyChangeProof, before anything stored is looked at):
+   * a password that is present (null and undefined read as absent) must be a
+   * non-empty string, else 400 "Password is required" whatever the request
+   * turns out to need; one that is, proves. Without one, a sign-in made
+   * minutes ago proves.
+   */
+  const proofOf = (body: unknown): boolean => {
     const password = (body as { password?: unknown } | undefined)?.password;
-    return recentSignIn || (typeof password === 'string' && password.length > 0);
+    if (password === undefined || password === null) return recentSignIn;
+    if (typeof password !== 'string' || password.length === 0) throw httpError(400, 'Password is required');
+    return true;
   };
   let crossSigningSupported = true;
   /** Keys the server LIES about for a device, to test what we sign (C1). */
@@ -505,8 +516,9 @@ function createFakeServer() {
           const body = payload as BackupBody;
           if (typeof body?.blob !== 'string' || body.blob.length === 0) throw new Error('400: bad blob');
           if (body.blob.length > E2E_LIMITS.KEY_BACKUP_MAX) throw new Error('400: blob too large');
+          const proven = proofOf(body);
           const stored = backups.get(userId);
-          if (stored && stored.blob !== body.blob && !proves(body)) {
+          if (stored && stored.blob !== body.blob && !proven) {
             throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
           }
           const updatedAt = new Date().toISOString();
@@ -523,11 +535,12 @@ function createFakeServer() {
           }
           const entries: Array<{ deviceId: string; signature: string }> = body.deviceSignatures ?? [];
           if (entries.length > E2E_LIMITS.MAX_DEVICES) throw new Error('400: too many deviceSignatures');
+          const proven = proofOf(body);
           // a replaced master key invalidates every signature the old one made,
           // and every message-key backup sealed under it goes in the same step;
           // replacing it needs the password or a recent sign-in
           if (user.masterKey && user.masterKey !== body.masterKey) {
-            if (!proves(body)) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+            if (!proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
             for (const device of user.devices.values()) device.masterSignature = null;
             for (let i = messageKeys.length - 1; i >= 0; i--) {
               if (messageKeys[i].userId === userId) messageKeys.splice(i, 1);
@@ -767,12 +780,14 @@ function createFakeServer() {
       async delete(url: string, config?: { data?: unknown }) {
         assertSignedIn(userId);
         if (url === '/e2e/backup') {
-          if (backups.has(userId) && !proves(config?.data)) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+          const proven = proofOf(config?.data);
+          if (backups.has(userId) && !proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
           return ok({ deleted: backups.delete(userId) });
         }
         if (url === '/e2e/message-keys') {
+          const proven = proofOf(config?.data);
           const stored = messageKeys.some((k) => k.userId === userId);
-          if (stored && !proves(config?.data)) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+          if (stored && !proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
           for (let i = messageKeys.length - 1; i >= 0; i--) {
             if (messageKeys[i].userId === userId) messageKeys.splice(i, 1);
           }
@@ -4049,7 +4064,8 @@ describe('E2EService — the account password in a change of the account key or 
     await flushQueue();
     await phone.service.createKeyBackup();
 
-    await expect(phone.service.deleteKeyBackup('')).rejects.toThrow(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+    // an empty password is the route's 400, as for any request that carries one
+    await expect(phone.service.deleteKeyBackup('')).rejects.toThrow('400: Password is required');
     expect(server.backups.has(aliceId)).toBe(true);
 
     await phone.service.deleteKeyBackup(ACCOUNT_PASSWORD);
@@ -4060,23 +4076,36 @@ describe('E2EService — the account password in a change of the account key or 
     expect(server.backups.has(aliceId)).toBe(false);
   });
 
-  it('keeps the published key when two first devices start at once, and the device refused says so from its next start', async () => {
-    // Neither device holds the account key and the account has none: each
-    // makes one. The publication that arrives second is a key other than the
-    // stored one, refused outside the window of a fresh sign-in, so the
-    // account key stays the first and no device that pinned it sees a change.
-    // The refused device keeps the key it made, unpublished; an approval does
-    // not hand it the account's; the reset with the password is its way out.
-    const { server, aliceId } = signedInLongAgo();
+  /**
+   * A first start of a device whose key publication is held until
+   * `meanwhile` has run (another first device starting, a key stored behind
+   * its back), then sent; every refusal it gets is recorded. `putAnswer`
+   * answers the publication instead of the server; with `failReadAfterRefusal`
+   * the device-list read that follows a refusal gets no answer, once.
+   */
+  async function startHeldAcross(
+    server: Server,
+    userId: string,
+    meanwhile: () => Promise<void>,
+    opts: { putAnswer?: () => Promise<unknown>; failReadAfterRefusal?: boolean } = {},
+  ) {
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
     let reached!: () => void;
     const held = new Promise<void>((resolve) => (reached = resolve));
     const refusals: unknown[] = [];
-    const base = server.apiFor(aliceId);
+    let readFails = false;
+    const base = server.apiFor(userId);
     const put = base.put as (url: string, body?: unknown) => Promise<unknown>;
-    const holdingApi = {
-      get: base.get.bind(base),
+    const get = base.get as (url: string, config?: unknown) => Promise<unknown>;
+    const api = {
+      get: async (url: string, config?: unknown) => {
+        if (readFails && url.startsWith('/e2e/devices/me')) {
+          readFails = false;
+          throw new Error('Network Error');
+        }
+        return get(url, config);
+      },
       post: base.post.bind(base),
       delete: base.delete.bind(base),
       put: async (url: string, body?: unknown) => {
@@ -4084,51 +4113,145 @@ describe('E2EService — the account password in a change of the account key or 
         reached();
         await released;
         try {
-          return await put(url, body);
+          return await (opts.putAnswer ? opts.putAnswer() : put(url, body));
         } catch (err) {
           refusals.push(err);
+          readFails = opts.failReadAfterRefusal === true;
           throw err;
         }
       },
     };
-    const phone = makeDevice(server, aliceId, { api: holdingApi });
-    const phoneStart = phone.service.initialize();
+    const device = makeDevice(server, userId, { api });
+    const start = device.service.initialize();
     await held;
-    const laptop = makeDevice(server, aliceId);
-    await laptop.service.initialize();
+    await meanwhile();
+    release();
+    await start;
     await flushQueue();
+    return { device, refusals };
+  }
+
+  it('a first device whose key another first device published a moment earlier lets its own key go and waits for an approval, which hands it the account key', async () => {
+    // Neither device holds the account key and the account has none: each
+    // makes one. The publication that arrives second is a key other than the
+    // stored one, refused outside the window of a fresh sign-in, so the
+    // account key stays the first and no device that pinned it sees a change.
+    // The refused key was never published: the device lets it go, pins the
+    // account key as any new device does and waits for an approval.
+    const { server, aliceId } = signedInLongAgo();
+    let laptop!: ReturnType<typeof makeDevice>;
+    const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+      laptop = makeDevice(server, aliceId);
+      await laptop.service.initialize();
+      await flushQueue();
+    });
     const accountKey = server.userOf(aliceId).masterKey;
     expect(accountKey).toBeTruthy();
-    release();
-    await phoneStart;
-    await flushQueue();
-
     expect(refusals).toHaveLength(1);
-    expect(refusals[0]).toMatchObject({ response: { status: 403 } });
-    expect(String(refusals[0])).toContain(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+    expect(refusals[0]).toMatchObject({ response: { status: 403, data: { error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } } });
+
     expect(server.userOf(aliceId).masterKey).toBe(accountKey);
-    expect(phone.service.hasMasterSecret()).toBe(true);
+    expect(phone.service.hasMasterSecret()).toBe(false);
     expect(phone.service.hasMasterKeyConflict()).toBe(false);
     expect(laptop.service.hasMasterKeyConflict()).toBe(false);
+    const own = await phone.service.listOwnDevices();
+    expect(own.masterKey).toBe(accountKey);
+    expect(own.canApprove).toBe(false);
 
+    // nothing of the key it made is left in its vault: a second start holds
+    // no key, reports no conflict, and is an ordinary device waiting
     const restarted = makeDevice(server, aliceId, {
       keyProvider: phone.keyProvider,
       vaultNamespace: phone.vaultNamespace,
     });
     await restarted.service.initialize();
     await flushQueue();
-    expect(restarted.service.hasMasterSecret()).toBe(true);
-    expect(restarted.service.hasMasterKeyConflict()).toBe(true);
-    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
-
-    await laptop.service.approveDevice(restarted.service.deviceId);
-    expect(await restarted.service.claimMasterTransfers()).toBe(false);
-    expect(restarted.service.hasMasterKeyConflict()).toBe(true);
-    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
-
-    await restarted.service.resetAccountIdentity(ACCOUNT_PASSWORD);
+    expect(restarted.service.hasMasterSecret()).toBe(false);
     expect(restarted.service.hasMasterKeyConflict()).toBe(false);
-    expect(server.userOf(aliceId).masterKey).not.toBe(accountKey);
+    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+
+    // an approval from the device that published hands it the account key
+    await laptop.service.approveDevice(restarted.service.deviceId);
+    expect(await restarted.service.claimMasterTransfers()).toBe(true);
+    expect(restarted.service.hasMasterSecret()).toBe(true);
+    expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+    expect(server.userOf(aliceId).devices.get(restarted.service.deviceId)?.masterSignature).toBeTruthy();
+  });
+
+  it('keeps the key it made, as before, when the key stored meanwhile does not verify', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const stored = new EngineMasterKey();
+    const otherSigner = new EngineMasterKey();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        const user = server.userOf(aliceId);
+        user.masterKey = stored.publicKey();
+        user.masterSignature = otherSigner.sign(e2eMasterCanonical(aliceId, stored.publicKey()));
+      });
+      expect(refusals).toHaveLength(1);
+      expect(server.userOf(aliceId).masterKey).toBe(stored.publicKey());
+      expect(phone.service.hasMasterSecret()).toBe(true);
+      expect(phone.service.hasMasterKeyConflict()).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('lets its key go when the published key cannot be read again, and its next start pins the account key', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let laptop!: ReturnType<typeof makeDevice>;
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+      }, { failReadAfterRefusal: true });
+      expect(refusals).toHaveLength(1);
+      expect(phone.service.hasMasterSecret()).toBe(false);
+      expect(warn.mock.calls.some(([line]) => String(line).includes('could not be read again'))).toBe(true);
+
+      const restarted = makeDevice(server, aliceId, {
+        keyProvider: phone.keyProvider,
+        vaultNamespace: phone.vaultNamespace,
+      });
+      await restarted.service.initialize();
+      await flushQueue();
+      expect(restarted.service.hasMasterSecret()).toBe(false);
+      expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+      await laptop.service.approveDevice(restarted.service.deviceId);
+      expect(await restarted.service.claimMasterTransfers()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('keeps the key it made on any other refusal of its publication: only the refusal for want of proof lets it go', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // a 403 with another sentence, while a key the device can verify is
+      // published: the sentence, not the status, is what lets the key go
+      const other = Object.assign(new Error('403: Forbidden'), {
+        response: { status: 403, data: { success: false, error: 'Forbidden' } },
+      });
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        const laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+      }, {
+        putAnswer: () => Promise.reject(other),
+      });
+      const accountKey = server.userOf(aliceId).masterKey;
+      expect(accountKey).toBeTruthy();
+      expect(refusals).toEqual([other]);
+      expect(phone.service.hasMasterSecret()).toBe(true);
+      expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('publishes again at each start, the same key, while the stored key does not verify, and goes through after a fresh sign-in', async () => {

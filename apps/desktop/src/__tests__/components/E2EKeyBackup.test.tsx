@@ -468,8 +468,17 @@ describe('E2EDevicesSection — an existing backup', () => {
     render();
 
     await click(button(opener));
-    await confirmWith(prefix);
-    // while it runs: the field is emptied and read-only, a second confirm sends nothing
+    await type(passwordField(prefix)!, PASSWORD);
+    // two confirms before the first has an answer, in one go: the second runs
+    // in the same render as the first, with the password still in the field,
+    // so only the guard on the attempt in flight keeps it from sending
+    const form = confirmation(prefix)!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createKeyBackup.mock.calls.length + deleteKeyBackup.mock.calls.length).toBe(1);
+    // while it runs: the field is emptied and read-only, and a later confirm sends nothing either
     expect(passwordField(prefix)?.value).toBe('');
     expect(passwordField(prefix)?.readOnly).toBe(true);
     await click(confirmButton(prefix));

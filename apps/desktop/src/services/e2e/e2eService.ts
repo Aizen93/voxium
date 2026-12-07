@@ -30,6 +30,7 @@ import {
   e2eChannelScope,
   parseE2EScope,
   isDeletedParticipantId,
+  KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE,
 } from '@voxium/shared';
 import type {
   E2EDeviceEntry,
@@ -287,6 +288,16 @@ function answerLost(err: unknown): boolean {
 function isDefinitiveRefusal(err: unknown): boolean {
   const status = (err as { response?: { status?: unknown } } | null)?.response?.status;
   return status === 403 || status === 404;
+}
+
+/**
+ * The server's refusal of a key other than the one the account publishes, for
+ * want of proof (spec §14.6): exactly the 403 with that sentence, nothing
+ * written. Any other answer is not this one.
+ */
+function isKeyChangeRefusal(err: unknown): boolean {
+  const response = (err as { response?: { status?: unknown; data?: { error?: unknown } } } | null)?.response;
+  return response?.status === 403 && response.data?.error === KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE;
 }
 
 /**
@@ -1985,12 +1996,62 @@ export class E2EService {
     // a key nobody holds, and it can never be replaced silently.
     await this.vault.putMasterSecret(master.seal(this.vault.pickleKey()));
     this.assertLive();
-    await this.publishMasterKey(master, [own]);
+    try {
+      await this.publishMasterKey(master, [own]);
+    } catch (err) {
+      // Refused for want of proof: the account publishes a key by now
+      // (another device of it published its first key while this one was
+      // starting), and a start carries no proof to replace it (spec §14.6,
+      // §14.7). Nothing was written. Every other answer is handled as before.
+      if (!isKeyChangeRefusal(err)) throw err;
+      if (await this.yieldToPublishedMasterKey(master)) return;
+      throw err;
+    }
     // Published, then disposed: the sealed copy above makes the next start
     // take path A with this same key, so nothing is lost by stopping here.
     this.assertLive();
     await this.vault.putMasterIdentity(this.userId, { masterKey: master.publicKey(), verified: true });
     this.deviceListCache.delete(this.userId);
+  }
+
+  /**
+   * Path D's publication was refused for want of proof: the account publishes
+   * a key this start did not read. The key this start made was never
+   * published, so nothing but this device holds it: it is let go (the sealed
+   * copy, the only thing of it in the vault, deleted) and the device goes on
+   * as one that found a published key (C): the key read again now is pinned
+   * UNVERIFIED and the device waits for an approval like any new one, which
+   * then hands it the account key. True when it let go.
+   *
+   * When the key read again does not verify, nothing changes: this device
+   * keeps the key it made, unpublished, and the refusal stands, as before
+   * (§14.7). When the read gets no answer the key is let go all the same and
+   * nothing is pinned: the next start reads the account key and takes C (or,
+   * for a key that does not verify, D again).
+   */
+  private async yieldToPublishedMasterKey(made: EngineMasterKey): Promise<boolean> {
+    let published: string | null | undefined;
+    try {
+      const res = await this.api.get(`/e2e/devices/me?deviceId=${encodeURIComponent(this.deviceId)}`);
+      this.assertLive();
+      const data = res.data.data as { masterKey?: string | null; masterSignature?: string | null };
+      published = this.verifiedMasterKey(this.userId, data.masterKey, data.masterSignature);
+    } catch (err) {
+      this.assertLive();
+      console.warn('e2e: the published account key could not be read again after this start\'s key was refused:', errText(err));
+      published = undefined;
+    }
+    if (published === null || published === made.publicKey()) return false;
+    await this.vault.deleteMasterSecret();
+    this.assertLive();
+    if (this.masterKey === made) this.masterKey = null;
+    made.free();
+    if (published !== undefined) {
+      await this.vault.putMasterIdentity(this.userId, { masterKey: published, verified: false });
+      this.assertLive();
+    }
+    this.deviceListCache.delete(this.userId);
+    return true;
   }
 
   /**
