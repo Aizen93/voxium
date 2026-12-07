@@ -440,17 +440,19 @@ export function createVoiceHandlers(
     isCurrentSession(channelId, media) && !media.selfMute && !media.serverMuted && holdsMicProducer(media);
 
   /** The ring follows a change of the session's self-mute at once. Switched
-   *  on, a session whose latest state is "speaking" is shown not speaking, as
-   *  a server mute does. Switched off, that recorded "speaking" is shown once,
-   *  through the gate: the un-mute and the detector's "speaking" that follows
-   *  a push-to-talk press can arrive in either order (a press made while the
-   *  join was answered, a relay from another node), and the ring must not be
-   *  lost to the order. */
+   *  on, the session is shown not speaking, whatever its latest state: that
+   *  state is the latest SENT, not the latest broadcast, and a "not speaking"
+   *  the indicator's budget is holding leaves the ring lit until its window
+   *  ends (a "not speaking" more is harmless). Switched off, a recorded
+   *  "speaking" is shown once, through the gate: the un-mute and the
+   *  detector's "speaking" that follows a push-to-talk press can arrive in
+   *  either order (a press made while the join was answered, a relay from
+   *  another node), and the ring must not be lost to the order. */
   function showSelfMuteChange(channelId: string, media: UserMediaState, wasMuted: boolean) {
-    if (media.selfMute === wasMuted || media.speakingRequested !== true) return;
+    if (media.selfMute === wasMuted) return;
     if (media.selfMute) {
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: false });
-    } else if (mayShowSpeaking(channelId, media)) {
+    } else if (media.speakingRequested === true && mayShowSpeaking(channelId, media)) {
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: true });
     }
   }

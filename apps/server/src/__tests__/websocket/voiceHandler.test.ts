@@ -1544,17 +1544,20 @@ describe('voiceHandler — the self-mute and the speaking ring agree', () => {
     expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-2']));
   });
 
-  it('a self-mute switched on while not speaking, or sent again while muted, adds nothing to the ring', async () => {
+  it('a self-mute switched on while not speaking sends "not speaking" all the same; sent again while muted it adds nothing', async () => {
     const { io, handlers } = await inCall('sm-3');
     handlers.get('voice:speaking')!(true);
     handlers.get('voice:speaking')!(false);
     io._emit.mockClear();
+    // The latest state SENT says nothing of what was last broadcast (a "not
+    // speaking" can be held by the indicator's budget): a "not speaking"
+    // more is harmless
     handlers.get('voice:mute')!(true);
-    expect(speakingBroadcasts(io)).toEqual([]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-3', false)]);
 
     handlers.get('voice:speaking')!(true); // refused: muted
     handlers.get('voice:mute')!(true); // no change
-    expect(speakingBroadcasts(io)).toEqual([]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-3', false)]);
   });
 
   it('the deafen that implies the mute turns the ring off the same way', async () => {
@@ -1626,6 +1629,22 @@ describe('voiceHandler — the self-mute and the speaking ring agree', () => {
     expect(speakingBroadcasts(io)).toEqual([ring('sm-10', true), ring('sm-10', false)]);
     await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
     expect(speakingBroadcasts(io)).toHaveLength(2);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
+  });
+
+  it('on the owner node, a relayed participant\'s self-mute switched on while its latest state is "not speaking" turns the ring off too', async () => {
+    const io = createMockIO();
+    const shim = { id: 'shim-sm-11', data: { userId: 'sm-11' }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-sm-11', { selfMute: false, selfDeaf: false }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:produce', [{ kind: 'audio', rtpParameters: {} }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [false]);
+    io._emit.mockClear();
+    io.to.mockClear();
+
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [true]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-11', false)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-11']));
     await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
   });
 });
@@ -3584,6 +3603,20 @@ describe('voiceHandler — voice:speaking keeps the latest state over the rate l
     io._emit.mockClear();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a self-mute switched on while the budget holds a "not speaking" turns the lit ring off at once, not when the window ends', async () => {
+    const { io, handlers } = await joinedSpeaker('sp-7d');
+    toggles((s) => handlers.get('voice:speaking')!(s), 359); // ends on true
+    handlers.get('voice:speaking')!(true); // the 360th, the last the budget lets through
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    expect(speakingBroadcasts(io).at(-1)).toBe(true); // the ring is lit
+    handlers.get('voice:speaking')!(false); // held until the window ends
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    io._emit.mockClear();
+
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([false]);
   });
 
   it('a held "speaking" applied after the microphone producer closed is not broadcast', async () => {
