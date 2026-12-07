@@ -804,34 +804,50 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     expect(server.mute).toBe(false);
   });
 
-  it('a voice channel: two joins before the first answer (a transport restart, then the server\'s voice:rejoin); a press between the two answers is told at the second', async () => {
+  it('a voice channel: two joins before the first answer (a transport restart, then the server\'s voice:rejoin) that state different things: each answer is compared with the latest join', async () => {
     await joinVoiceChannel();
     holdsTheSession();
     transportCreated();
+    const joinsStatedMuted = () => socket.emit.mock.calls
+      .filter(([event]) => event === 'voice:join')
+      .map((call) => (call[2] as { selfMute: boolean }).selfMute);
+    const stateSentSince = (count: number) => socket.emit.mock.calls.slice(count)
+      .map((call) => call.slice(0, 2))
+      .filter(([event]) => event === 'voice:mute' || event === 'voice:deaf');
 
-    // Both joins go out before either is answered: each states the key up
+    // Both joins go out before either is answered: the first states the key
+    // up, the key is pressed, the second states the microphone open
     act(() => { store().handleVoiceRejoin('ch-1'); });
-    act(() => { store().handleVoiceRejoin('ch-1'); });
-    server.live = false;
-
-    // The first join's answer: nothing differs
-    holdsTheSession();
-    transportCreated();
-    expect(server.mute).toBe(true);
-
-    // The key pressed while the server replaces that session with the second
-    // join's, which it writes from what that join stated (the key up)
     server.live = false;
     press();
     expect(micTrack()!.enabled).toBe(true);
+    act(() => { store().handleVoiceRejoin('ch-1'); });
+    expect(joinsStatedMuted().slice(-2)).toEqual([true, false]);
+
+    // The first join's answer, for the session the server wrote from that
+    // join (muted): the microphone is as the latest join states it, so
+    // nothing is sent; the second join's session replaces this one
     server.mute = true;
     holdsTheSession();
-
-    // The second join's answer: the key holding the microphone open is told
+    let sent = socket.emit.mock.calls.length;
     transportCreated();
-    expect(server.mute).toBe(false);
-    expect(store().pttActive).toBe(true);
-    expect(shown()).toMatchObject({ off: false });
+    expect(stateSentSince(sent)).toEqual([]);
+
+    // The key let go while the server replaces that session with the second
+    // join's, which it writes from what that join stated (the microphone open)
+    server.live = false;
+    lift();
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(micTrack()!.enabled).toBe(false);
+    server.mute = false;
+    holdsTheSession();
+
+    // The second join's answer: the microphone closed since that join is told
+    sent = socket.emit.mock.calls.length;
+    transportCreated();
+    expect(stateSentSince(sent)).toEqual([['voice:mute', true]]);
+    expect(server.mute).toBe(true);
+    expectAgreement('the second join answered');
   });
 
   it('a voice channel: a moderator\'s mute the server keeps for the member is what it holds, and nothing more is sent', async () => {
