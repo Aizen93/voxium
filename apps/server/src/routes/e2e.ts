@@ -830,7 +830,10 @@ e2eRouter.get('/channels/:channelId/devices', rateLimitE2EStatus, async (req: Re
 // FRESH_SIGN_IN_PROOF_SECONDS ago. What destroys nothing needs none and is
 // answered as before, for every client: the first key, the key already
 // published (with or without device signatures), the first backup, the blob
-// already stored, a delete that finds nothing to delete. Without proof the
+// already stored, a delete that finds nothing to delete; except that every
+// request of these routes reads the session before its transaction (a read
+// that fails is a 500) and takes the account row (an account deleted
+// meanwhile is 404 User), whatever it turns out to need. Without proof the
 // answer is 403 KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE and nothing is written.
 // That refusal tells the session nothing it cannot read already: GET
 // /devices/me serves the published key, GET /backup the stored blob, GET
@@ -846,18 +849,21 @@ e2eRouter.get('/channels/:channelId/devices', rateLimitE2EStatus, async (req: Re
 // writes of its key and of its backups then run one after the other, each one
 // deciding on what the ones before it committed, a first write included,
 // which has no row of its own to lock; and an account deleted since the
-// request was authenticated is answered 404 User, where a publication used to
-// leave a key row behind (e2e_master_keys has no key to the account). Where
-// that stands in an account deletion's lock order (deleteAccountRows,
-// utils/accountDeletion.ts): the deletion takes the account row at its step 4
-// and reaches both backup tables only through the cascade of its user delete,
-// its last step, so for the backup routes this is the deletion's own order and
-// the later of the two waits for the other. The master key is deleted at its
-// step 3, before it takes the account row, so the publication takes the two
-// in the opposite order, as the registration takes the device rows: the two
-// CAN deadlock, PostgreSQL then aborts one of them, and both run under
+// request was authenticated is answered 404 User. Where that stands in an
+// account deletion's lock order (deleteAccountRows, utils/accountDeletion.ts):
+// the deletion takes the account row at its step 4 and reaches both backup
+// tables only through the cascade of its user delete, its last step, so for
+// the backup routes this is the deletion's own order and the later of the two
+// waits for the other. The master key is deleted at its step 3, before it
+// takes the account row, so the publication takes the two in the opposite
+// order, as the registration takes the device rows: the two CAN deadlock,
+// PostgreSQL then aborts one of them, and both run under
 // retryOnTransactionConflict; a retried publication waits for the deletion to
-// commit and then finds no account (404 User).
+// commit and then finds no account (404 User). The lock alone does not keep a
+// key row from outliving the account (e2e_master_keys has no key to it): a
+// publication that commits between the deletion's step 3 and its step 4
+// writes one, which the deletion then deletes a second time under the account
+// row, beside the device-registry row.
 
 /** The proof a request carries, read before its transaction. */
 interface KeyChangeProof {
@@ -983,17 +989,29 @@ e2eRouter.put('/master-key', rateLimitE2EApprove, async (req: Request, res: Resp
     // its cascade, hence the lock-wait budget.
     const result = await retryOnTransactionConflict(() => prisma.$transaction(async (tx) => {
       await lockOwnAccountRow(tx, userId);
-      const existing = await tx.e2EMasterKey.findUnique({ where: { userId }, select: { publicKey: true } });
+      const existing = await tx.e2EMasterKey.findUnique({
+        where: { userId },
+        select: { publicKey: true, signature: true },
+      });
       const replacing = existing !== null && existing !== undefined && existing.publicKey !== masterKey;
       // Read under the account row, which every other publication of this
       // account waits for: a key other than the published one replaces it,
       // and only with proof (refused, nothing is written).
       if (replacing) await requireKeyChangeProof(tx, req, proof);
+      // The published key sent again keeps its stored self-signature unless
+      // that one does not verify (stored before keys and signatures had to be
+      // canonical), which the one sent, verified above, then repairs. Ed25519
+      // signs deterministically and both strings are canonical, so a stored
+      // signature that verifies is the one sent anyway: keeping it only makes
+      // sure the same-key path, which needs no proof, never rewrites it.
+      const keepSignature =
+        existing !== null && existing !== undefined && !replacing &&
+        verifyEd25519Signature(existing.publicKey, e2eMasterCanonical(userId, existing.publicKey), existing.signature);
 
       const saved = await tx.e2EMasterKey.upsert({
         where: { userId },
         create: { userId, publicKey: masterKey, signature: masterSignature },
-        update: { publicKey: masterKey, signature: masterSignature },
+        update: keepSignature ? { publicKey: masterKey } : { publicKey: masterKey, signature: masterSignature },
       });
 
       // Replacing the master key is an account identity change: every stored

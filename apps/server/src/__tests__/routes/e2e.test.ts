@@ -5732,3 +5732,216 @@ describe("E2E routes — the account's key and its backups are replaced or delet
     });
   });
 });
+
+// ─── Keys and signatures only in their canonical form ───────────────────────
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * The same bytes in a form no client takes: the last character's spare bits
+ * set. Node's Buffer decodes it to exactly the bytes of the canonical string,
+ * which is what let it through before.
+ */
+function nonCanonical(b64: string): string {
+  const variant = b64.slice(0, -1) + B64_ALPHABET[B64_ALPHABET.indexOf(b64.slice(-1)) | 1];
+  expect(variant).not.toBe(b64);
+  expect(Buffer.from(variant, 'base64').equals(Buffer.from(b64, 'base64'))).toBe(true);
+  return variant;
+}
+
+describe('E2E routes — keys and signatures are taken only in their canonical form', () => {
+  type TestDevice = ReturnType<typeof makeTestDevice>;
+  const randomKey = () => unpadded(randomBytes(32).toString('base64'));
+
+  /** A registration whose every signature is made over the strings it carries, whatever their form. */
+  function registrationOver(d: TestDevice, curve25519Key: string, ed25519Key: string, otkKey = randomKey()) {
+    const preKey = (keyId: string, key: string) =>
+      ({ keyId, key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, curve25519Key, keyId, key)) });
+    return {
+      deviceId: DEVICE_A,
+      curve25519Key,
+      ed25519Key,
+      deviceSignature: d.signRaw(e2eDeviceCanonical('user-1', DEVICE_A, curve25519Key, ed25519Key)),
+      oneTimeKeys: [preKey('AAAAAQ', otkKey), preKey('AAAAAg', randomKey())],
+      fallbackKey: preKey('AAAAAw', randomKey()),
+    };
+  }
+
+  describe('PUT /devices', () => {
+    beforeEach(() => {
+      storedDevice(null);
+      vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+      vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-12-07') } as any);
+    });
+
+    it('registers what the cases below change, in its canonical form', async () => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      const res = await request(createApp()).put('/api/v1/e2e/devices').send(registrationOver(d, d.curve25519Key, d.ed25519Key));
+      expect(res.status).toBe(201);
+    });
+
+    const cases: Array<[string, (d: TestDevice) => object, string]> = [
+      ['the curve25519 key', (d) => registrationOver(d, nonCanonical(d.curve25519Key), d.ed25519Key), 'Invalid curve25519Key'],
+      ['the ed25519 key', (d) => registrationOver(d, d.curve25519Key, nonCanonical(d.ed25519Key)), 'Invalid ed25519Key'],
+      ['the device signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        return { ...body, deviceSignature: nonCanonical(body.deviceSignature) };
+      }, 'Invalid deviceSignature'],
+      ['a one-time key', (d) => registrationOver(d, d.curve25519Key, d.ed25519Key, nonCanonical(randomKey())), 'oneTimeKey: invalid key'],
+      ['a one-time key\'s signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        const [first, ...rest] = body.oneTimeKeys;
+        return { ...body, oneTimeKeys: [{ ...first, signature: nonCanonical(first.signature) }, ...rest] };
+      }, 'oneTimeKey: invalid signature'],
+      ['the fallback key', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        const key = nonCanonical(randomKey());
+        return {
+          ...body,
+          fallbackKey: { keyId: 'AAAAAw', key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, d.curve25519Key, 'AAAAAw', key)) },
+        };
+      }, 'fallbackKey: invalid key'],
+      ['the fallback key\'s signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        return { ...body, fallbackKey: { ...body.fallbackKey, signature: nonCanonical(body.fallbackKey.signature) } };
+      }, 'fallbackKey: invalid signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing read or written', async (_, build, error) => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      const res = await request(createApp()).put('/api/v1/e2e/devices').send(build(d));
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.findUnique).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
+      expect(prisma.e2EOneTimeKey.createMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /devices/me/keys', () => {
+    const preKey = (d: TestDevice, keyId: string, key: string) =>
+      ({ keyId, key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, d.curve25519Key, keyId, key)) });
+
+    const cases: Array<[string, (d: TestDevice) => object, string]> = [
+      ['a one-time key', (d) => ({ oneTimeKeys: [preKey(d, 'N1', nonCanonical(randomKey()))] }), 'oneTimeKey: invalid key'],
+      ['a one-time key\'s signature', (d) => {
+        const k = preKey(d, 'N1', randomKey());
+        return { oneTimeKeys: [{ ...k, signature: nonCanonical(k.signature) }] };
+      }, 'oneTimeKey: invalid signature'],
+      ['the fallback key', (d) => ({ fallbackKey: preKey(d, 'F1', nonCanonical(randomKey())) }), 'fallbackKey: invalid key'],
+      ['the fallback key\'s signature', (d) => {
+        const k = preKey(d, 'F1', randomKey());
+        return { fallbackKey: { ...k, signature: nonCanonical(k.signature) } };
+      }, 'fallbackKey: invalid signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing written', async (_, build, error) => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      vi.mocked(prisma.e2EDevice.findUnique).mockResolvedValue({
+        id: 'dev-1', curve25519Key: d.curve25519Key, ed25519Key: d.ed25519Key,
+      } as any);
+      const res = await request(createApp()).post('/api/v1/e2e/devices/me/keys').send({ deviceId: DEVICE_A, ...build(d) });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EOneTimeKey.createMany).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PUT /master-key', () => {
+    beforeEach(() => {
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.e2EMasterKey.upsert).mockResolvedValue({ updatedAt: new Date('2026-12-07T00:00:00Z') } as any);
+    });
+
+    const cases: Array<[string, () => object, string]> = [
+      ['the key', () => {
+        const master = makeTestMasterKey('user-1');
+        const masterKey = nonCanonical(master.masterKey);
+        return { masterKey, masterSignature: master.signRaw(e2eMasterCanonical('user-1', masterKey)) };
+      }, 'Invalid masterKey'],
+      ['its self-signature', () => {
+        const master = makeTestMasterKey('user-1');
+        return { masterKey: master.masterKey, masterSignature: nonCanonical(master.masterSignature) };
+      }, 'Invalid masterSignature'],
+      ['a device signature', () => {
+        const master = makeTestMasterKey('user-1');
+        const device = makeTestDevice('user-1', DEVICE_A);
+        signableDevices([{ id: 'row-a', deviceId: DEVICE_A, curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key }]);
+        const signature = nonCanonical(master.crossSign(DEVICE_A, device.curve25519Key, device.ed25519Key));
+        return { masterKey: master.masterKey, masterSignature: master.masterSignature, deviceSignatures: [{ deviceId: DEVICE_A, signature }] };
+      }, 'Invalid deviceSignatures[0].signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing read or written', async (_, build, error) => {
+      const res = await request(createApp()).put('/api/v1/e2e/master-key').send(build());
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+      expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EMasterKey.upsert).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+    });
+
+    it('the published key sent again with its signature is answered as before, and its stored signature is not written again', async () => {
+      const master = makeTestMasterKey('user-1');
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(
+        { publicKey: master.masterKey, signature: master.masterSignature } as any,
+      );
+
+      const res = await request(createApp())
+        .put('/api/v1/e2e/master-key')
+        .send({ masterKey: master.masterKey, masterSignature: master.masterSignature });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ masterKey: master.masterKey, masterSignature: master.masterSignature, signedDevices: 0 });
+      expect(stepUp.signedInRecently).toHaveBeenCalled();
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EMasterKey.upsert).toHaveBeenCalledWith(expect.objectContaining({
+        where: { userId: 'user-1' },
+        update: { publicKey: master.masterKey },
+      }));
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('a stored signature that does not verify (written before the canonical rule) is repaired by the one sent', async () => {
+      const master = makeTestMasterKey('user-1');
+      // the same bytes as the valid signature, stored in the form no client takes
+      const stored = nonCanonical(master.masterSignature);
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue({ publicKey: master.masterKey, signature: stored } as any);
+
+      const res = await request(createApp())
+        .put('/api/v1/e2e/master-key')
+        .send({ masterKey: master.masterKey, masterSignature: master.masterSignature });
+
+      expect(res.status).toBe(200);
+      expect(prisma.e2EMasterKey.upsert).toHaveBeenCalledWith(expect.objectContaining({
+        update: { publicKey: master.masterKey, signature: master.masterSignature },
+      }));
+      // still the same key: nothing is cleared and no proof is asked
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it('POST /devices/:deviceId/signature refuses a cross-signature in another form: 400, nothing read or written', async () => {
+    const master = makeTestMasterKey('user-1');
+    const device = makeTestDevice('user-1', DEVICE_B);
+    storedDevice({ id: 'row-b', curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key });
+    vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue({ publicKey: master.masterKey } as any);
+
+    const res = await request(createApp())
+      .post(`/api/v1/e2e/devices/${DEVICE_B}/signature`)
+      .send({ signature: nonCanonical(master.crossSign(DEVICE_B, device.curve25519Key, device.ed25519Key)) });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Invalid signature');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+  });
+});

@@ -332,8 +332,11 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // the step-up bucket bounds those, and a person who mistyped the password
   // must not find an approval closed for the hour once it is right. A request
   // refused for want of any proof keeps its point: it took the account row
-  // lock, and this bucket is what bounds how often a session can ask.
-  e2eApprove:     { keyPrefix: 'rl:e2eappr',   points: 30,  duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Approval' },
+  // lock, and this bucket is what bounds how often a session can ask. So it
+  // is keyed per account AND session (byUserSession), never per account: one
+  // session spending it leaves the account's other sessions their own, the
+  // reset, the backup changes and the approvals included.
+  e2eApprove:     { keyPrefix: 'rl:e2eappr',   points: 30,  duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Approval (per session)' },
   // Incoming webhooks. The execute endpoint is public and unauthenticated, so
   // it carries two buckets. Per WEBHOOK: 30/min, keyed on a webhook id that
   // has ALREADY passed token validation — an unvalidated id from the URL would
@@ -476,7 +479,7 @@ export async function resetRateLimit(name: string): Promise<void> {
  * The buckets keyed by byUserSession: a user id clears them by scan
  * (clearUserRateLimits).
  */
-const SESSION_KEYED_BUCKETS = ['sessionsRead', 'sessionRevoke'] as const;
+const SESSION_KEYED_BUCKETS = ['sessionsRead', 'sessionRevoke', 'e2eApprove'] as const;
 
 /**
  * Delete all rate limit keys for a specific user id, address or e-mail (the
@@ -1285,8 +1288,9 @@ export const rateLimitE2EScopeStates = createMiddleware('e2eScopeStates', byUser
  */
 export const E2E_APPROVE_NOT_COUNTED_LOCAL = 'e2eApproveNotCounted';
 /** Every request keeps its charge, except the refusals marked
- *  E2E_APPROVE_NOT_COUNTED_LOCAL (see e2eApprove in the table above). */
-export const rateLimitE2EApprove = createMiddleware('e2eApprove', byUserId, {
+ *  E2E_APPROVE_NOT_COUNTED_LOCAL (see e2eApprove in the table above). Keyed
+ *  per account and session (byUserSession). */
+export const rateLimitE2EApprove = createMiddleware('e2eApprove', byUserSession, {
   refundUnless: (res) => res.locals[E2E_APPROVE_NOT_COUNTED_LOCAL] !== true,
 });
 // Incoming webhooks. Mount the per-IP bucket FIRST on the execute route; mount

@@ -786,6 +786,11 @@ describe('a device is removed or added only with the account password, or a sign
 
 describe("the account's key and its backups are replaced or deleted only with the account password, or a sign-in minutes old (the real limiters)", () => {
   const sessrvk = (sid: string = SID) => consumed('rl:sessrvk', stepUpKey(sid));
+  /** The approval bucket's points of one session of user-1 (`<userId>|<sid>`). */
+  const approvals = (sid: string = SID) => consumed('rl:e2eappr', stepUpKey(sid));
+  /** A route's bucket, every key of user-1 together (the approval bucket is per session). */
+  const spent = (prefix: string) => [...store].filter(([key]) => key === `${prefix} user-1` || key.startsWith(`${prefix} user-1|`))
+    .reduce((sum, [, points]) => sum + points, 0);
   const NEEDS_PASSWORD = { success: false, error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE };
   const PASSWORD_REQUIRED = { success: false, error: 'Password is required' };
   const PASSWORD_INCORRECT = { success: false, error: 'Password is incorrect' };
@@ -986,8 +991,12 @@ describe("the account's key and its backups are replaced or deleted only with th
         [SID, 'user-1', FRESH_SIGN_IN_PROOF_SECONDS],
         ['sid-upgraded', 'user-1', FRESH_SIGN_IN_PROOF_SECONDS],
       ]);
-      // a refusal for want of proof keeps its point: it took the account row lock
-      expect(consumed(route.bucket)).toBe(3);
+      // a refusal for want of proof keeps its point: it took the account row
+      // lock; the approval bucket holds one per session
+      expect(spent(route.bucket)).toBe(3);
+      if (route.bucket === 'rl:e2eappr') {
+        for (const sid of [SID, 'sid-upgraded', 'nosid']) expect(approvals(sid), sid).toBe(1);
+      }
       expect([...store.keys()].filter((k) => k.startsWith('rl:sessrvk'))).toEqual([]);
     });
 
@@ -1011,7 +1020,7 @@ describe("the account's key and its backups are replaced or deleted only with th
       expect(sessionReads).toEqual([]);
       expect(sessrvk()).toBe(0);
       expect(rewards).toContain(`rl:sessrvk ${stepUpKey()}`);
-      expect(consumed(route.bucket)).toBe(1);
+      expect(spent(route.bucket)).toBe(1);
     });
 
     it('a password that is empty or not a string: 400 "Password is required", nothing read', async () => {
@@ -1035,7 +1044,7 @@ describe("the account's key and its backups are replaced or deleted only with th
       expect(sessrvk()).toBe(1);
       // the approval bucket gives a refusal for the password back; the
       // message-key delete's per-minute bucket keeps it
-      expect(consumed(route.bucket)).toBe(route.givesPasswordRefusalBack ? 0 : 1);
+      expect(spent(route.bucket)).toBe(route.givesPasswordRefusalBack ? 0 : 1);
     });
 
     it('a wrong password is answered the same whatever is stored, and checked even for a request that needs no proof', async () => {
@@ -1113,13 +1122,14 @@ describe("the account's key and its backups are replaced or deleted only with th
       expect(shut.body).toEqual(TOO_MANY);
     }
     expect(vi.mocked(bcrypt.compare).mock.calls.length).toBe(checks);
-    expect(consumed('rl:e2eappr')).toBe(0);
+    expect(spent('rl:e2eappr')).toBe(0);
 
     // another session of the account, signed in minutes ago, replaces the backup
     h.freshSids.add('sid-2');
     const res = await request(app).put('/api/v1/e2e/backup').set('x-test-sid', 'sid-2').send({ blob: BLOB });
     expect(res.status).toBe(200);
-    expect(consumed('rl:e2eappr')).toBe(1);
+    expect(approvals('sid-2')).toBe(1);
+    expect(approvals()).toBe(0);
   });
 
   it('a request refused for want of proof spends the approval bucket, which bounds how often a session asks: the 31st in an hour is 429', async () => {
@@ -1135,10 +1145,49 @@ describe("the account's key and its backups are replaced or deleted only with th
     expect(h.ran.filter((step) => step === 'backup delete')).toEqual([]);
   });
 
+  it('one session that spends the approval bucket leaves every other session of the account its own: a key replacement, a backup delete and an approval reach their routes there', async () => {
+    h.freshSids.clear();
+    storedBlob = STORED_BLOB;
+    const app = createApp();
+    for (let i = 0; i < pointsOf('e2eApprove'); i++) {
+      expect((await request(app).delete('/api/v1/e2e/backup')).status, `request ${i + 1}`).toBe(403);
+    }
+    expect(approvals()).toBe(pointsOf('e2eApprove'));
+    expect((await request(app).delete('/api/v1/e2e/backup')).status).toBe(429);
+
+    // another session of the account, with the password: nothing of the first one's spent hour is its
+    h.ran.length = 0;
+    const other = await request(app).delete('/api/v1/e2e/backup').set('x-test-sid', 'sid-2').send({ password: PASSWORD });
+    expect(other.status).toBe(200);
+    expect(h.ran).toContain('backup delete');
+    // the reset's publication: a key other than the one stored, with the password
+    storedKey = 'AAAAanotherAccountKeyPublishedBeforeThisOne0';
+    h.ran.length = 0;
+    const replacement = await request(app).put('/api/v1/e2e/master-key').set('x-test-sid', 'sid-2')
+      .send({ masterKey: KEY.masterKey, masterSignature: KEY.masterSignature, password: PASSWORD });
+    expect(replacement.status).toBe(200);
+    expect(h.ran).toContain('signatures cleared');
+    // an approval passes the limiter and is answered by its route (400 for its body, not 429)
+    const approval = await request(app).post('/api/v1/e2e/devices/device-aaaa1111/signature').set('x-test-sid', 'sid-2')
+      .send({ signature: 'nope' });
+    expect(approval.status).toBe(400);
+    expect(approvals('sid-2')).toBe(3);
+    // and a token that names no session has its own too
+    storedKey = KEY.masterKey;
+    const publication = await request(app).put('/api/v1/e2e/master-key').set('x-test-sid', 'none')
+      .send({ masterKey: KEY.masterKey, masterSignature: KEY.masterSignature });
+    expect(publication.status).toBe(200);
+    expect(approvals('nosid')).toBe(1);
+    // the session that spent its hour is still refused
+    expect((await request(app).delete('/api/v1/e2e/backup')).status).toBe(429);
+    expect([...store.keys()].filter((key) => key.startsWith('rl:e2eappr')).sort())
+      .toEqual(['rl:e2eappr user-1|nosid', 'rl:e2eappr user-1|sid-1', 'rl:e2eappr user-1|sid-2']);
+  });
+
   it('the cross-signature of a device is behind the same approval bucket and keeps every point, as before', async () => {
     // nothing of the route is read: it is refused for its body, after the limiter
     const res = await request(createApp()).post('/api/v1/e2e/devices/device-aaaa1111/signature').send({ signature: 'nope' });
     expect(res.status).toBe(400);
-    expect(consumed('rl:e2eappr')).toBe(1);
+    expect(approvals()).toBe(1);
   });
 });

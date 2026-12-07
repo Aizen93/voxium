@@ -1195,6 +1195,7 @@ describe('clearUserRateLimits — the admin tool reaches the account buckets too
       [{ MATCH: 'rl:whsigfail:clx1user|*', COUNT: 100 }],
       [{ MATCH: 'rl:sessread:clx1user|*', COUNT: 100 }],
       [{ MATCH: 'rl:sessrvk:clx1user|*', COUNT: 100 }],
+      [{ MATCH: 'rl:e2eappr:clx1user|*', COUNT: 100 }],
     ]);
     scanIterator.mockClear();
 
@@ -1220,6 +1221,7 @@ describe('clearUserRateLimits — the admin tool reaches the account buckets too
       [{ MATCH: 'rl:whsigfail:wh-1|*', COUNT: 100 }],
       [{ MATCH: 'rl:sessread:wh-1|*', COUNT: 100 }],
       [{ MATCH: 'rl:sessrvk:wh-1|*', COUNT: 100 }],
+      [{ MATCH: 'rl:e2eappr:wh-1|*', COUNT: 100 }],
     ]);
     for (const key of found) expect(del).toHaveBeenCalledWith(key);
     expect(del).toHaveBeenCalledWith('rl:whexec:wh-1');
@@ -1827,10 +1829,11 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
     expect([...store.keys()].filter((k) => k.startsWith('rl:sessread')).sort()).toEqual(['rl:sessread u-4|nosid', 'rl:sessread u-4|other-4', 'rl:sessread u-4|s-4']);
   });
 
-  it('the admin clear by user id removes both buckets\' keys of every session of that account, found by scan', async () => {
+  it('the admin clear by user id removes every per-session bucket\'s keys of every session of that account, found by scan', async () => {
     const found: Record<string, string[]> = {
       'rl:sessread:u-6|*': ['rl:sessread:u-6|s-a', 'rl:sessread:u-6|nosid'],
       'rl:sessrvk:u-6|*': ['rl:sessrvk:u-6|s-a', 'rl:sessrvk:u-6|s-b'],
+      'rl:e2eappr:u-6|*': ['rl:e2eappr:u-6|s-a', 'rl:e2eappr:u-6|nosid'],
     };
     const del = vi.fn(async () => 1);
     const scanIterator = vi.fn(async function* ({ MATCH }: { MATCH: string }) { yield found[MATCH] ?? []; });
@@ -1840,9 +1843,9 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
     const cleared = await mod.clearUserRateLimits('u-6');
 
     const scanned = scanIterator.mock.calls.map(([arg]) => arg.MATCH);
-    expect(scanned).toEqual(expect.arrayContaining(['rl:sessread:u-6|*', 'rl:sessrvk:u-6|*']));
+    expect(scanned).toEqual(expect.arrayContaining(['rl:sessread:u-6|*', 'rl:sessrvk:u-6|*', 'rl:e2eappr:u-6|*']));
     for (const keys of Object.values(found)) for (const key of keys) expect(del).toHaveBeenCalledWith(key);
-    expect(cleared).toBeGreaterThanOrEqual(4);
+    expect(cleared).toBeGreaterThanOrEqual(6);
     // Never for a key that is no opaque id: no glob reaches a pattern
     scanIterator.mockClear();
     await mod.clearUserRateLimits('u-6|*');

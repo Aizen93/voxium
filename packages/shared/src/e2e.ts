@@ -239,10 +239,24 @@ export function isE2EScopeStatesScope(scope: unknown): scope is string {
   return OPAQUE_ID_RE.test(scope);
 }
 
-/** 32-byte key, unpadded standard base64 (vodozemac canonical encoding). */
-export const E2E_KEY_B64_RE = /^[A-Za-z0-9+/]{43}$/;
-/** 64-byte Ed25519 signature, unpadded standard base64. */
-export const E2E_SIGNATURE_B64_RE = /^[A-Za-z0-9+/]{86}$/;
+/*
+ * Keys and signatures are taken only in their CANONICAL unpadded standard
+ * base64 form: the one string that decoding and encoding again (without
+ * padding) gives back. 43 characters carry 258 bits for a 32-byte key and 86
+ * carry 516 for a 64-byte signature, so the last character holds 2 (key) or 4
+ * (signature) bits past the data. A lenient decoder (Node's Buffer) drops
+ * them, vodozemac's refuses them when they are not zero: a string with them
+ * set would pass a server check and be refused by every client, which would
+ * then read a valid key or signature as missing. So the last character is
+ * restricted to the values whose spare bits are zero: the multiples of 4
+ * (A E I M Q U Y c g k o s w 0 4 8) for a key, of 16 (A Q g w) for a
+ * signature. Every validator of these fields reads these two patterns, the
+ * server's signature check included (utils/e2eVerify.ts).
+ */
+/** 32-byte key, canonical unpadded standard base64 (vodozemac's encoding). */
+export const E2E_KEY_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
+/** 64-byte Ed25519 signature, canonical unpadded standard base64. */
+export const E2E_SIGNATURE_B64_RE = /^[A-Za-z0-9+/]{85}[AQgw]$/;
 /** vodozemac KeyId, unpadded standard base64 (short). */
 export const E2E_KEY_ID_B64_RE = /^[A-Za-z0-9+/]{1,32}$/;
 /** Client-generated device id — stable per install, URL-safe. */
