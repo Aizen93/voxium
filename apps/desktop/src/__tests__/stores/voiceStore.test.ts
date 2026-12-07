@@ -943,6 +943,12 @@ describe('voiceStore', () => {
   });
 
   describe('updateUserState — server-deafen enforcement (HIGH-12)', () => {
+    // Reset here, not at the end of a test body: a failing assertion would
+    // otherwise leave the session and the record set for the tests after it
+    afterEach(() => {
+      useVoiceStore.setState({ activeChannelId: null, deafenedByModerator: false });
+    });
+
     it('mutes every remote audio element when the local user is server-deafened', () => {
       const micAudio = fakeAudioElement();
       const screenAudio = fakeAudioElement();
@@ -966,7 +972,6 @@ describe('voiceStore', () => {
       expect(screenAudio.muted).toBe(true);
       expect(useVoiceStore.getState().selfDeaf).toBe(true);
       expect(useVoiceStore.getState().deafenedByModerator).toBe(true);
-      useVoiceStore.setState({ activeChannelId: null, deafenedByModerator: false });
     });
 
     it('restores hearing when the server-deafen is lifted (un-deafen)', () => {
@@ -989,7 +994,6 @@ describe('voiceStore', () => {
       expect(micAudio.muted).toBe(false);
       expect(useVoiceStore.getState().selfDeaf).toBe(false);
       expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
-      useVoiceStore.setState({ activeChannelId: null });
     });
 
     it('does NOT force-undeafen a self-deafened user on unrelated state updates', () => {
@@ -997,6 +1001,10 @@ describe('voiceStore', () => {
       micAudio.muted = true;
       useVoiceStore.setState({
         localUserId: 'me',
+        // The update concerns the voice session this client holds: it is the
+        // rule itself, not the channel check, that leaves the deafen alone
+        activeChannelId: 'ch-1',
+        selfMute: true,
         selfDeaf: true, // user's own choice — was never server-deafened
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: true, selfDeaf: true, serverMuted: false, serverDeafened: false, speaking: false },
@@ -1009,6 +1017,7 @@ describe('voiceStore', () => {
 
       expect(micAudio.muted).toBe(true);
       expect(useVoiceStore.getState().selfDeaf).toBe(true);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
     });
 
     it('pauses only the mic producer when server-muted', () => {
