@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Ban, ShieldOff, Trash2, Globe, ShieldCheck, ShieldMinus, Heart, Sparkles, Crown, Server as ServerIcon } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 import { useAdminStore } from '../stores/adminStore';
@@ -7,7 +7,7 @@ import { AdminConfirmModal } from './AdminConfirmModal';
 import { AdminDeleteUserModal } from './AdminDeleteUserModal';
 import { DirectoryChips } from './DirectoryChips';
 import { toast } from '../stores/toastStore';
-import { logMessage } from '../utils/apiError';
+import { logMessage, failureMessage } from '../utils/apiError';
 
 interface Props {
   userId: string;
@@ -26,6 +26,8 @@ export function AdminUserDetail({ userId, onBack }: Props) {
   const [confirmAction, setConfirmAction] = useState<'ban' | 'unban' | 'delete' | 'deleteWithTransfer' | 'promote' | 'demote' | null>(null);
   const [banReason, setBanReason] = useState('');
   const [banIps, setBanIps] = useState(false);
+  const [banning, setBanning] = useState(false);
+  const banningRef = useRef(false);
 
   useEffect(() => {
     fetchUserDetail(userId);
@@ -213,8 +215,8 @@ export function AdminUserDetail({ userId, onBack }: Props) {
                   await toggleSupporter(selectedUser.id, !selectedUser.isSupporter);
                   await fetchUserDetail(selectedUser.id);
                   toast.success(selectedUser.isSupporter ? 'Supporter badge removed' : 'Supporter badge granted');
-                } catch {
-                  toast.error('Failed to update supporter status');
+                } catch (err) {
+                  toast.error(failureMessage(err, 'Failed to update supporter status'));
                 }
               }}
               className={`flex items-center gap-2 px-4 py-2 text-sm rounded-md ${
@@ -241,8 +243,8 @@ export function AdminUserDetail({ userId, onBack }: Props) {
                         await toggleSupporter(selectedUser.id, true, value);
                         await fetchUserDetail(selectedUser.id);
                         toast.success(`Supporter tier set to ${label}`);
-                      } catch {
-                        toast.error('Failed to update supporter tier');
+                      } catch (err) {
+                        toast.error(failureMessage(err, 'Failed to update supporter tier'));
                       }
                     }}
                     className={`flex items-center gap-1 px-2 py-1 text-xs rounded-md transition-colors ${
@@ -338,7 +340,12 @@ export function AdminUserDetail({ userId, onBack }: Props) {
             <div className="flex justify-end gap-3 mt-6">
               <button onClick={() => setConfirmAction(null)} className="px-4 py-2 text-sm rounded-md bg-vox-bg-hover text-vox-text-secondary">Cancel</button>
               <button
+                aria-disabled={banning}
                 onClick={async () => {
+                  // One request at a time: a ban can wait minutes, a second click must not send a second one
+                  if (banningRef.current) return;
+                  banningRef.current = true;
+                  setBanning(true);
                   try {
                     await banUser(selectedUser!.id, banReason || undefined, banIps);
                     toast.success('User banned');
@@ -347,9 +354,13 @@ export function AdminUserDetail({ userId, onBack }: Props) {
                     setConfirmAction(null);
                     fetchUserDetail(userId);
                     reloadOwnedServers();
-                  } catch { toast.error('Failed to ban user'); }
+                  } catch (err) { toast.error(failureMessage(err, 'Failed to ban user')); }
+                  finally {
+                    banningRef.current = false;
+                    setBanning(false);
+                  }
                 }}
-                className="px-4 py-2 text-sm rounded-md bg-vox-accent-danger text-white hover:bg-red-600"
+                className={`px-4 py-2 text-sm rounded-md bg-vox-accent-danger text-white hover:bg-red-600 ${banning ? 'opacity-60 cursor-wait' : ''}`}
               >
                 Ban
               </button>
@@ -371,7 +382,7 @@ export function AdminUserDetail({ userId, onBack }: Props) {
               toast.success('User unbanned');
               fetchUserDetail(userId);
               reloadOwnedServers();
-            } catch { toast.error('Failed to unban user'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to unban user')); }
             setConfirmAction(null);
           }}
           onCancel={() => setConfirmAction(null)}
@@ -390,7 +401,7 @@ export function AdminUserDetail({ userId, onBack }: Props) {
               await deleteUser(selectedUser!.id);
               toast.success('User deleted');
               onBack();
-            } catch { toast.error('Failed to delete user'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to delete user')); }
             setConfirmAction(null);
           }}
           onCancel={() => setConfirmAction(null)}
@@ -420,7 +431,7 @@ export function AdminUserDetail({ userId, onBack }: Props) {
               await updateUserRole(selectedUser!.id, 'admin');
               toast.success(`${selectedUser!.username} promoted to admin`);
               fetchUserDetail(userId);
-            } catch { toast.error('Failed to promote user'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to promote user')); }
             setConfirmAction(null);
           }}
           onCancel={() => setConfirmAction(null)}
@@ -437,7 +448,7 @@ export function AdminUserDetail({ userId, onBack }: Props) {
               await updateUserRole(selectedUser!.id, 'user');
               toast.success(`${selectedUser!.username} demoted to user`);
               fetchUserDetail(userId);
-            } catch { toast.error('Failed to demote user'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to demote user')); }
             setConfirmAction(null);
           }}
           onCancel={() => setConfirmAction(null)}

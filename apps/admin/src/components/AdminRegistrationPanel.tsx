@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { UserPlus, RefreshCw, AlertTriangle, Trash2, Eye } from 'lucide-react';
 import { api } from '../services/api';
+import { API_LONG_WORK_TIMEOUT_MS } from '../services/apiTimeouts';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { toast } from '../stores/toastStore';
-import { apiErrorMessage, logMessage } from '../utils/apiError';
+import { apiErrorMessage, failureMessage, logMessage } from '../utils/apiError';
 import { IP_RECORD_RETENTION_DAYS } from '@voxium/shared';
 
 interface RegistrationStats {
@@ -74,7 +75,8 @@ export function AdminRegistrationPanel() {
   const runSweep = useCallback(async (dryRun: boolean) => {
     setSweeping(true);
     try {
-      const { data } = await api.post(`/admin/registration/hygiene${dryRun ? '?dryRun=1' : ''}`);
+      // Long work: the sweep deletes in batches over every unverified account
+      const { data } = await api.post(`/admin/registration/hygiene${dryRun ? '?dryRun=1' : ''}`, undefined, { timeout: API_LONG_WORK_TIMEOUT_MS });
       const r = data.data as HygieneRun;
       const summary = `${r.deletedUsers} account${r.deletedUsers === 1 ? '' : 's'}, ${r.deletedAvatars} avatar${r.deletedAvatars === 1 ? '' : 's'}, ${r.deletedIpRecords} IP record${r.deletedIpRecords === 1 ? '' : 's'}`;
       if (dryRun) toast.success(`Dry run: would delete ${summary}`);
@@ -86,7 +88,7 @@ export function AdminRegistrationPanel() {
       const status = (err as { response?: { status?: number } }).response?.status;
       // The server says which: a sweep already running, or the job switched off
       if (status === 409) toast.error(apiErrorMessage(err, 'A sweep is already running. Try again shortly.'));
-      else toast.error('Failed to run the hygiene sweep');
+      else toast.error(failureMessage(err, 'Failed to run the hygiene sweep'));
     } finally {
       setSweeping(false);
       setConfirmSweep(false);
