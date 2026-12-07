@@ -2229,9 +2229,16 @@ async function createConsumerForUser(
  * room (so it always receives its own channel's events, even with unusual
  * permissions). Members who can VIEW keep that subscription once they are out
  * of the voice channel — normal room semantics — but a CONNECT-without-VIEW
- * socket must not keep receiving the room's events. EVERY way out goes through
- * here: a leave, and a join that ended before its session existed (no Router,
- * no transports, a seat lost at the cap), which has entered the room already.
+ * socket must not keep receiving the room's events. The ways out that ask
+ * here: every leave (a disconnect, an eviction, a deleted channel and a
+ * worker's death go through it), a join that ended before its session existed
+ * (no Router, no transports, a seat lost at the cap), which has entered the
+ * room already, a stale socket's own leave, and the local socket a newer
+ * socket of the same user evicted. Two do NOT ask: a channel this node lost
+ * to another owner (abandonLostChannel: its sessions are asked to join again
+ * and need the room; a socket of it that does not join again keeps the room
+ * until it disconnects), and an evicted socket that lives on another node
+ * (only its home node holds it). A space's deletion empties every room.
  * Fire-and-forget: a failed check leaves the socket subscribed until it
  * disconnects. The room is left only while the socket is still out of that
  * voice channel when the check answers: a join made meanwhile entered the
