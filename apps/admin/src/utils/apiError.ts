@@ -41,6 +41,19 @@ export function apiErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+/** How many leading path segments of a request a log line may name. */
+const LOGGED_PATH_SEGMENTS = 3;
+
+/**
+ * The first segments of a request's path: no query string, no fragment, and
+ * no scheme or host should a caller ever pass a whole address.
+ */
+function routeOf(url: string): string {
+  const path = url.split(/[?#]/)[0].replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '');
+  const segments = path.split('/').filter((s) => s !== '');
+  return `/${segments.slice(0, LOGGED_PATH_SEGMENTS).join('/')}`;
+}
+
 /**
  * The only form of a failed request that may reach the console: the server's
  * error sentence, else the error's own message, else the value as text. Never
@@ -49,15 +62,18 @@ export function apiErrorMessage(err: unknown, fallback: string): string {
  * of it.
  */
 export function logMessage(err: unknown): string {
-  // A timeout logs axios's own text ("timeout of N ms exceeded", the bound)
-  // and the method and path: the user's sentence would lose both. Never the
-  // query string, the body or the headers.
+  // A timeout logs axios's own text ("timeout of N ms exceeded", the bound),
+  // the method and which route it was: the user's sentence would lose all
+  // three. Of the path only its first three segments (`/admin/storage/files`,
+  // `/admin/users/<id>`): what follows can be a stored file's key, which
+  // holds the name its uploader chose. Never the query string, the body or
+  // the headers.
   if (isRequestTimeout(err)) {
     const e = err as { message?: unknown; config?: { method?: unknown; url?: unknown } };
     const text = typeof e.message === 'string' && e.message ? e.message : 'timeout';
     const method = typeof e.config?.method === 'string' ? e.config.method.toUpperCase() : null;
-    const url = typeof e.config?.url === 'string' ? e.config.url.split(/[?#]/)[0] : null;
-    return method && url ? `${text} (${method} ${url})` : text;
+    const route = typeof e.config?.url === 'string' ? routeOf(e.config.url) : null;
+    return method && route ? `${text} (${method} ${route})` : text;
   }
   return apiErrorMessage(err, err instanceof Error ? err.message : String(err));
 }

@@ -315,14 +315,31 @@ describe('a write that answered stands when its refresh fails', () => {
 });
 
 describe('logMessage for a timeout', () => {
-  it("logs axios's own text with the bound, the method and the path, never the query or the body", async () => {
+  it("logs axios's own text with the bound, the method and the route, never the query or the body", async () => {
     behave = timeOut;
     const err = await api.post('/admin/users/u1/ban?secret=1', { reason: 'private' }).catch((e: unknown) => e);
     const text = logMessage(err);
-    expect(text).toBe('timeout of 240000ms exceeded (POST /admin/users/u1/ban)');
+    expect(text).toBe('timeout of 240000ms exceeded (POST /admin/users/u1)');
     expect(text).not.toContain('secret');
     expect(text).not.toContain('private');
     expect(text).not.toContain('took too long');
+  });
+
+  it('names only the first three path segments: a stored file key (it holds the name its uploader chose) is never logged', async () => {
+    behave = timeOut;
+    const err = await api
+      .delete('/admin/storage/files/attachments/ch1/1700000000-payslip-march.pdf', { timeout: 600_000 })
+      .catch((e: unknown) => e);
+    const text = logMessage(err);
+    expect(text).toBe('timeout of 600000ms exceeded (DELETE /admin/storage/files)');
+    expect(text).not.toContain('payslip');
+  });
+
+  it('a whole address loses its scheme and host', () => {
+    const err = new AxiosError('timeout of 60000ms exceeded', AxiosError.ETIMEDOUT, {
+      method: 'get', url: 'https://example.test:8443/api/v1/admin/stats?x=1',
+    } as never);
+    expect(logMessage(err)).toBe('timeout of 60000ms exceeded (GET /api/v1/admin)');
   });
 
   it('a timeout with no config logs only the text', () => {
