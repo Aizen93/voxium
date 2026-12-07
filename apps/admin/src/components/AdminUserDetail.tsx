@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Ban, ShieldOff, Trash2, Globe, ShieldCheck, ShieldMinus, Heart, Sparkles, Crown, Server as ServerIcon } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 import { useAdminStore } from '../stores/adminStore';
@@ -26,6 +26,8 @@ export function AdminUserDetail({ userId, onBack }: Props) {
   const [confirmAction, setConfirmAction] = useState<'ban' | 'unban' | 'delete' | 'deleteWithTransfer' | 'promote' | 'demote' | null>(null);
   const [banReason, setBanReason] = useState('');
   const [banIps, setBanIps] = useState(false);
+  const [banning, setBanning] = useState(false);
+  const banningRef = useRef(false);
 
   useEffect(() => {
     fetchUserDetail(userId);
@@ -338,7 +340,12 @@ export function AdminUserDetail({ userId, onBack }: Props) {
             <div className="flex justify-end gap-3 mt-6">
               <button onClick={() => setConfirmAction(null)} className="px-4 py-2 text-sm rounded-md bg-vox-bg-hover text-vox-text-secondary">Cancel</button>
               <button
+                aria-disabled={banning}
                 onClick={async () => {
+                  // One request at a time: a ban can wait minutes, a second click must not send a second one
+                  if (banningRef.current) return;
+                  banningRef.current = true;
+                  setBanning(true);
                   try {
                     await banUser(selectedUser!.id, banReason || undefined, banIps);
                     toast.success('User banned');
@@ -348,8 +355,12 @@ export function AdminUserDetail({ userId, onBack }: Props) {
                     fetchUserDetail(userId);
                     reloadOwnedServers();
                   } catch (err) { toast.error(failureMessage(err, 'Failed to ban user')); }
+                  finally {
+                    banningRef.current = false;
+                    setBanning(false);
+                  }
                 }}
-                className="px-4 py-2 text-sm rounded-md bg-vox-accent-danger text-white hover:bg-red-600"
+                className={`px-4 py-2 text-sm rounded-md bg-vox-accent-danger text-white hover:bg-red-600 ${banning ? 'opacity-60 cursor-wait' : ''}`}
               >
                 Ban
               </button>

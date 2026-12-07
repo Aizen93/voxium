@@ -23,7 +23,7 @@ import { setTokens } from '../../services/tokenStorage';
 import { useAdminStore } from '../../stores/adminStore';
 import { useAuthStore } from '../../stores/authStore';
 import { AdminRegistrationPanel } from '../../components/AdminRegistrationPanel';
-import { REQUEST_TIMED_OUT_MESSAGE, READ_TIMED_OUT_MESSAGE, apiErrorMessage, failureMessage } from '../../utils/apiError';
+import { REQUEST_TIMED_OUT_MESSAGE, READ_TIMED_OUT_MESSAGE, apiErrorMessage, failureMessage, logMessage } from '../../utils/apiError';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -114,31 +114,49 @@ describe('api — every request carries a bound', () => {
     expect(last().headers.Authorization).toBeUndefined();
   });
 
-  it('a request sent again after a 401 keeps the bound it had (a read stays lowered, a long-work one stays long)', async () => {
-    setTokens('A1', 'R1', true);
-    const post = vi.spyOn(axios, 'post').mockResolvedValue({ data: { success: true, data: { accessToken: 'A2', refreshToken: 'R2' } } });
+  it('a request sent again after a 401 keeps the bound it had: a read, a long-work request and a default write each come back with their own', async () => {
+    const post = vi.spyOn(axios, 'post').mockImplementation(async () => ({
+      data: { success: true, data: { accessToken: 'A2', refreshToken: 'R2' } },
+    }));
     try {
-      let n = 0;
+      // The retry reuses the one config object, so what each attempt carried is noted as it is sent
+      let attempts: Array<{ url: string | undefined; bearer: unknown; timeout: number | undefined }> = [];
       behave = (config) => {
-        if ((config.headers.Authorization as string) === 'Bearer A1') {
-          n += 1;
-          throw new AxiosError('401', 'ERR_BAD_REQUEST', config, null, {
-            status: 401, statusText: '', headers: {}, config, data: { success: false, error: 'x' },
-          });
-        }
-        return { ok: true };
+        attempts.push({ url: config.url, bearer: config.headers.Authorization, timeout: config.timeout });
+        if ((config.headers.Authorization as string) === 'Bearer A2') return { ok: true };
+        throw new AxiosError('401', 'ERR_BAD_REQUEST', config, null, {
+          status: 401, statusText: '', headers: {}, config, data: { success: false, error: 'x' },
+        });
       };
-      await api.get('/admin/stats');
-      await api.post('/admin/storage/cleanup-orphans', undefined, { timeout: API_LONG_WORK_TIMEOUT_MS });
-      await api.post('/admin/ip-bans', {});
-      expect(n).toBe(1); // after the first renewal the stored token is fresh: only the first request went out with A1
-      const byUrl = (u: string) => sent.filter((c) => c.url === u).map((c) => c.timeout);
-      expect(byUrl('/admin/stats')).toEqual([API_READ_TIMEOUT_MS, API_READ_TIMEOUT_MS]);
-      expect(byUrl('/admin/ip-bans')).toEqual([API_WRITE_TIMEOUT_MS]);
-      expect(byUrl('/admin/storage/cleanup-orphans')).toEqual([API_LONG_WORK_TIMEOUT_MS]);
+      const cases: Array<[string, () => Promise<unknown>, number]> = [
+        ['/admin/stats-read', () => api.get('/admin/stats-read'), API_READ_TIMEOUT_MS],
+        ['/admin/storage/cleanup-orphans', () => api.post('/admin/storage/cleanup-orphans', undefined, { timeout: API_LONG_WORK_TIMEOUT_MS }), API_LONG_WORK_TIMEOUT_MS],
+        ['/admin/ip-bans', () => api.post('/admin/ip-bans', {}), API_WRITE_TIMEOUT_MS],
+      ];
+      for (const [url, run, bound] of cases) {
+        setTokens('A1', 'R1', true);
+        attempts = [];
+        await run();
+        const mine = attempts.filter((c) => c.url === url);
+        expect(mine.map((c) => c.bearer), url).toEqual(['Bearer A1', 'Bearer A2']);
+        expect(mine.map((c) => c.timeout), url).toEqual([bound, bound]);
+      }
     } finally {
       post.mockRestore();
     }
+  });
+
+  it('a skipAuth request that names no timeout takes the default of its method (the step runs before the skipAuth return)', async () => {
+    await api.get('/auth/x', { skipAuth: true });
+    expect(last().timeout).toBe(API_READ_TIMEOUT_MS);
+    await api.post('/auth/x', {}, { skipAuth: true });
+    expect(last().timeout).toBe(API_WRITE_TIMEOUT_MS);
+  });
+
+  it("the session restore's own request (a GET with sessionRestore) takes the read bound", async () => {
+    _resetSessionForTests();
+    await api.get('/auth/me', { sessionRestore: true });
+    expect(last().timeout).toBe(API_READ_TIMEOUT_MS);
   });
 
   it('a timeout rejects with the code isRequestTimeout reads; a browser abort does not', async () => {
@@ -171,6 +189,9 @@ describe('long work — each call site sends the long bound', () => {
     ['fetchTopUploaders', () => state().fetchTopUploaders(), 'GET', '/admin/storage/top-uploaders'],
     ['fetchStorageFiles', () => state().fetchStorageFiles(1), 'GET', '/admin/storage/files'],
     ['cleanupOrphans', () => state().cleanupOrphans(), 'POST', '/admin/storage/cleanup-orphans'],
+    ['fetchStats', () => state().fetchStats(), 'GET', '/admin/stats'],
+    ['fetchTopServers', () => state().fetchTopServers(), 'GET', '/admin/top-servers'],
+    ['fetchServers', () => state().fetchServers(1), 'GET', '/admin/servers'],
     ['exportUsers', () => state().exportUsers(), 'GET', '/admin/export/users'],
     ['exportServers', () => state().exportServers(), 'GET', '/admin/export/servers'],
     ['exportBans', () => state().exportBans(), 'GET', '/admin/export/bans'],
@@ -204,8 +225,8 @@ describe('long work — each call site sends the long bound', () => {
   it('what is not long work stays on the default of its method (a ban, a list, a role change)', async () => {
     await state().banUser('u1', 'r', false);
     expect(lastOf('/admin/users/u1/ban')?.timeout).toBe(API_WRITE_TIMEOUT_MS);
-    await state().fetchServers(1);
-    expect(lastOf('/admin/servers')?.timeout).toBe(API_READ_TIMEOUT_MS);
+    await state().fetchUsers();
+    expect(lastOf('/admin/users')?.timeout).toBe(API_READ_TIMEOUT_MS);
     await state().updateUserRole('u1', 'admin');
     expect(lastOf('/admin/users/u1/role')?.timeout).toBe(API_WRITE_TIMEOUT_MS);
   });
@@ -261,5 +282,49 @@ describe('what the administrator reads when a request times out', () => {
     behave = timeOut;
     await useAdminStore.getState().deleteServerWebhook('w1', true);
     expect(toast.error).toHaveBeenCalledWith(REQUEST_TIMED_OUT_MESSAGE);
+  });
+});
+
+describe('a write that answered stands when its refresh fails', () => {
+  /** The write answers; every GET after it times out. */
+  const refreshTimesOut = () => {
+    behave = (config) => {
+      if (config.method === 'get') timeOut(config);
+      return { success: true, data: { deleted: 0, found: 0 } };
+    };
+  };
+
+  it.each([
+    ['deleteStorageFile', () => useAdminStore.getState().deleteStorageFile('avatars/a.webp')],
+    ['cleanupOrphans', () => useAdminStore.getState().cleanupOrphans()],
+    ['createAnnouncement', () => useAdminStore.getState().createAnnouncement({ title: 't', content: 'c' } as never)],
+    ['publishAnnouncement', () => useAdminStore.getState().publishAnnouncement('a1')],
+    ['deleteAnnouncement', () => useAdminStore.getState().deleteAnnouncement('a1')],
+  ])('%s resolves as a success and shows no failure', async (_name, run) => {
+    refreshTimesOut();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(run()).resolves.not.toThrow();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('logMessage for a timeout', () => {
+  it("logs axios's own text with the bound, the method and the path, never the query or the body", async () => {
+    behave = timeOut;
+    const err = await api.post('/admin/users/u1/ban?secret=1', { reason: 'private' }).catch((e: unknown) => e);
+    const text = logMessage(err);
+    expect(text).toBe('timeout of 240000ms exceeded (POST /admin/users/u1/ban)');
+    expect(text).not.toContain('secret');
+    expect(text).not.toContain('private');
+    expect(text).not.toContain('took too long');
+  });
+
+  it('a timeout with no config logs only the text', () => {
+    expect(logMessage(new AxiosError('timeout of 60000ms exceeded', AxiosError.ETIMEDOUT))).toBe('timeout of 60000ms exceeded');
   });
 });

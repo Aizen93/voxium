@@ -15,7 +15,10 @@
  *   long transaction, which gets 60 seconds plus 10 for a connection and is
  *   tried again only after a deadlock; four minutes is above three of those.
  * - Work the server does whole before it answers and whose length is the
- *   data's, not a budget's: ten minutes. Deleting an account or a space (the
+ *   data's, not a budget's: ten minutes. The dashboard's three reads that
+ *   aggregate over the whole messages table (the statistics, the top spaces,
+ *   the space list), which had no bound before and can pass a minute on a
+ *   large installation (a retry would time out again). Deleting an account or a space (the
  *   delete runs over every message it holds), deleting a webhook with its
  *   history, the four whole-table exports, the storage listings (they list
  *   the whole bucket), a manual run of the orphan clean-up or the

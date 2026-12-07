@@ -49,6 +49,16 @@ export function apiErrorMessage(err: unknown, fallback: string): string {
  * of it.
  */
 export function logMessage(err: unknown): string {
+  // A timeout logs axios's own text ("timeout of N ms exceeded", the bound)
+  // and the method and path: the user's sentence would lose both. Never the
+  // query string, the body or the headers.
+  if (isRequestTimeout(err)) {
+    const e = err as { message?: unknown; config?: { method?: unknown; url?: unknown } };
+    const text = typeof e.message === 'string' && e.message ? e.message : 'timeout';
+    const method = typeof e.config?.method === 'string' ? e.config.method.toUpperCase() : null;
+    const url = typeof e.config?.url === 'string' ? e.config.url.split(/[?#]/)[0] : null;
+    return method && url ? `${text} (${method} ${url})` : text;
+  }
   return apiErrorMessage(err, err instanceof Error ? err.message : String(err));
 }
 

@@ -6,7 +6,7 @@ import { AdminTable } from './AdminTable';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { AdminDeleteUserModal } from './AdminDeleteUserModal';
 import { toast } from '../stores/toastStore';
-import { failureMessage } from '../utils/apiError';
+import { failureMessage, logMessage } from '../utils/apiError';
 
 interface ConfirmAction {
   type: 'ban' | 'delete' | 'deleteWithTransfer';
@@ -86,7 +86,8 @@ export function AdminUserList({ onSelectUser }: { onSelectUser: (userId: string)
                   userId: user.id,
                   username: user.username,
                 });
-              } catch {
+              } catch (err) {
+                console.warn('Failed to read the owned spaces before a delete:', logMessage(err));
                 setConfirmAction({ type: 'delete', userId: user.id, username: user.username });
               }
             }}

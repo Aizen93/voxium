@@ -330,6 +330,20 @@ interface AdminState {
   exportIpBans: () => Promise<IpBanRecord[]>;
 }
 
+/**
+ * The write has answered and its success stands: the refetch that follows
+ * only brings a list up to date, so a failure of it (a timeout included) is
+ * logged by message and the list stays as it was, never reported as the
+ * write's failure.
+ */
+async function refreshAfterWrite(what: string, refresh: () => Promise<unknown>): Promise<void> {
+  try {
+    await refresh();
+  } catch (err) {
+    console.warn(`Failed to refresh ${what} after a change:`, logMessage(err));
+  }
+}
+
 export const useAdminStore = create<AdminState>((set, get) => ({
   stats: null,
   liveMetrics: null,
@@ -399,7 +413,8 @@ export const useAdminStore = create<AdminState>((set, get) => ({
 
   fetchStats: async () => {
     try {
-      const { data } = await api.get('/admin/stats');
+      // Long work: an unfiltered count of every message
+      const { data } = await api.get('/admin/stats', { timeout: API_LONG_WORK_TIMEOUT_MS });
       set({ stats: data.data });
     } catch {
       console.error('Failed to fetch admin stats');
@@ -435,7 +450,8 @@ export const useAdminStore = create<AdminState>((set, get) => ({
 
   fetchTopServers: async (limit = 10) => {
     try {
-      const { data } = await api.get(`/admin/top-servers?limit=${limit}`);
+      // Long work: every message joined to its channel and grouped by space
+      const { data } = await api.get(`/admin/top-servers?limit=${limit}`, { timeout: API_LONG_WORK_TIMEOUT_MS });
       set({ topServers: data.data });
     } catch {
       console.error('Failed to fetch top servers');
@@ -593,8 +609,10 @@ export const useAdminStore = create<AdminState>((set, get) => ({
     const seq = ++serversFetchSeq;
     set({ loading: true });
     try {
+      // Long work: a group-by over the listed spaces' messages
       const { data } = await api.get('/admin/servers', {
         params: { page: p, limit: 12, search: state.serversSearch, ...(state.serversListedOnly ? { listed: '1' } : {}) },
+        timeout: API_LONG_WORK_TIMEOUT_MS,
       });
       // A slower earlier answer must not paint over a newer filter or search
       if (seq !== serversFetchSeq) return;
@@ -684,17 +702,17 @@ export const useAdminStore = create<AdminState>((set, get) => ({
 
   createAnnouncement: async (body) => {
     await api.post('/admin/announcements', body);
-    await get().fetchAnnouncements(1);
+    await refreshAfterWrite('announcements', () => get().fetchAnnouncements(1));
   },
 
   publishAnnouncement: async (id) => {
     await api.post(`/admin/announcements/${id}/publish`);
-    await get().fetchAnnouncements();
+    await refreshAfterWrite('announcements', () => get().fetchAnnouncements());
   },
 
   deleteAnnouncement: async (id) => {
     await api.delete(`/admin/announcements/${id}`);
-    await get().fetchAnnouncements();
+    await refreshAfterWrite('announcements', () => get().fetchAnnouncements());
   },
 
   fetchReports: async (page?: number) => {
@@ -1208,13 +1226,13 @@ export const useAdminStore = create<AdminState>((set, get) => ({
 
   deleteStorageFile: async (key) => {
     await api.delete(`/admin/storage/files/${key}`);
-    await Promise.all([get().fetchStorageStats(), get().fetchStorageFiles()]);
+    await refreshAfterWrite('storage', () => Promise.all([get().fetchStorageStats(), get().fetchStorageFiles()]));
   },
 
   cleanupOrphans: async () => {
     // Long work: a sweep over the whole bucket, deleting in batches
     const { data } = await api.post<{ data: OrphanCleanupResult }>('/admin/storage/cleanup-orphans', undefined, { timeout: API_LONG_WORK_TIMEOUT_MS });
-    await Promise.all([get().fetchStorageStats(), get().fetchStorageFiles()]);
+    await refreshAfterWrite('storage', () => Promise.all([get().fetchStorageStats(), get().fetchStorageFiles()]));
     return data.data;
   },
 
