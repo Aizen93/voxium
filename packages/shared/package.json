@@ -10,7 +10,7 @@
     "dev": "tsc --watch"
   },
   "devDependencies": {
-    "@types/node": "^26.6.7",
+    "@types/node": "^26.6.11",
     "typescript": "^6.0.3"
   },
   "license": "SEE LICENSE IN LICENSE.md"
