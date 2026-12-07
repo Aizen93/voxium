@@ -2037,6 +2037,126 @@ describe('voiceHandler — private channel broadcasts (HIGH-8)', () => {
     expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-6');
     expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-6');
   });
+
+  describe('every way out of a voice channel asks the VIEW question', () => {
+    afterEach(() => {
+      vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    });
+
+    /** CONNECT is granted (the join's question); VIEW_CHANNEL (the question
+     *  asked on the way out) and anything else is not. */
+    function connectWithoutView() {
+      vi.mocked(hasChannelPermission).mockImplementation((async (...args: unknown[]) => args[3] === (1n << 14n)) as never);
+    }
+    const flushViewCheck = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    it('a join that ends at its Router: a socket without VIEW leaves the visibility room it had entered', async () => {
+      connectWithoutView();
+      vi.mocked(getOrCreateRouter).mockRejectedValueOnce(new Error('no worker'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-7', 'sock-h8-7');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-7');
+      await flushViewCheck();
+
+      expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'Voice server unavailable. Please try again later.' });
+      expect(socket.join).toHaveBeenCalledWith('channel:ch-h8-7');
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-7');
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-7');
+      errorSpy.mockRestore();
+    });
+
+    it('a join that ends at its transports: a socket without VIEW leaves the visibility room it had entered', async () => {
+      connectWithoutView();
+      vi.mocked(createWebRtcTransport).mockRejectedValueOnce(new Error('no port'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-8', 'sock-h8-8');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-8');
+      await flushViewCheck();
+
+      expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'Failed to create voice connection.' });
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-8');
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-8');
+      errorSpy.mockRestore();
+    });
+
+    it('a join that ends early keeps the visibility room for a socket that may VIEW the channel', async () => {
+      vi.mocked(getOrCreateRouter).mockRejectedValueOnce(new Error('no worker'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-9', 'sock-h8-9');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-9');
+      await flushViewCheck();
+
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-9');
+      expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-9');
+      errorSpy.mockRestore();
+    });
+
+    it('a participant without VIEW who joins the same channel again keeps the room of the new session, and loses it at the leave', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const { socket, handlers } = createMockSocket('h8-10', 'sock-h8-10');
+      handleVoiceEvents(io as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-10');
+      // The second join force-leaves the first session, which asks the VIEW
+      // question; its answer arrives once the socket is in the channel again
+      await handlers.get('voice:join')!('ch-h8-10');
+      await flushViewCheck();
+      expect(socket.data.voiceChannelId).toBe('ch-h8-10');
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-10');
+      expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-10');
+
+      handlers.get('voice:leave')!();
+      await flushViewCheck();
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-10');
+      await settleDepartures();
+    });
+
+    it('a second socket of the same user takes the session: the evicted socket without VIEW leaves the visibility room', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const first = createMockSocket('h8-11', 'sock-h8-11-a');
+      const second = createMockSocket('h8-11', 'sock-h8-11-b');
+      io.sockets.sockets.set(first.socket.id, first.socket);
+      handleVoiceEvents(io as any, first.socket as any);
+      handleVoiceEvents(io as any, second.socket as any);
+      await first.handlers.get('voice:join')!('ch-h8-11');
+
+      await second.handlers.get('voice:join')!('ch-h8-11');
+      await flushViewCheck();
+      expect(first.socket.data.voiceChannelId).toBeUndefined();
+      expect(first.socket.leave).toHaveBeenCalledWith('voice:ch-h8-11');
+      expect(first.socket.leave).toHaveBeenCalledWith('channel:ch-h8-11');
+      // The socket that holds the session keeps the room
+      expect(second.socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-11');
+      cleanupChannelVoice(io as any, 'ch-h8-11');
+    });
+
+    it('a stale socket whose session a newer socket holds leaves the visibility room at its own leave, without VIEW', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const first = createMockSocket('h8-12', 'sock-h8-12-a');
+      const second = createMockSocket('h8-12', 'sock-h8-12-b');
+      handleVoiceEvents(io as any, first.socket as any);
+      handleVoiceEvents(io as any, second.socket as any);
+      await first.handlers.get('voice:join')!('ch-h8-12');
+      // The newer socket takes the session; this node did not find the old
+      // socket (it is not in the mock's registry), so its own record stays
+      await second.handlers.get('voice:join')!('ch-h8-12');
+      await flushViewCheck();
+      expect(first.socket.data.voiceChannelId).toBe('ch-h8-12');
+      first.socket.leave.mockClear();
+
+      first.handlers.get('voice:leave')!();
+      await flushViewCheck();
+      expect(first.socket.leave).toHaveBeenCalledWith('voice:ch-h8-12');
+      expect(first.socket.leave).toHaveBeenCalledWith('channel:ch-h8-12');
+      expect(second.socket.data.voiceChannelId).toBe('ch-h8-12');
+      cleanupChannelVoice(io as any, 'ch-h8-12');
+    });
+  });
 });
 
 describe('voiceHandler — server-deafen enforcement (HIGH-12)', () => {
@@ -3644,6 +3764,36 @@ describe('voiceHandler — the voice user cap counts the other occupants', () =>
       expect(arrivalsAnnounced(io, 'cap5-b')).toBe(0);
       expect(arrivalsAnnounced(io, 'cap5-c')).toBe(1);
       cleanupChannelVoice(io as any, 'ch-cap-5');
+    });
+
+    it('a refused newcomer without VIEW leaves the visibility room its join had entered', async () => {
+      // CONNECT is granted; VIEW_CHANNEL, asked on the way out, is not
+      vi.mocked(hasChannelPermission).mockImplementation((async (...args: unknown[]) => args[3] === (1n << 14n)) as never);
+      try {
+        const io = createMockIO();
+        const a = participant(io, 'cap7-a', 'sock-cap7-a');
+        const b = participant(io, 'cap7-b', 'sock-cap7-b');
+        const c = participant(io, 'cap7-c', 'sock-cap7-c');
+        await a.handlers.get('voice:join')!('ch-cap-7');
+
+        const releaseRouter = parkNextRouter();
+        const bJoin = b.handlers.get('voice:join')!('ch-cap-7');
+        await flush();
+        await c.handlers.get('voice:join')!('ch-cap-7');
+        releaseRouter();
+        await bJoin;
+        await flush();
+
+        expect(b.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+        expect(b.socket.join).toHaveBeenCalledWith('channel:ch-cap-7');
+        expect(b.socket.leave).toHaveBeenCalledWith('channel:ch-cap-7');
+        // The two who hold a seat keep the room of their own channel
+        expect(a.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-7');
+        expect(c.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-7');
+        cleanupChannelVoice(io as any, 'ch-cap-7');
+      } finally {
+        vi.mocked(hasChannelPermission).mockResolvedValue(true);
+      }
     });
 
     it('lets a member re-joining at the cap back in when a newcomer took the seat meanwhile: one over the cap until someone leaves', async () => {

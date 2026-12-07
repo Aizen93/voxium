@@ -579,6 +579,7 @@ export function createVoiceHandlers(
       socket.emit('voice:error', { message: 'Voice server unavailable. Please try again later.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
+      dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
       return;
     }
 
@@ -597,6 +598,7 @@ export function createVoiceHandlers(
       socket.emit('voice:error', { message: 'Failed to create voice connection.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
+      dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
       return;
     }
 
@@ -628,10 +630,11 @@ export function createVoiceHandlers(
     // newcomer could pass it too. A newcomer is checked again against the
     // live occupants, in the same step as the insert, and refused like the
     // first check (its transports closed, the voice room left; the channel
-    // room stays, a viewer keeps its events). What its join set up stays for
-    // the channel, which still has occupants (at least the limit, which the
-    // first check found above zero): the map, its server, the secure mark,
-    // the router. A member who held a seat here is never refused: when
+    // room stays only for a socket that may view the channel). What its join
+    // set up stays for the channel, which still has occupants (at least the
+    // limit, which the first check found above zero): the map, its server,
+    // the secure mark, the router. A member who held a seat here is never
+    // refused: when
     // a newcomer took the seat meanwhile, the channel is one over the cap
     // until someone leaves. The cap is never exceeded by a newcomer, and a
     // member is never thrown out of their own call by a race.
@@ -645,6 +648,7 @@ export function createVoiceHandlers(
         recvTransport.close();
         socket.leave(`voice:${channelId}`);
         socket.data.voiceChannelId = undefined;
+        dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
         socket.emit('voice:error', { message: 'Voice channel is full' });
         return;
       }
@@ -2220,6 +2224,27 @@ async function createConsumerForUser(
 
 // ─── Leave / cleanup ────────────────────────────────────────────────────────
 
+/**
+ * voice:join force-joins the participant's socket to the channel's visibility
+ * room (so it always receives its own channel's events, even with unusual
+ * permissions). Members who can VIEW keep that subscription once they are out
+ * of the voice channel — normal room semantics — but a CONNECT-without-VIEW
+ * socket must not keep receiving the room's events. EVERY way out goes through
+ * here: a leave, and a join that ended before its session existed (no Router,
+ * no transports, a seat lost at the cap), which has entered the room already.
+ * Fire-and-forget: a failed check leaves the socket subscribed until it
+ * disconnects. The room is left only while the socket is still out of that
+ * voice channel when the check answers: a join made meanwhile entered the
+ * room for its own session, and must keep it.
+ */
+function dropChannelRoomUnlessViewer(socket: VoiceSocket, userId: string, channelId: string, serverId: string): void {
+  hasChannelPermission(userId, channelId, serverId, Permissions.VIEW_CHANNEL)
+    .then((canView) => {
+      if (!canView && socket.data.voiceChannelId !== channelId) socket.leave(`channel:${channelId}`);
+    })
+    .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, describeCaughtError(err)));
+}
+
 export function leaveCurrentVoiceChannel(
   io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
   socket: VoiceSocket,
@@ -2246,6 +2271,10 @@ export function leaveCurrentVoiceChannel(
   if (!force && ownerMedia && ownerMedia.socketId !== socket.id) {
     socket.leave(`voice:${channelId}`);
     if (socket.data.voiceChannelId === channelId) socket.data.voiceChannelId = undefined;
+    // This socket is out of the voice channel (the session lives on another
+    // socket of the same user): it keeps the visibility room only as a viewer
+    const staleServerId = channelServerMap.get(channelId);
+    if (staleServerId) dropChannelRoomUnlessViewer(socket, userId, channelId, staleServerId);
     return;
   }
 
@@ -2261,6 +2290,11 @@ export function leaveCurrentVoiceChannel(
     if (oldSocket) {
       oldSocket.leave(`voice:${channelId}`);
       oldSocket.data.voiceChannelId = undefined;
+      // The evicted socket is out of the voice channel too (another device of
+      // the same user, or a connection about to end): the visibility room
+      // stays only for a viewer
+      const evictedServerId = channelServerMap.get(channelId);
+      if (evictedServerId) dropChannelRoomUnlessViewer(oldSocket, userId, channelId, evictedServerId);
     }
     // If the evicted session belonged to a RELAYED participant, drop its
     // owner-side shim state so reconnect cycles don't accumulate stale shims.
@@ -2344,19 +2378,7 @@ export function leaveCurrentVoiceChannel(
   socket.leave(`voice:${channelId}`);
   socket.data.voiceChannelId = undefined;
 
-  // voice:join force-joins the participant's socket to the channel's visibility
-  // room (so it always receives its own channel's events, even with unusual
-  // permissions). Members who can VIEW keep that subscription after leaving —
-  // normal room semantics — but a CONNECT-without-VIEW participant must not
-  // keep receiving presence events. Fire-and-forget: a failed check just leaves
-  // the socket subscribed until disconnect, same as before this guard existed.
-  if (serverId) {
-    hasChannelPermission(userId, channelId, serverId, Permissions.VIEW_CHANNEL)
-      .then((canView) => {
-        if (!canView) socket.leave(`channel:${channelId}`);
-      })
-      .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, describeCaughtError(err)));
-  }
+  if (serverId) dropChannelRoomUnlessViewer(socket, userId, channelId, serverId);
 
   // Broadcast to the channel's visibility room (VIEW_CHANNEL-scoped), with the
   // E2E epoch of the session that left when it announced one (secure voice):
