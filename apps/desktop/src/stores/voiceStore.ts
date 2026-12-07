@@ -433,12 +433,12 @@ let dmRejoinSentUnder: number | null = null;
 // answered reaches a server that does not hold the session yet, which drops
 // it: the state the join stated stands there while the person's own controls
 // show another. Each join (a first join, a transport restart, a reconnect)
-// records the state it stated, and once the session exists (a voice
+// records the state it stated, and at every answer to a join (a voice
 // channel's transports arrive, a direct call confirms this account's place)
-// what differs is sent, once. This opens nothing: it tells the server what
+// what differs from it is sent. This opens nothing: it tells the server what
 // the microphone already is.
 
-/** The state the last join stated, until the session it asked for exists. */
+/** The state the latest join stated, until another join replaces it. */
 let joinStated: { kind: 'server' | 'dm'; session: number; mute: boolean; deaf: boolean } | null = null;
 
 function noteJoinStated(kind: 'server' | 'dm', mute: boolean, deaf: boolean): void {
@@ -446,17 +446,21 @@ function noteJoinStated(kind: 'server' | 'dm', mute: boolean, deaf: boolean): vo
 }
 
 /**
- * The session the last join asked for exists now: send what changed since
- * the join stated its state, once. A closed microphone is told before the
- * deafen, so it is never shown open; in a direct call the speaking state is
- * sent again while the microphone is open (the detector sends only changes,
- * and what it sent before the place existed was dropped).
+ * An answer to a join: the session exists on the server now. Send what the
+ * microphone and the deafen are now where they differ from what the LATEST
+ * join stated. The record is kept and never changed by what is sent here:
+ * two joins can go out before the first answer (a transport restart, then a
+ * voice:rejoin), and the server writes each join's session from that join's
+ * stated values, so each answer is compared with the latest join again (a
+ * state told twice is harmless). An answer of another kind of call, or of a
+ * session that has ended, sends nothing. A closed microphone is told before
+ * the deafen, so it is never shown open; in a direct call the speaking state
+ * is sent again while the microphone is open (the detector sends only
+ * changes, and what it sent before the place existed was dropped).
  */
 function sendStateTheJoinMissed(kind: 'server' | 'dm'): void {
   const stated = joinStated;
-  if (!stated || stated.kind !== kind) return;
-  joinStated = null;
-  if (stated.session !== voiceSessionGeneration) return;
+  if (!stated || stated.kind !== kind || stated.session !== voiceSessionGeneration) return;
   const socket = getSocket();
   if (!socket) return;
   const state = useVoiceStore.getState();
@@ -1900,8 +1904,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     const socket = getSocket();
     if (!socket) return;
 
-    // The session exists on the server from now on: what was sent to it
-    // before (and dropped) is told again, before the producer is made
+    // The session exists on the server from now on, written from what the
+    // latest join stated: what differs from it is told, before the producer
+    // is made
     sendStateTheJoinMissed('server');
 
     try {
@@ -3448,8 +3453,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     }
 
     // This account's own place, confirmed (a first join, or a re-join's
-    // rebind, which lists it again): the server holds it from now on, and
-    // what was sent to it before (and dropped) is told again
+    // rebind, which lists it again): the server holds it from now on,
+    // written from what the latest join stated, and what differs is told
     if (dmCallConversationId && user.id === localUserId) sendStateTheJoinMissed('dm');
 
     if (dmCallUsers.some((u) => u.id === user.id)) return;
