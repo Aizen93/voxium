@@ -224,13 +224,13 @@ describe('adminStore — server webhooks (moderation)', () => {
     useAdminStore.setState({ serverWebhooks: [WH], serverWebhooksServerId: 'srv-1' });
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 0 } } });
     await useAdminStore.getState().deleteServerWebhook('wh-1', false);
-    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1');
+    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1', { timeout: 600_000 });
     expect(toast.success).toHaveBeenLastCalledWith('Webhook deleted');
     expect(api.get).toHaveBeenLastCalledWith('/admin/servers/srv-1/webhooks');
 
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 3 } } });
     await useAdminStore.getState().deleteServerWebhook('wh-1', true);
-    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1?purge=1');
+    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1?purge=1', { timeout: 600_000 });
     expect(toast.success).toHaveBeenLastCalledWith('Webhook deleted with 3 messages');
 
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 1 } } });

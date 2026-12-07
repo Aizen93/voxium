@@ -6,6 +6,7 @@ import { AdminTable } from './AdminTable';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { AdminDeleteUserModal } from './AdminDeleteUserModal';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 
 interface ConfirmAction {
   type: 'ban' | 'delete' | 'deleteWithTransfer';
@@ -181,8 +182,8 @@ export function AdminUserList({ onSelectUser }: { onSelectUser: (userId: string)
               if (confirmAction.type === 'ban') await banUser(confirmAction.userId);
               else await deleteUser(confirmAction.userId);
               toast.success(`User ${confirmAction.type === 'ban' ? 'banned' : 'deleted'}`);
-            } catch {
-              toast.error(`Failed to ${confirmAction.type} user`);
+            } catch (err) {
+              toast.error(failureMessage(err, `Failed to ${confirmAction.type} user`));
             }
             setConfirmAction(null);
           }}

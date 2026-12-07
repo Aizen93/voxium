@@ -1,5 +1,6 @@
 import axios, { type InternalAxiosRequestConfig } from 'axios';
 import { getAccessToken } from './tokenStorage';
+import { API_WRITE_TIMEOUT_MS, defaultTimeoutFor } from './apiTimeouts';
 import {
   API_BASE, AccountChangedError, SessionLostError, bearerOf, currentSessionEpoch, isTabSignedIn, mayCarry,
   refreshAccessToken, reloadOntoStoredSession,
@@ -29,6 +30,13 @@ declare module 'axios' {
 export const api = axios.create({
   baseURL: API_BASE,
   withCredentials: true,
+  // Every request is bounded: a caller's own `timeout` (the sign-in steps, the
+  // long-work calls) stands, the rest take this and a read is lowered to its
+  // own bound by the request interceptor.
+  timeout: API_WRITE_TIMEOUT_MS,
+  // A timeout carries the code ETIMEDOUT, apart from a request the browser
+  // ended by itself (isRequestTimeout reads it).
+  transitional: { clarifyTimeoutError: true },
 });
 
 // Attach the stored access token, or the token the 401 path chose for the one
@@ -41,6 +49,11 @@ export const api = axios.create({
 // first sent in, so its 401 is never retried in a later session of this tab
 // (below).
 api.interceptors.request.use((config) => {
+  // A request that names no bound carries the client's default here: a read
+  // takes the shorter one. A caller's own value stands; a request sent again
+  // after a 401 keeps the bound it had (a lowered read no longer equals the
+  // default). Before the skipAuth return so every request is covered.
+  if (config.timeout === API_WRITE_TIMEOUT_MS) config.timeout = defaultTimeoutFor(config.method);
   if (config.skipAuth) return config;
   if (!isTabSignedIn() && !config.sessionRestore) throw new SessionLostError('This tab is not signed in');
   config._sessionEpoch ??= currentSessionEpoch();

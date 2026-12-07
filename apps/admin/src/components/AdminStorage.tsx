@@ -6,7 +6,7 @@ import { AdminTable } from './AdminTable';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { toast } from '../stores/toastStore';
 import axios from 'axios';
-import { apiErrorMessage } from '../utils/apiError';
+import { apiErrorMessage, failureMessage } from '../utils/apiError';
 import { ORPHAN_GRACE_DAYS } from '@voxium/shared';
 import type { StorageTopUploader } from '@voxium/shared';
 
@@ -73,8 +73,8 @@ export function AdminStorage() {
     try {
       await deleteStorageFile(deleteTarget.key);
       toast.success('File deleted');
-    } catch {
-      toast.error('Failed to delete file');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to delete file'));
     }
     setDeleteTarget(null);
   };
@@ -96,7 +96,7 @@ export function AdminStorage() {
       }
     } catch (err) {
       // A 409 is the server's own answer (a sweep already running, or the job switched off): say it
-      toast.error(axios.isAxiosError(err) && err.response?.status === 409 ? apiErrorMessage(err, 'Failed to cleanup orphans') : 'Failed to cleanup orphans');
+      toast.error(axios.isAxiosError(err) && err.response?.status === 409 ? apiErrorMessage(err, 'Failed to cleanup orphans') : failureMessage(err, 'Failed to cleanup orphans'));
     }
     setShowCleanup(false);
   };

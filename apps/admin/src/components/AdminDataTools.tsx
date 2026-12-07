@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Users, Server, ShieldBan, ShieldX, Download, Loader2 } from 'lucide-react';
 import { useAdminStore } from '../stores/adminStore';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 import { generateCSV, type CsvColumn } from '../utils/csv';
 
 // ─── CSV Utilities ──────────────────────────────────────────────────────────
@@ -111,8 +112,8 @@ export function AdminDataTools() {
       const csv = generateCSV(rows, card.columns);
       downloadCSV(csv, card.id);
       toast.success(`Exported ${rows.length} ${card.title.toLowerCase()}`);
-    } catch {
-      toast.error(`Failed to export ${card.title.toLowerCase()}`);
+    } catch (err) {
+      toast.error(failureMessage(err, `Failed to export ${card.title.toLowerCase()}`));
     } finally {
       setLoadingId(null);
     }
