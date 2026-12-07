@@ -937,6 +937,32 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     expectAgreement('joined under a moderator\'s deafen');
   });
 
+  it('a voice channel: a moderator\'s deafen without their mute in the answer still counts the self-mute the join re-applied with it', async () => {
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    // The deafen the server keeps for the member, and the mute it brought
+    Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
+    await joinVoiceChannel();
+    // The join stated the microphone open; the server re-applied the deafen,
+    // the self-mute and the self-deafen with it
+    expect(server).toMatchObject({ mute: true, deaf: true });
+    holdsTheSession();
+    // A moderator lifts the mute and keeps the deafen after the re-apply and
+    // before the answer: the row the answer comes with is deafened, not muted
+    server.moderatorMuted = false;
+    act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, false, true); });
+    expect(store()).toMatchObject({ selfMute: false, selfDeaf: true });
+    const sent = socket.emit.mock.calls.length;
+
+    transportCreated();
+    // The self-mute the server holds is told to end; the deafen it holds is
+    // the one the controls show, so it is not sent
+    expect(socket.emit.mock.calls.slice(sent).map((call) => call.slice(0, 2))
+      .filter(([event]) => event === 'voice:mute' || event === 'voice:deaf')).toEqual([['voice:mute', false]]);
+    expect(server).toMatchObject({ mute: false, deaf: true });
+    expect(shown().off).toBe(false);
+    expectDeafAgreement('answered deafened, not muted');
+  });
+
   it('a voice channel: a deafen, then the key pressed, while the join is answered: heard, shown deafened and not muted', async () => {
     await joinVoiceChannel();
     act(() => store().toggleDeaf());
