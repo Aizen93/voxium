@@ -589,6 +589,54 @@ describe('the push-to-talk key under a moderator\'s mute', () => {
     expect(repeat()).toBe(false);
     expect(lift()).toBe(false);
   });
+
+  it('a refused press held while the voice mode is switched away and back: the key is not left taken', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    expect(press()).toBe(true);
+    act(() => { useSettingsStore.setState({ voiceMode: 'voice_activity' }); });
+    act(() => { useSettingsStore.setState({ voiceMode: 'push_to_talk' }); });
+    // The key still down: its repeats and its release are anyone's
+    expect(repeat()).toBe(false);
+    expect(lift()).toBe(false);
+    expect(store().pttActive).toBe(false);
+    expect(micTrack()!.enabled).toBe(false);
+    expectAgreement('the mode switched away and back');
+  });
+
+  it('a refused press whose release never reached the page: once the moderator lifts the mute, a new press opens the microphone', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    expect(press()).toBe(true);
+    // Its release never reached the page (and the window kept its focus)
+    moderatorMutes(false);
+    expect(press()).toBe(true);
+    expect(store().pttActive).toBe(true);
+    expect(micTrack()!.enabled).toBe(true);
+    expectAgreement('a new press after the lift');
+    expect(lift()).toBe(true);
+    expectAgreement('released');
+  });
+
+  it('a refused press whose release never reached the page: a new press typed into a text field is a character there, with its repeats', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    expect(press()).toBe(true);
+    // Its release never reached the page; the next press lands in a text
+    // field, where a held key types at every repeat
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    field.focus();
+    try {
+      expect(press()).toBe(false);
+      expect(repeat()).toBe(false);
+      expect(repeat()).toBe(false);
+      expect(lift()).toBe(false);
+      expect(toast.warning).toHaveBeenCalledTimes(1);
+    } finally {
+      field.remove();
+    }
+  });
 });
 
 // ─── a moderator's mute sets the flag, and the server is told ─────────────
