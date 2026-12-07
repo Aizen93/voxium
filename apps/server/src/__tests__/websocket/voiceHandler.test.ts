@@ -346,7 +346,7 @@ describe('voiceHandler — voice:join', () => {
     expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'You are not a member of this server.' });
   });
 
-  it('does not emit full error when channel is empty (limit check requires existing users)', async () => {
+  it('does not emit full error when channel is empty and the limit is 1', async () => {
     vi.mocked(prisma.channel.findUnique).mockResolvedValueOnce({ serverId: 's1', type: 'voice' } as any);
     vi.mocked(prisma.serverMember.findUnique).mockResolvedValueOnce({ userId: 'user-1', serverId: 's1' } as any);
     vi.mocked(getEffectiveLimits).mockResolvedValueOnce({
@@ -357,8 +357,8 @@ describe('voiceHandler — voice:join', () => {
     });
     const handler = handlers.get('voice:join')!;
     await handler('channel-1');
-    // With no existing users in the channel, the limit check is bypassed
-    // (voiceChannelUsers.get(channelId) is undefined), so the "full" error is not emitted
+    // An empty channel holds no other occupant: 0 is below the limit of 1, so
+    // the "full" error is not emitted
     expect(socket.emit).not.toHaveBeenCalledWith('voice:error', { message: 'Voice channel is full' });
   });
 
@@ -3468,6 +3468,114 @@ describe('voiceHandler — session takeover notice', () => {
     expect(io._emit).not.toHaveBeenCalledWith('voice:error', expect.anything());
     await settleDepartures();
     expect(io._emit).toHaveBeenCalledWith('voice:user_left', { channelId: 'ch-L', userId: 'user-L' });
+  });
+});
+
+// ─── The voice user cap counts the other occupants ──────────────────────────
+// The occupants of a channel are keyed by user id and the cap is checked before
+// the force-leave, so a member's own session counted against them: at the cap
+// their re-join (a transport restart, the same account on a second device) was
+// answered 'Voice channel is full', which names no channel, and the client
+// left the call. The join replaces that session, so only the others count.
+describe('voiceHandler — the voice user cap counts the other occupants', () => {
+  const FULL = { message: 'Voice channel is full' };
+  const limitsWith = (maxVoiceUsersPerChannel: number) => ({
+    maxChannelsPerServer: 20,
+    maxVoiceUsersPerChannel,
+    maxCategoriesPerServer: 12,
+    maxMembersPerServer: 0,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(2));
+  });
+
+  afterEach(() => {
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(12));
+  });
+
+  function participant(io: ReturnType<typeof createMockIO>, userId: string, socketId: string) {
+    const created = createMockSocket(userId, socketId);
+    io.sockets.sockets.set(socketId, created.socket);
+    handleVoiceEvents(io as any, created.socket as any);
+    return created;
+  }
+
+  const transportsSentTo = (socket: { emit: ReturnType<typeof vi.fn> }) =>
+    socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:transport_created').length;
+
+  it('accepts the re-join of a member already in the channel at the cap', async () => {
+    const io = createMockIO();
+    const a = participant(io, 'cap-a', 'sock-cap-a');
+    const b = participant(io, 'cap-b', 'sock-cap-b');
+    await a.handlers.get('voice:join')!('ch-cap-1');
+    await b.handlers.get('voice:join')!('ch-cap-1');
+    expect(transportsSentTo(a.socket)).toBe(1);
+
+    // Two occupants, limit 2: the channel is full, and A joins it again
+    await a.handlers.get('voice:join')!('ch-cap-1');
+
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(a.socket)).toBe(2);
+    expect(a.socket.data.voiceChannelId).toBe('ch-cap-1');
+    cleanupChannelVoice(io as any, 'ch-cap-1');
+  });
+
+  it('still refuses another user at the cap', async () => {
+    const io = createMockIO();
+    const a = participant(io, 'cap2-a', 'sock-cap2-a');
+    const b = participant(io, 'cap2-b', 'sock-cap2-b');
+    const c = participant(io, 'cap2-c', 'sock-cap2-c');
+    await a.handlers.get('voice:join')!('ch-cap-2');
+    await b.handlers.get('voice:join')!('ch-cap-2');
+
+    await c.handlers.get('voice:join')!('ch-cap-2');
+
+    expect(c.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(c.socket)).toBe(0);
+    expect(c.socket.data.voiceChannelId).toBeUndefined();
+    // The two in the channel keep their sessions
+    expect(a.socket.data.voiceChannelId).toBe('ch-cap-2');
+    expect(b.socket.data.voiceChannelId).toBe('ch-cap-2');
+    cleanupChannelVoice(io as any, 'ch-cap-2');
+  });
+
+  it('accepts a second socket of the same user at the cap and tells the first its session moved', async () => {
+    const io = createMockIO();
+    const first = participant(io, 'cap3-a', 'sock-cap3-a1');
+    const b = participant(io, 'cap3-b', 'sock-cap3-b');
+    const second = participant(io, 'cap3-a', 'sock-cap3-a2');
+    await first.handlers.get('voice:join')!('ch-cap-3');
+    await b.handlers.get('voice:join')!('ch-cap-3');
+    io.to.mockClear();
+    io._emit.mockClear();
+
+    await second.handlers.get('voice:join')!('ch-cap-3');
+
+    expect(second.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(second.socket)).toBe(1);
+    expect(second.socket.data.voiceChannelId).toBe('ch-cap-3');
+    expect(io.to).toHaveBeenCalledWith('sock-cap3-a1');
+    expect(io._emit).toHaveBeenCalledWith('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId: 'ch-cap-3' });
+    expect(first.socket.data.voiceChannelId).toBeUndefined();
+    cleanupChannelVoice(io as any, 'ch-cap-3');
+  });
+
+  it('refuses a first join when the limit is 0', async () => {
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(0));
+    const io = createMockIO();
+    const a = participant(io, 'cap4-a', 'sock-cap4-a');
+
+    await a.handlers.get('voice:join')!('ch-cap-4');
+
+    expect(a.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(a.socket)).toBe(0);
+    expect(a.socket.data.voiceChannelId).toBeUndefined();
   });
 });
 

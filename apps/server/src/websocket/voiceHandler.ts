@@ -526,10 +526,17 @@ export function createVoiceHandlers(
       return;
     }
 
-    // Enforce max voice users per channel (dynamic limits)
+    // Enforce max voice users per channel (dynamic limits). The cap counts the
+    // OTHER occupants: the joiner's own session in this channel is replaced by
+    // this join (the force-leave below), so a re-join at the cap (a transport
+    // restart, a second device of the same account) is not refused for the
+    // seat it already holds. A limit of 0 still refuses everyone.
     const existingChannel = voiceChannelUsers.get(channelId);
     const limits = await getEffectiveLimits(channel.serverId);
-    if (existingChannel && existingChannel.size >= limits.maxVoiceUsersPerChannel) {
+    const otherOccupants = existingChannel
+      ? existingChannel.size - (existingChannel.has(userId) ? 1 : 0)
+      : 0;
+    if (otherOccupants >= limits.maxVoiceUsersPerChannel) {
       socket.emit('voice:error', { message: 'Voice channel is full' });
       return;
     }
