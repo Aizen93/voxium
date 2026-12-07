@@ -3,22 +3,36 @@ import { isRequestTimeout } from '../services/apiTimeouts';
 
 /**
  * What the administrator reads when a request got no answer within its bound.
- * The server may have finished the work (a ban, a delete) before the line
- * dropped, so the sentence says to check before repeating it.
+ * The server may have finished a WRITE (a ban, a delete) before the line
+ * dropped, so that sentence says to check before repeating it.
  */
 export const REQUEST_TIMED_OUT_MESSAGE = 'The request took too long and may or may not have been applied. Check before repeating it.';
+/** A timed-out READ changed nothing: the person simply tries again. */
+export const READ_TIMED_OUT_MESSAGE = 'The request took too long. Try again.';
+
+/**
+ * The timeout sentence that is true for the failed request, by its method as
+ * the error's own config records it (case-insensitive; no method is a GET).
+ * An error with no config counts as a write: the careful sentence.
+ */
+export function timeoutMessage(err: unknown): string {
+  const config = (err as { config?: { method?: unknown } } | null)?.config;
+  if (config === undefined || config === null) return REQUEST_TIMED_OUT_MESSAGE;
+  const method = typeof config.method === 'string' ? config.method.toLowerCase() : 'get';
+  return method === 'get' || method === 'head' ? READ_TIMED_OUT_MESSAGE : REQUEST_TIMED_OUT_MESSAGE;
+}
 
 /**
  * The sentence for a failed action whose own wording is fixed: the timeout
  * sentence when the request got no answer in time, else the action's own.
  */
 export function failureMessage(err: unknown, fallback: string): string {
-  return isRequestTimeout(err) ? REQUEST_TIMED_OUT_MESSAGE : fallback;
+  return isRequestTimeout(err) ? timeoutMessage(err) : fallback;
 }
 
 /** The timeout sentence, else the server's own error message when the response carried one, else the fallback. */
 export function apiErrorMessage(err: unknown, fallback: string): string {
-  if (isRequestTimeout(err)) return REQUEST_TIMED_OUT_MESSAGE;
+  if (isRequestTimeout(err)) return timeoutMessage(err);
   if (axios.isAxiosError(err)) {
     const data = err.response?.data as { error?: unknown; message?: unknown } | undefined;
     if (typeof data?.error === 'string' && data.error) return data.error;

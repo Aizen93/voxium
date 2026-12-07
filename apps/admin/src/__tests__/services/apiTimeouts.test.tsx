@@ -23,7 +23,7 @@ import { setTokens } from '../../services/tokenStorage';
 import { useAdminStore } from '../../stores/adminStore';
 import { useAuthStore } from '../../stores/authStore';
 import { AdminRegistrationPanel } from '../../components/AdminRegistrationPanel';
-import { REQUEST_TIMED_OUT_MESSAGE, apiErrorMessage, failureMessage } from '../../utils/apiError';
+import { REQUEST_TIMED_OUT_MESSAGE, READ_TIMED_OUT_MESSAGE, apiErrorMessage, failureMessage } from '../../utils/apiError';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -216,12 +216,45 @@ describe('what the administrator reads when a request times out', () => {
     expect(REQUEST_TIMED_OUT_MESSAGE).toBe('The request took too long and may or may not have been applied. Check before repeating it.');
   });
 
-  it('failureMessage and apiErrorMessage give it for a timeout and leave every other failure alone', () => {
-    const timeout = new AxiosError('timeout', AxiosError.ETIMEDOUT);
-    expect(failureMessage(timeout, 'Failed to ban user')).toBe(REQUEST_TIMED_OUT_MESSAGE);
-    expect(apiErrorMessage(timeout, 'Failed to ban user')).toBe(REQUEST_TIMED_OUT_MESSAGE);
+  it('the two sentences, word for word', () => {
+    expect(READ_TIMED_OUT_MESSAGE).toBe('The request took too long. Try again.');
+  });
+
+  it('a timed-out GET through the real client reads "try again", via apiErrorMessage and failureMessage', async () => {
+    behave = timeOut;
+    for (const method of ['get', 'head'] as const) {
+      const err = await api.request({ url: '/admin/stats', method }).catch((e: unknown) => e);
+      expect(apiErrorMessage(err, 'Failed')).toBe(READ_TIMED_OUT_MESSAGE);
+      expect(failureMessage(err, 'Failed')).toBe(READ_TIMED_OUT_MESSAGE);
+    }
+  });
+
+  it('a timed-out POST, PUT, PATCH and DELETE read the write sentence', async () => {
+    behave = timeOut;
+    for (const method of ['post', 'put', 'patch', 'delete'] as const) {
+      const err = await api.request({ url: '/admin/x', method }).catch((e: unknown) => e);
+      expect(apiErrorMessage(err, 'Failed')).toBe(REQUEST_TIMED_OUT_MESSAGE);
+      expect(failureMessage(err, 'Failed')).toBe(REQUEST_TIMED_OUT_MESSAGE);
+    }
+  });
+
+  it('the method is read case-insensitively; an error with no config, or a config with no method, is judged by the careful rule or as a GET', () => {
+    const upper = new AxiosError('t', AxiosError.ETIMEDOUT, { method: 'GET' } as InternalAxiosRequestConfig);
+    expect(failureMessage(upper, 'F')).toBe(READ_TIMED_OUT_MESSAGE);
+    expect(failureMessage(new AxiosError('t', AxiosError.ETIMEDOUT), 'F')).toBe(REQUEST_TIMED_OUT_MESSAGE);
+    expect(apiErrorMessage(new AxiosError('t', AxiosError.ETIMEDOUT), 'F')).toBe(REQUEST_TIMED_OUT_MESSAGE);
+    expect(failureMessage(new AxiosError('t', AxiosError.ETIMEDOUT, {} as InternalAxiosRequestConfig), 'F')).toBe(READ_TIMED_OUT_MESSAGE);
+  });
+
+  it('every other failure keeps its own wording', () => {
     expect(failureMessage(new AxiosError('x', AxiosError.ECONNABORTED), 'Failed to ban user')).toBe('Failed to ban user');
     expect(failureMessage(new Error('boom'), 'Failed to ban user')).toBe('Failed to ban user');
+  });
+
+  it('a read store action shows the read sentence as its toast (the webhook list times out)', async () => {
+    behave = timeOut;
+    await useAdminStore.getState().fetchServerWebhooks('s1');
+    expect(toast.error).toHaveBeenCalledWith(READ_TIMED_OUT_MESSAGE);
   });
 
   it('a store action that catches shows it through the real client (the webhook delete times out)', async () => {
