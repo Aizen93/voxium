@@ -21,8 +21,10 @@ import { createRoot, type Root } from 'react-dom/client';
  * indicator hook. The server is a small fake fed by the socket's emits: it
  * applies a join, a mute and a deafen as the real one does (a voice
  * channel's deafen mutes too, a direct call's does not; an un-mute under a
- * moderator's mute is refused) and drops what arrives before it holds the
- * session.
+ * moderator's mute, and an un-deafen under a moderator's deafen, are refused;
+ * a voice channel's join re-applies the moderator's mute or deafen it keeps,
+ * and lifting the moderator's deafen clears only that) and drops what
+ * arrives before it holds the session.
  */
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -156,7 +158,7 @@ function fakeMicProducer(id: string) {
 type FakeProducer = ReturnType<typeof fakeMicProducer>;
 
 /** What the server holds for this member, fed by the socket's emits. */
-const server = { live: true, mute: false, deaf: false, moderatorMuted: false };
+const server = { live: true, mute: false, deaf: false, moderatorMuted: false, moderatorDeafened: false };
 
 function serverReceives(event: string, ...args: unknown[]) {
   switch (event) {
@@ -165,6 +167,11 @@ function serverReceives(event: string, ...args: unknown[]) {
       const state = args[1] as { selfMute: boolean; selfDeaf: boolean };
       server.mute = state.selfMute;
       server.deaf = state.selfDeaf;
+      // A voice channel's join re-applies a moderator's mute or deafen the
+      // server keeps for the member: the self-mute with it, and for a
+      // deafen the self-deafen too
+      if (event === 'voice:join' && (server.moderatorMuted || server.moderatorDeafened)) server.mute = true;
+      if (event === 'voice:join' && server.moderatorDeafened) server.deaf = true;
       return;
     }
     case 'voice:mute':
@@ -178,6 +185,7 @@ function serverReceives(event: string, ...args: unknown[]) {
       return;
     case 'voice:deaf':
       if (!server.live) return;
+      if (args[0] === false && server.moderatorDeafened) return; // the server's own refusal
       server.deaf = args[0] as boolean;
       if (args[0] === true) server.mute = true; // a voice channel's deafen mutes too
       return;
@@ -282,6 +290,19 @@ const moderatorMutes = (muted: boolean) => {
   act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, muted, false); });
 };
 
+/** A moderator's deafen (their mute with it) or its lift, applied as the
+ *  server does and told to this client: the lift clears only the deafen. */
+const moderatorDeafens = (deafened: boolean) => {
+  server.moderatorDeafened = deafened;
+  if (deafened) server.moderatorMuted = true;
+  act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, server.moderatorMuted, deafened); });
+};
+
+/** The deafen the others are shown is the one the person's controls show. */
+function expectDeafAgreement(step: string) {
+  expect(server.deaf || server.moderatorDeafened, `${step}: the deafen the others are shown`).toBe(store().selfDeaf);
+}
+
 const switchDevice = async (deviceId: string) => {
   act(() => { (useSettingsStore.getState().setAudioInputDeviceId as (id: string) => void)(deviceId); });
   await flushAsync();
@@ -297,6 +318,7 @@ beforeEach(() => {
   server.mute = true;
   server.deaf = false;
   server.moderatorMuted = false;
+  server.moderatorDeafened = false;
   socket.emit.mockImplementation((event: string, ...args: unknown[]) => serverReceives(event, ...args));
   opens = [];
   Object.defineProperty(navigator, 'mediaDevices', {
@@ -716,24 +738,28 @@ describe('a deafen in a direct call', () => {
 
 // ─── what a join was not there to receive ────────────────────────────────
 
+/** The server answers the join: the session exists there from now on. */
+const holdsTheSession = () => { server.live = true; };
+
+/** The voice channel's answer: the transports are made, then nothing more. */
+function transportsMadeThenNothing() {
+  vi.mocked(Device).mockImplementation(function device() {
+    return { load: () => new Promise(() => {}) };
+  } as never);
+}
+
+async function joinVoiceChannel() {
+  await act(async () => { await store().joinChannel('ch-1', 'srv-1', { secure: false }); });
+  server.live = false; // the server is still preparing the session
+}
+
+const transportCreated = () => act(() => {
+  void store().handleTransportCreated({ routerRtpCapabilities: {}, sendTransport: {}, recvTransport: {} } as never);
+});
+
 describe('a mute, a deafen or a key press sent before the server holds the session', () => {
-  /** The server answers the join: the session exists there from now on. */
-  const holdsTheSession = () => { server.live = true; };
-
   beforeEach(() => {
-    // The voice channel's answer: the transports are made, then nothing more
-    vi.mocked(Device).mockImplementation(function device() {
-      return { load: () => new Promise(() => {}) };
-    } as never);
-  });
-
-  async function joinVoiceChannel() {
-    await act(async () => { await store().joinChannel('ch-1', 'srv-1', { secure: false }); });
-    server.live = false; // the server is still preparing the session
-  }
-
-  const transportCreated = () => act(() => {
-    void store().handleTransportCreated({ routerRtpCapabilities: {}, sendTransport: {}, recvTransport: {} } as never);
+    transportsMadeThenNothing();
   });
 
   it('a voice channel: a key pressed meanwhile is told again once the session exists', async () => {
@@ -946,6 +972,100 @@ describe('a mute, a deafen or a key press sent before the server holds the sessi
     const sent = socket.emit.mock.calls.length;
     act(() => store().addDMCallUser({ id: 'me', selfMute: true, selfDeaf: true } as never));
     expect(socket.emit.mock.calls.length).toBe(sent);
+  });
+});
+
+// ─── a moderator's deafen lifted ─────────────────────────────────────────
+
+describe('a moderator\'s deafen lifted: the server is told the self-deafen ends, the mute stays', () => {
+  beforeEach(() => {
+    transportsMadeThenNothing();
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+  });
+
+  /** The join's answer: the server tells this client the moderator's mute
+   *  or deafen it re-applied, then the transports arrive. */
+  function joinAnswered() {
+    holdsTheSession();
+    if (server.moderatorMuted || server.moderatorDeafened) {
+      act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, server.moderatorMuted, server.moderatorDeafened); });
+    }
+    transportCreated();
+  }
+
+  it('after a join under the deafen: the server ends not deafened and still muted, as the controls show', async () => {
+    // The deafen the server keeps for the member, and the mute it brought
+    Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
+    await joinVoiceChannel();
+    // The join stated the member hearing; the server re-applied the deafen
+    expect(server).toMatchObject({ mute: true, deaf: true });
+    joinAnswered();
+    expect(store()).toMatchObject({ selfMute: true, selfDeaf: true });
+    expectDeafAgreement('joined under the deafen');
+    expectAgreement('joined under the deafen');
+    const sent = socket.emit.mock.calls.length;
+
+    moderatorDeafens(false);
+    expect(socket.emit.mock.calls.slice(sent).map((call) => call.slice(0, 2))).toEqual([['voice:deaf', false]]);
+    expect(server).toMatchObject({ deaf: false, mute: true, moderatorMuted: true });
+    expect(store()).toMatchObject({ selfDeaf: false, selfMute: true });
+    expectDeafAgreement('the deafen lifted');
+    expectAgreement('the deafen lifted');
+  });
+
+  it('after a transport restart under a deafen given mid-session: the same', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    expect(server).toMatchObject({ mute: false, deaf: false });
+
+    moderatorDeafens(true);
+    // This client told its mute; the deafen is the moderator's alone
+    expect(server).toMatchObject({ mute: true, deaf: false });
+    expect(store()).toMatchObject({ selfMute: true, selfDeaf: true });
+    expectDeafAgreement('deafened by a moderator');
+
+    // The restart's join states the deafen the controls show
+    act(() => { store().handleVoiceRejoin('ch-1'); });
+    expect(server).toMatchObject({ mute: true, deaf: true });
+    server.live = false;
+    joinAnswered();
+    expectDeafAgreement('restarted under the deafen');
+
+    moderatorDeafens(false);
+    expect(server).toMatchObject({ deaf: false, mute: true, moderatorMuted: true });
+    expect(store()).toMatchObject({ selfDeaf: false, selfMute: true });
+    expectDeafAgreement('the deafen lifted');
+    expectAgreement('the deafen lifted');
+  });
+
+  it('a deafen given and lifted mid-session still ends agreed', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+
+    moderatorDeafens(true);
+    expectDeafAgreement('deafened by a moderator');
+    expectAgreement('deafened by a moderator');
+
+    moderatorDeafens(false);
+    expect(server).toMatchObject({ deaf: false, mute: true, moderatorMuted: true });
+    expect(store()).toMatchObject({ selfDeaf: false, selfMute: true });
+    expectDeafAgreement('the deafen lifted');
+    expectAgreement('the deafen lifted');
+  });
+
+  it('a lift that does not concern the session held (another channel) sends nothing', () => {
+    inVoiceChannel({ mute: false });
+    act(() => {
+      useVoiceStore.setState({
+        channelUsers: new Map([
+          ['ch-1', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
+          ['ch-other', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
+        ]),
+      });
+    });
+    act(() => { store().updateUserState('ch-other', 'me', false, false, true, true); });
+    act(() => { store().updateUserState('ch-other', 'me', false, false, true, false); });
+    expect(emitted()).not.toContainEqual(['voice:deaf', false]);
   });
 });
 

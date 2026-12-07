@@ -2500,6 +2500,15 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         // user would stay silenced after being un-deafened.
         get().remoteAudios.forEach((audio) => { audio.muted = false; });
         set({ selfDeaf: false });
+        // The server is told too: lifting the moderator's deafen clears only
+        // that, and the session's self-deafen it holds (set by a join under
+        // the deafen, which states it or has it re-applied) would otherwise
+        // keep the member shown deafened while their controls show them
+        // hearing. The mute is left as it is: the member's own, or the
+        // moderator's mute the deafen brought, which stays until lifted.
+        // Only for the session this client holds (the server applies the
+        // event to this socket's voice channel)
+        if (channelId === activeChannelId) getSocket()?.emit('voice:deaf', false);
       }
     }
   },
