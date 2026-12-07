@@ -443,14 +443,17 @@ describe('whatever else closes a microphone the key held open ends the hold', ()
 // ─── the key under a moderator's mute ────────────────────────────────────
 
 describe('the push-to-talk key under a moderator\'s mute', () => {
-  it('is refused as the unmute click is: one notice a press, the key left alone, nothing opened or sent', () => {
+  it('is refused as the unmute click is: one notice a press, nothing opened or sent; the press, its repeats and its release are taken', () => {
     inVoiceChannel({ mute: true });
     moderatorMutes(true);
     const sent = socket.emit.mock.calls.length;
 
-    expect(press()).toBe(false);
-    expect(repeat()).toBe(false);
-    expect(lift()).toBe(false);
+    expect(press()).toBe(true);
+    expect(repeat()).toBe(true);
+    expect(repeat()).toBe(true);
+    expect(repeat()).toBe(true);
+    expect(lift()).toBe(true);
+    expect(store().pttActive).toBe(false);
     expect(toast.warning).toHaveBeenCalledTimes(1);
     expect(toast.warning).toHaveBeenCalledWith('voice.toasts.mutedByModerator');
     expect(micTrack()!.enabled).toBe(false);
@@ -491,11 +494,78 @@ describe('the push-to-talk key under a moderator\'s mute', () => {
     expect(micTrack()!.enabled).toBe(false);
     expectAgreement('the re-join answered');
 
-    // The press taken before the answer is released as taken; the next one is refused
+    // The press taken before the answer is released as taken; the next one is refused, taken and holds nothing
     expect(lift()).toBe(true);
-    expect(press()).toBe(false);
+    expect(press()).toBe(true);
+    expect(store().pttActive).toBe(false);
+    expect(micTrack()!.enabled).toBe(false);
     expectAgreement('a press after the answer');
-    lift();
+    expect(lift()).toBe(true);
+  });
+
+  /**
+   * A key event on the focused element, as a browser dispatches it, followed
+   * by the browser's own activation of a focused button when the default was
+   * not prevented: Enter presses it at the key's press and at every repeat,
+   * Space at the release. The button here is the mute control: a press of it
+   * is another refused un-mute, with another notice.
+   */
+  function keyOnFocused(type: 'keydown' | 'keyup', code: 'Space' | 'Enter', repeat = false) {
+    const target = document.activeElement ?? document.body;
+    const event = new KeyboardEvent(type, { code, key: code === 'Space' ? ' ' : 'Enter', repeat, cancelable: true, bubbles: true });
+    act(() => { target.dispatchEvent(event); });
+    const activates = code === 'Enter' ? type === 'keydown' : type === 'keyup';
+    if (!event.defaultPrevented && activates && target instanceof HTMLButtonElement) act(() => { target.click(); });
+  }
+
+  it.each(['Space', 'Enter'] as const)('with %s bound and the mute button focused: the button is not pressed at the press, at a repeat or at the release', (code) => {
+    act(() => { useSettingsStore.setState({ pushToTalkKey: code }); });
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    const button = document.createElement('button');
+    const clicked = vi.fn(() => store().toggleMute());
+    button.addEventListener('click', clicked);
+    document.body.appendChild(button);
+    button.focus();
+    try {
+      keyOnFocused('keydown', code);
+      keyOnFocused('keydown', code, true);
+      keyOnFocused('keydown', code, true);
+      keyOnFocused('keyup', code);
+      expect(clicked).not.toHaveBeenCalled();
+      // One notice for the one press
+      expect(toast.warning).toHaveBeenCalledTimes(1);
+      expect(store().pttActive).toBe(false);
+      expect(micTrack()!.enabled).toBe(false);
+      expectAgreement('a refused press on the focused mute button');
+    } finally {
+      button.remove();
+    }
+  });
+
+  it('typed into a text field the key is a character there: left alone, and no notice', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    field.focus();
+    try {
+      expect(press()).toBe(false);
+      expect(repeat()).toBe(false);
+      expect(lift()).toBe(false);
+      expect(toast.warning).not.toHaveBeenCalled();
+    } finally {
+      field.remove();
+    }
+  });
+
+  it('a refused press let go while the window is away: the key is anyone\'s again', () => {
+    inVoiceChannel({ mute: true });
+    moderatorMutes(true);
+    expect(press()).toBe(true);
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    expect(repeat()).toBe(false);
+    expect(lift()).toBe(false);
   });
 });
 

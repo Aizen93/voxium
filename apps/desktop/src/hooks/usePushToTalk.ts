@@ -16,6 +16,8 @@ export function usePushToTalk() {
   const voiceMode = useSettingsStore((s) => s.voiceMode);
   const pushToTalkKey = useSettingsStore((s) => s.pushToTalkKey);
   const pressedRef = useRef(false);
+  /** A press refused under a moderator's mute, still down: taken, holding nothing. */
+  const refusedRef = useRef(false);
   const muteTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** The mute a release owes the server while its debounce runs, or null. */
   const owedMuteRef = useRef<(() => void) | null>(null);
@@ -81,18 +83,29 @@ export function usePushToTalk() {
         // repeat and Space at the release that follows one, and the button
         // focused is often the mute control the person has just clicked.
         // A mute clicked during the hold ends the hold, not this: the key
-        // stays taken until it is released
-        if (pressedRef.current) e.preventDefault();
+        // stays taken until it is released. A press refused under a
+        // moderator's mute stays taken the same way
+        if (pressedRef.current || refusedRef.current) e.preventDefault();
         return;
       }
+      // A new press decides afresh
+      refusedRef.current = false;
       if (isTextInput(document.activeElement)) return;
 
       const { activeChannelId, dmCallConversationId, localStream } = useVoiceStore.getState();
       // PTT overrides mute — no selfMute check. The key press temporarily unmutes.
       if ((!activeChannelId && !dmCallConversationId) || !localStream) return;
       // A moderator's mute is not the person's own: the press is refused as
-      // the unmute click is, and holds nothing
-      if (refusePushToTalkUnderServerMute()) return;
+      // the unmute click is (one notice a press) and holds nothing. It is
+      // taken all the same, with its repeats and its release: Enter would
+      // otherwise press the focused button at the press and at every repeat
+      // (often the mute control, each click another refused un-mute) and
+      // Space at the release
+      if (refusePushToTalkUnderServerMute()) {
+        e.preventDefault();
+        refusedRef.current = true;
+        return;
+      }
 
       e.preventDefault();
       pressedRef.current = true;
@@ -133,12 +146,15 @@ export function usePushToTalk() {
     function onKeyUp(e: KeyboardEvent) {
       if (e.code !== pushToTalkKey) return;
       // The release of a key that held the microphone open ends the
-      // transmission and does nothing else (see the repeats above)
-      if (pressedRef.current) e.preventDefault();
+      // transmission and does nothing else (see the repeats above); the
+      // release of a refused press does nothing at all
+      if (pressedRef.current || refusedRef.current) e.preventDefault();
+      refusedRef.current = false;
       release();
     }
 
     function onBlur() {
+      refusedRef.current = false;
       release();
     }
 
@@ -150,6 +166,7 @@ export function usePushToTalk() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
+      refusedRef.current = false;
       if (useSettingsStore.getState().voiceMode !== 'push_to_talk') {
         // The switch to voice activity (voiceStore's subscription to the
         // mode, which runs first) has already set the microphone by the
