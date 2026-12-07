@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { User } from '@voxium/shared';
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
+import { KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE, type User } from '@voxium/shared';
 
 // Translation KEYS, not copy — same reasoning as E2EControls.test.tsx: what
 // matters here is which branch renders, not how it is worded this week.
@@ -65,8 +66,11 @@ const AUTH_INITIAL = useAuthStore.getState();
 
 let container: HTMLDivElement;
 let root: Root;
-let createKeyBackup: Mock<(userId: string) => Promise<string>>;
-let deleteKeyBackup: Mock<(userId: string) => Promise<void>>;
+/** The account password, as typed in a confirmation. */
+const PASSWORD = 'typed-in-the-confirmation';
+let createKeyBackup: Mock<(userId: string, password?: string) => Promise<string>>;
+let deleteKeyBackup: Mock<(userId: string, password: string) => Promise<void>>;
+let resetAccountIdentity: Mock<(userId: string, password: string) => Promise<void>>;
 let restoreKeyBackup: Mock<(userId: string, recoveryKey: string) => Promise<void>>;
 let checkKeyBackupWrite: Mock<(userId: string) => Promise<E2EKeyBackupWriteCheck['outcome'] | null>>;
 let dismissKeyBackupWrite: Mock<(userId: string) => Promise<void>>;
@@ -94,8 +98,9 @@ const ownDevices = (overrides: Partial<E2EOwnDevices> = {}): E2EOwnDevices => ({
 
 beforeEach(() => {
   serviceStub.current = { linkingCode: () => 'WXYZ-2345' };
-  createKeyBackup = vi.fn<(userId: string) => Promise<string>>(async () => RECOVERY_KEY);
-  deleteKeyBackup = vi.fn<(userId: string) => Promise<void>>(async () => {});
+  createKeyBackup = vi.fn<(userId: string, password?: string) => Promise<string>>(async () => RECOVERY_KEY);
+  deleteKeyBackup = vi.fn<(userId: string, password: string) => Promise<void>>(async () => {});
+  resetAccountIdentity = vi.fn<(userId: string, password: string) => Promise<void>>(async () => {});
   restoreKeyBackup = vi.fn<(userId: string, recoveryKey: string) => Promise<void>>(async () => {});
   checkKeyBackupWrite = vi.fn<(userId: string) => Promise<E2EKeyBackupWriteCheck['outcome'] | null>>(
     async () => null
@@ -118,7 +123,7 @@ beforeEach(() => {
       dismissKeyBackupWrite,
       deleteKeyBackup,
       restoreKeyBackup,
-      resetAccountIdentity: vi.fn<(userId: string) => Promise<void>>(async () => {}),
+      resetAccountIdentity,
     },
     true
   );
@@ -170,6 +175,25 @@ async function type(el: HTMLInputElement, value: string) {
   });
 }
 
+/**
+ * The confirmations that carry the account password, by their test-id prefix:
+ * 'e2e-backup-replace' (a key held now stops working), 'e2e-backup-new-key'
+ * (a backup stored now is replaced), 'e2e-backup-delete', 'e2e-reset'.
+ */
+const confirmation = (prefix: string) => find(`[data-testid="${prefix}-confirm"]`);
+const passwordField = (prefix: string) => find(`[data-testid="${prefix}-password"]`) as HTMLInputElement | null;
+const confirmError = (prefix: string) => (find(`[data-testid="${prefix}-error"]`)?.textContent ?? '').trim();
+const confirmButton = (prefix: string) =>
+  confirmation(prefix)?.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+
+/** Types the password into the confirmation open under that prefix and confirms it. */
+async function confirmWith(prefix: string, password = PASSWORD) {
+  const field = passwordField(prefix);
+  expect(field, `no ${prefix} confirmation is open`).not.toBeNull();
+  await type(field!, password);
+  await click(confirmButton(prefix));
+}
+
 describe('shouldOfferKeyBackupRestore', () => {
   it('offers a restore only to a device that cannot approve, when a backup exists', () => {
     expect(shouldOfferKeyBackupRestore({ keyBackup: { exists: true }, canApprove: false })).toBe(true);
@@ -218,7 +242,9 @@ describe('E2EDevicesSection — setting up account recovery', () => {
 
     await click(button('e2e.backupCreateAction'));
 
-    expect(createKeyBackup).toHaveBeenCalledWith(USER_ID);
+    // nothing is stored: a first setup asks no password and sends none
+    expect(createKeyBackup.mock.calls).toEqual([[USER_ID]]);
+    expect(find('input[type="password"]')).toBeNull();
     expect(find('[data-testid="e2e-recovery-key"]')?.textContent).toBe(RECOVERY_KEY);
     expect(text()).toContain('e2e.backupKeyWarning');
 
@@ -268,7 +294,85 @@ describe('E2EDevicesSection — setting up account recovery', () => {
     expect(toastError).toHaveBeenCalledWith('e2e.backupCreateFailed');
     expect(toastSuccess).not.toHaveBeenCalled();
   });
+
+  it('asks the password when a backup was stored since the panel read none, says the key shown for it stops working, and reads it again', async () => {
+    // another device set recovery up meanwhile and showed its recovery key:
+    // the server replaces that backup only with the password
+    createKeyBackup.mockRejectedValueOnce(httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE));
+    useE2EStore.setState({
+      canApprove: true,
+      ownDevices: ownDevices({ canApprove: true }),
+      keyBackup: { exists: false, updatedAt: null },
+    });
+    render();
+    const loads = (useE2EStore.getState().loadKeyBackup as Mock).mock.calls.length;
+
+    await click(button('e2e.backupCreateAction'));
+
+    expect(confirmation('e2e-backup-replace')).not.toBeNull();
+    expect(text()).toContain('e2e.backupReplaceConfirm');
+    expect(text()).not.toContain('e2e.backupNewKeyConfirm');
+    expect(toastError).not.toHaveBeenCalled();
+    expect(useE2EStore.getState().loadKeyBackup).toHaveBeenCalledTimes(loads + 1);
+
+    await confirmWith('e2e-backup-replace');
+
+    expect(createKeyBackup.mock.calls).toEqual([[USER_ID], [USER_ID, PASSWORD]]);
+    expect(confirmation('e2e-backup-replace')).toBeNull();
+    expect(find('[data-testid="e2e-recovery-key"]')?.textContent).toBe(RECOVERY_KEY);
+  });
+
+  it('asks the password without that warning when a write of this device in doubt may be what was stored since', async () => {
+    // the notice of a write nobody confirmed found nothing stored; what the
+    // server holds now may be that write, which no key shown opens
+    createKeyBackup.mockRejectedValueOnce(httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE));
+    useE2EStore.setState({
+      canApprove: true,
+      ownDevices: ownDevices({ canApprove: true }),
+      keyBackup: { exists: false, updatedAt: null },
+      keyBackupJudged: true,
+      keyBackupAttempt: { outcome: 'changed', firstSetup: false },
+    });
+    render();
+
+    await click(button('e2e.backupMakeNewKey'));
+
+    expect(confirmation('e2e-backup-new-key')).not.toBeNull();
+    expect(text()).toContain('e2e.backupNewKeyConfirm');
+    expect(text()).not.toContain('e2e.backupReplaceConfirm');
+    expect(toastError).not.toHaveBeenCalled();
+
+    await confirmWith('e2e-backup-new-key');
+    expect(createKeyBackup.mock.calls).toEqual([[USER_ID], [USER_ID, PASSWORD]]);
+  });
 });
+
+/** A refusal as axios hands it over: the error holds the request it answers, body included. */
+function httpError(status: number, error: string) {
+  const config = { data: JSON.stringify({ password: PASSWORD }) } as InternalAxiosRequestConfig;
+  return new AxiosError('failed', 'ERR_BAD_REQUEST', config, undefined, {
+    status,
+    data: { success: false, error },
+    config,
+  } as AxiosResponse);
+}
+
+/** Every console level, silenced and recorded. */
+function spyOnConsole() {
+  const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+    vi.spyOn(console, level).mockImplementation(() => {})
+  );
+  return () => {
+    const logged = JSON.stringify(spies.map((spy) => spy.mock.calls));
+    for (const spy of spies) spy.mockRestore();
+    return logged;
+  };
+}
+
+const REFUSALS = [
+  ['a wrong password', () => httpError(400, 'Password is incorrect'), 'serverErrors.passwordIncorrect'],
+  ['a 429', () => httpError(429, 'Too many requests. Please try again later.'), 'serverErrors.tooManyRequests'],
+] as const;
 
 describe('E2EDevicesSection — an existing backup', () => {
   const withBackup = () => {
@@ -298,13 +402,19 @@ describe('E2EDevicesSection — an existing backup', () => {
     await click(button('e2e.backupReplaceAction'));
     expect(text()).toContain('e2e.backupReplaceConfirm');
     expect(createKeyBackup, 'replaced before the user confirmed').not.toHaveBeenCalled();
+    // the confirmation asks the account password, in a current-password field
+    expect(passwordField('e2e-backup-replace')?.type).toBe('password');
+    expect(passwordField('e2e-backup-replace')?.getAttribute('autocomplete')).toBe('current-password');
+    expect(document.activeElement).toBe(passwordField('e2e-backup-replace'));
 
-    await click(button('e2e.backupReplaceAction'));
-    expect(createKeyBackup).toHaveBeenCalledWith(USER_ID);
+    await confirmWith('e2e-backup-replace');
+    // one request, with the password typed there
+    expect(createKeyBackup.mock.calls).toEqual([[USER_ID, PASSWORD]]);
+    expect(confirmation('e2e-backup-replace')).toBeNull();
     expect(find('[data-testid="e2e-recovery-key"]')?.textContent).toBe(RECOVERY_KEY);
   });
 
-  it('asks before turning recovery off', async () => {
+  it('asks before turning recovery off, with the password', async () => {
     withBackup();
     render();
 
@@ -312,9 +422,107 @@ describe('E2EDevicesSection — an existing backup', () => {
     expect(text()).toContain('e2e.backupDeleteConfirm');
     expect(deleteKeyBackup).not.toHaveBeenCalled();
 
-    await click(button('common.confirm'));
-    expect(deleteKeyBackup).toHaveBeenCalledWith(USER_ID);
+    await confirmWith('e2e-backup-delete');
+    expect(deleteKeyBackup.mock.calls).toEqual([[USER_ID, PASSWORD]]);
     expect(toastSuccess).toHaveBeenCalledWith('e2e.backupDeleted');
+    expect(confirmation('e2e-backup-delete')).toBeNull();
+  });
+
+  it.each([
+    ['replace', 'e2e.backupReplaceAction', 'e2e-backup-replace'],
+    ['delete', 'e2e.backupDeleteAction', 'e2e-backup-delete'],
+  ] as const)('sends nothing for a %s cancelled or confirmed empty, and forgets a password not sent', async (_, opener, prefix) => {
+    withBackup();
+    render();
+
+    await click(button(opener));
+    // an empty field sends nothing
+    expect(confirmButton(prefix)?.getAttribute('aria-disabled')).toBe('true');
+    await click(confirmButton(prefix));
+    expect(confirmation(prefix)).not.toBeNull();
+
+    await type(passwordField(prefix)!, PASSWORD);
+    await click(button('common.cancel'));
+    expect(confirmation(prefix)).toBeNull();
+    expect(createKeyBackup).not.toHaveBeenCalled();
+    expect(deleteKeyBackup).not.toHaveBeenCalled();
+    expect(text()).not.toContain(PASSWORD);
+
+    // opened again: the password typed before is gone
+    await click(button(opener));
+    expect(passwordField(prefix)?.value).toBe('');
+  });
+
+  it.each([
+    ['replace', 'e2e.backupReplaceAction', 'e2e-backup-replace'],
+    ['delete', 'e2e.backupDeleteAction', 'e2e-backup-delete'],
+  ] as const)('sends one %s per confirm: a second confirm while it runs sends nothing', async (_, opener, prefix) => {
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => (finish = resolve));
+    createKeyBackup.mockImplementationOnce(async () => {
+      await held;
+      return RECOVERY_KEY;
+    });
+    deleteKeyBackup.mockImplementationOnce(() => held);
+    withBackup();
+    render();
+
+    await click(button(opener));
+    await confirmWith(prefix);
+    // while it runs: the field is emptied and read-only, a second confirm sends nothing
+    expect(passwordField(prefix)?.value).toBe('');
+    expect(passwordField(prefix)?.readOnly).toBe(true);
+    await click(confirmButton(prefix));
+    expect(createKeyBackup.mock.calls.length + deleteKeyBackup.mock.calls.length).toBe(1);
+
+    await act(async () => finish());
+    expect(confirmation(prefix)).toBeNull();
+  });
+
+  describe.each([
+    ['replace', 'e2e.backupReplaceAction', 'e2e-backup-replace', 'e2e.backupCreateFailed'],
+    ['delete', 'e2e.backupDeleteAction', 'e2e-backup-delete', 'e2e.backupDeleteFailed'],
+  ] as const)('a %s refused', (kind, opener, prefix, fallback) => {
+    const refuseNext = (err: unknown) =>
+      kind === 'replace' ? createKeyBackup.mockRejectedValueOnce(err) : deleteKeyBackup.mockRejectedValueOnce(err);
+
+    it.each([...REFUSALS, ['a failure with no answer', () => new Error('Network Error'), fallback] as const])(
+      'after %s, stays open with the translated sentence and an empty, focused field, and logs no password',
+      async (_n, refusal, shown) => {
+        const logged = spyOnConsole();
+        refuseNext(refusal());
+        withBackup();
+        render();
+
+        await click(button(opener));
+        await confirmWith(prefix);
+
+        // the refusal holds the request's body: nothing of it reaches the console
+        expect(logged()).not.toContain(PASSWORD);
+        expect(confirmError(prefix)).toBe(shown);
+        expect(find(`[data-testid="${prefix}-error"]`)?.getAttribute('role')).toBe('alert');
+        expect(passwordField(prefix)?.value).toBe('');
+        expect(document.activeElement).toBe(passwordField(prefix));
+        expect(text()).not.toContain(PASSWORD);
+        // said in the confirmation, never as a toast that hides it
+        expect(toastError).not.toHaveBeenCalled();
+        expect(toastSuccess).not.toHaveBeenCalled();
+        expect(find('[data-testid="e2e-recovery-key"]')).toBeNull();
+      }
+    );
+
+    it('closes and shows nothing when the session ends during the attempt', async () => {
+      refuseNext(new E2EServiceDisposedError());
+      withBackup();
+      render();
+
+      await click(button(opener));
+      await confirmWith(prefix);
+
+      expect(confirmation(prefix)).toBeNull();
+      expect(toastError).not.toHaveBeenCalled();
+      expect(toastSuccess).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -350,9 +558,10 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
       return found;
     });
   }
+  /** A replace of the stored backup, confirmed with the password. */
   const replace = async () => {
     await click(button('e2e.backupReplaceAction'));
-    await click(button('e2e.backupReplaceAction'));
+    await confirmWith('e2e-backup-replace');
   };
 
   it("says what was found on 'unchanged', politely, with Check again and no promise that the key works", async () => {
@@ -392,9 +601,16 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
       useE2EStore.setState({ keyBackupAttempt: null });
       return RECOVERY_KEY;
     });
+    // a backup is stored: the new key replaces it, with the password
     await click(button('e2e.backupMakeNewKey'));
+    expect(createKeyBackup).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('e2e.backupNewKeyConfirm');
+    await confirmWith('e2e-backup-new-key');
 
-    expect(createKeyBackup).toHaveBeenCalledTimes(2);
+    expect(createKeyBackup.mock.calls).toEqual([
+      [USER_ID, PASSWORD],
+      [USER_ID, PASSWORD],
+    ]);
     expect(find('[data-testid="e2e-recovery-key"]')?.textContent).toBe(RECOVERY_KEY);
     expect(outcome()).toBeNull();
   });
@@ -607,8 +823,8 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
 
       expect(createKeyBackup).not.toHaveBeenCalled();
       expect(text()).toContain('e2e.backupReplaceConfirm');
-      await click(button('e2e.backupReplaceAction'));
-      expect(createKeyBackup).toHaveBeenCalledWith(USER_ID);
+      await confirmWith('e2e-backup-replace');
+      expect(createKeyBackup.mock.calls).toEqual([[USER_ID, PASSWORD]]);
     }
   );
 
@@ -638,20 +854,46 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
   });
 
   it.each([
-    ['changed, a backup stored', { outcome: 'changed', firstSetup: false }, true],
-    ['changed, nothing stored', { outcome: 'changed', firstSetup: false }, false],
-    ['a first setup, unchanged', { outcome: 'unchanged', firstSetup: true }, false],
-    ['a first setup, unknown', { outcome: 'unknown', firstSetup: true }, false],
-    ['a first setup, changed', { outcome: 'changed', firstSetup: true }, true],
-  ] as const)('makes a new recovery key at once for %s: no saved key opens what is stored', async (_, attempt, exists) => {
-    withNotice(attempt, exists);
+    ['changed, nothing stored', { outcome: 'changed', firstSetup: false }],
+    ['a first setup, unchanged', { outcome: 'unchanged', firstSetup: true }],
+    ['a first setup, unknown', { outcome: 'unknown', firstSetup: true }],
+  ] as const)('makes a new recovery key at once, with no password, for %s: nothing is stored', async (_, attempt) => {
+    withNotice(attempt, false);
     render();
 
     await click(button('e2e.backupMakeNewKey'));
 
-    expect(createKeyBackup).toHaveBeenCalledWith(USER_ID);
+    expect(createKeyBackup.mock.calls).toEqual([[USER_ID]]);
+    expect(find('input[type="password"]')).toBeNull();
     expect(text()).not.toContain('e2e.backupReplaceConfirm');
   });
+
+  it.each([
+    ['changed, a backup stored', { outcome: 'changed', firstSetup: false }, true],
+    ['a first setup, changed', { outcome: 'changed', firstSetup: true }, true],
+    ['changed, the backup not read', { outcome: 'changed', firstSetup: false }, null],
+  ] as const)(
+    'asks the password for a new recovery key for %s, saying a stored backup is replaced: no saved key opens it',
+    async (_, attempt, exists) => {
+      if (exists === null) {
+        holder(true);
+        useE2EStore.setState({ keyBackup: null, keyBackupAttempt: attempt });
+      } else {
+        withNotice(attempt, exists);
+      }
+      render();
+
+      await click(button('e2e.backupMakeNewKey'));
+
+      expect(createKeyBackup).not.toHaveBeenCalled();
+      expect(text()).toContain('e2e.backupNewKeyConfirm');
+      // not the warning about a recovery key that stops working: none opens it
+      expect(text()).not.toContain('e2e.backupReplaceConfirm');
+
+      await confirmWith('e2e-backup-new-key');
+      expect(createKeyBackup.mock.calls).toEqual([[USER_ID, PASSWORD]]);
+    }
+  );
 
   it("says this device's recent attempts did not write the backup, politely, and offers to check, replace or dismiss", async () => {
     withNotice({ outcome: 'elsewhere', firstSetup: false });
@@ -729,8 +971,11 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
     render();
 
     await click(button('e2e.backupMakeNewKey'));
+    await confirmWith('e2e-backup-new-key');
 
     expect(toastError).not.toHaveBeenCalled();
+    // the notice says why: the confirmation goes
+    expect(confirmation('e2e-backup-new-key')).toBeNull();
     expect(find('[data-testid="e2e-backup-cannot-make"]')).not.toBeNull();
     expect(button('e2e.backupMakeNewKey')).toBeNull();
     expect(button('e2e.backupDismiss')).toBeNull();
@@ -744,6 +989,7 @@ describe('E2EDevicesSection — a backup write nobody confirmed (spec §15.7)', 
     createKeyBackup.mockRejectedValueOnce(new E2EKeyBackupUnavailableError('This account publishes a different key'));
     render();
     await click(button('e2e.backupMakeNewKey'));
+    await confirmWith('e2e-backup-new-key');
     expect(button('e2e.backupMakeNewKey')).toBeNull();
 
     // what the device holds is read again (a restore, an approval, the conflict resolved)
@@ -1229,5 +1475,82 @@ describe('E2EDevicesSection — recovery before the last resort', () => {
 
     expect(button('e2e.resetIdentityAction')).not.toBeNull();
     expect(text()).not.toContain('e2e.backupPreferRestore');
+  });
+});
+
+describe('E2EDevicesSection — the identity reset asks the account password', () => {
+  const stranded = () => {
+    useE2EStore.setState({
+      canApprove: false,
+      thisDeviceUnsigned: true,
+      ownDevices: ownDevices(),
+      keyBackup: { exists: true, updatedAt: '2026-07-01T00:00:00.000Z' },
+    });
+  };
+
+  it('warns first and sends one reset with the password typed in the confirmation', async () => {
+    stranded();
+    render();
+
+    await click(button('e2e.resetIdentityAction'));
+    expect(text()).toContain('e2e.resetIdentityConfirm');
+    expect(passwordField('e2e-reset')?.type).toBe('password');
+    expect(passwordField('e2e-reset')?.getAttribute('autocomplete')).toBe('current-password');
+    expect(resetAccountIdentity).not.toHaveBeenCalled();
+
+    await confirmWith('e2e-reset');
+
+    expect(resetAccountIdentity.mock.calls).toEqual([[USER_ID, PASSWORD]]);
+    expect(toastSuccess).toHaveBeenCalledWith('e2e.resetIdentitySuccess');
+    expect(confirmation('e2e-reset')).toBeNull();
+  });
+
+  it('sends nothing when cancelled or confirmed empty', async () => {
+    stranded();
+    render();
+
+    await click(button('e2e.resetIdentityAction'));
+    await click(confirmButton('e2e-reset'));
+    expect(confirmation('e2e-reset')).not.toBeNull();
+    await type(passwordField('e2e-reset')!, PASSWORD);
+    await click(button('common.cancel'));
+
+    expect(confirmation('e2e-reset')).toBeNull();
+    expect(resetAccountIdentity).not.toHaveBeenCalled();
+    await click(button('e2e.resetIdentityAction'));
+    expect(passwordField('e2e-reset')?.value).toBe('');
+  });
+
+  it.each([...REFUSALS, ['a failure with no answer', () => new Error('publish failed'), 'e2e.resetIdentityFailed'] as const])(
+    'after %s, stays open with the translated sentence and logs no password',
+    async (_n, refusal, shown) => {
+      const logged = spyOnConsole();
+      resetAccountIdentity.mockRejectedValueOnce(refusal());
+      stranded();
+      render();
+
+      await click(button('e2e.resetIdentityAction'));
+      await confirmWith('e2e-reset');
+
+      expect(logged()).not.toContain(PASSWORD);
+      expect(confirmError('e2e-reset')).toBe(shown);
+      expect(passwordField('e2e-reset')?.value).toBe('');
+      expect(document.activeElement).toBe(passwordField('e2e-reset'));
+      expect(toastError).not.toHaveBeenCalled();
+      expect(toastSuccess).not.toHaveBeenCalled();
+    }
+  );
+
+  it('closes and shows nothing when the session ends during the reset', async () => {
+    resetAccountIdentity.mockRejectedValueOnce(new E2EServiceDisposedError());
+    stranded();
+    render();
+
+    await click(button('e2e.resetIdentityAction'));
+    await confirmWith('e2e-reset');
+
+    expect(confirmation('e2e-reset')).toBeNull();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toastSuccess).not.toHaveBeenCalled();
   });
 });
