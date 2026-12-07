@@ -187,6 +187,15 @@ interface VoiceState {
   localUserId: string | null;
   selfMute: boolean;
   selfDeaf: boolean;
+  /**
+   * `selfDeaf` was set by a moderator's deafen of the voice session this
+   * client holds, not by the person. Lifting that deafen gives the hearing
+   * back (and tells the server); the end of the session gives the person
+   * their own state back. Kept across a transport restart and a re-join;
+   * gone at every end of the session (the one teardown), at the person's
+   * own deafen toggle, and at logout.
+   */
+  deafenedByModerator: boolean;
   /** True while the push-to-talk key is held (overrides selfMute for speaking indicator). */
   pttActive: boolean;
   localStream: MediaStream | null;
@@ -1626,6 +1635,12 @@ function endVoiceChannelSession(
     remoteScreenStream: null,
     secureVoicePeerIssues: {},
     secureVoiceActive: false,
+    // A deafen a moderator set ends here with the session: the person had
+    // not deafened themselves, so the next join states them hearing (the
+    // server re-applies the deafen it keeps for that space, and it is
+    // recorded as the moderator's again)
+    ...(get().deafenedByModerator && { selfDeaf: false }),
+    deafenedByModerator: false,
   });
 }
 
@@ -1637,6 +1652,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
   activeVoiceServerId: null,
   selfMute: initialVoicePrefs.selfMute,
   selfDeaf: initialVoicePrefs.selfDeaf,
+  deafenedByModerator: false,
   pttActive: false,
   localStream: null,
   latency: null,
@@ -2485,30 +2501,38 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         set({ selfMute: true, pttActive: false });
         getSocket()?.emit('voice:mute', true);
       }
-      if (serverDeafened && !get().selfDeaf) {
+      // A moderator's deafen, and its lift, concern the voice session this
+      // client holds; one about another channel changes nothing here (as a
+      // mute about another channel)
+      if (serverDeafened && channelId === activeChannelId && !get().selfDeaf) {
         // Force our local deaf state on — mute all remote audio elements.
         // Iterate the store's remoteAudios map (same as toggleDeaf); the old
         // `audio[data-voice-remote]` selector matched nothing, so server-deafen
-        // was never enforced client-side.
+        // was never enforced client-side. The deafen is recorded as the
+        // moderator's: the person had not deafened themselves (at a join
+        // under the deafen, the flag the join stated was not set). Already
+        // deafened by their own choice, nothing changes and nothing is
+        // recorded: that deafen stays theirs
         get().remoteAudios.forEach((audio) => { audio.muted = true; });
-        set({ selfDeaf: true });
+        set({ selfDeaf: true, deafenedByModerator: true });
       }
-      if (!serverDeafened && prevSelf?.serverDeafened && get().selfDeaf) {
-        // The moderator lifted our server-deafen — restore hearing. The forced
-        // deafen muted every remote element and set selfDeaf, and toggleDeaf is
-        // blocked while serverDeafened, so without this symmetric release the
-        // user would stay silenced after being un-deafened.
+      if (!serverDeafened && channelId === activeChannelId && prevSelf?.serverDeafened && get().deafenedByModerator && get().selfDeaf) {
+        // The moderator lifted the deafen that set our selfDeaf — restore
+        // hearing. The forced deafen muted every remote element and set
+        // selfDeaf, and toggleDeaf is blocked while serverDeafened, so without
+        // this symmetric release the user would stay silenced after being
+        // un-deafened. A person who had deafened themselves before stays
+        // deafened: their controls, the remote elements and the server (which
+        // still holds their own self-deafen: nothing is sent).
         get().remoteAudios.forEach((audio) => { audio.muted = false; });
-        set({ selfDeaf: false });
+        set({ selfDeaf: false, deafenedByModerator: false });
         // The server is told too: lifting the moderator's deafen clears only
         // that, and the session's self-deafen it holds (set by a join under
         // the deafen, which states it or has it re-applied) would otherwise
         // keep the member shown deafened while their controls show them
         // hearing. The mute is left as it is: the member's own, or the
-        // moderator's mute the deafen brought, which stays until lifted.
-        // Only for the session this client holds (the server applies the
-        // event to this socket's voice channel)
-        if (channelId === activeChannelId) getSocket()?.emit('voice:deaf', false);
+        // moderator's mute the deafen brought, which stays until lifted
+        getSocket()?.emit('voice:deaf', false);
       }
     }
   },
@@ -2632,7 +2656,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
     // the hold: the key does nothing more until it is released and pressed
     // again (its repeats and its release stay taken, see usePushToTalk)
     set(newMute ? { selfMute: true, pttActive: false } : { selfMute: false });
-    persistVoicePrefs({ selfMute: newMute, selfDeaf: get().selfDeaf });
+    // The deafen kept is the person's own: one a moderator set is not theirs
+    persistVoicePrefs({ selfMute: newMute, selfDeaf: get().selfDeaf && !get().deafenedByModerator });
 
     // Muted: speaking detection says "not speaking" at once and nothing more
     // until the unmute, the push-to-talk key or a rebuild of the pipeline
@@ -2696,7 +2721,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       }
     }
 
-    set({ selfDeaf: newDeaf });
+    // The person's own choice from now on: a deafen a moderator set is no
+    // longer one to give back
+    set({ selfDeaf: newDeaf, deafenedByModerator: false });
     persistVoicePrefs({ selfMute: get().selfMute, selfDeaf: newDeaf });
   },
 

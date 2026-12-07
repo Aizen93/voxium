@@ -342,10 +342,12 @@ beforeEach(() => {
     localStream: null,
     selfMute: false,
     selfDeaf: false,
+    deafenedByModerator: false,
     pttActive: false,
     msProducers: new Map(),
     msSendTransport: null,
     peers: new Map(),
+    remoteAudios: new Map(),
     channelUsers: new Map([['ch-1', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]]]),
   });
   container = document.createElement('div');
@@ -805,6 +807,23 @@ const transportCreated = () => act(() => {
   void store().handleTransportCreated({ routerRtpCapabilities: {}, sendTransport: {}, recvTransport: {} } as never);
 });
 
+/** The join's answer: the server tells this client the moderator's mute
+ *  or deafen it re-applied, then the transports arrive. */
+function joinAnswered(channelId = 'ch-1') {
+  holdsTheSession();
+  if (server.moderatorMuted || server.moderatorDeafened) {
+    act(() => { store().updateUserState(channelId, 'me', server.mute, server.deaf, server.moderatorMuted, server.moderatorDeafened); });
+  }
+  transportCreated();
+}
+
+/** Another member's audio, made as a consumer makes it: muted while deafened. */
+function otherMemberHeard() {
+  const audio = { muted: store().selfDeaf, pause: vi.fn(), remove: vi.fn(), srcObject: null };
+  act(() => { useVoiceStore.setState({ remoteAudios: new Map([['peer-1', audio as unknown as HTMLAudioElement]]) }); });
+  return audio;
+}
+
 describe('a mute, a deafen or a key press sent before the server holds the session', () => {
   beforeEach(() => {
     transportsMadeThenNothing();
@@ -1073,16 +1092,6 @@ describe('a moderator\'s deafen lifted: the server is told the self-deafen ends,
     useSettingsStore.setState({ voiceMode: 'voice_activity' });
   });
 
-  /** The join's answer: the server tells this client the moderator's mute
-   *  or deafen it re-applied, then the transports arrive. */
-  function joinAnswered() {
-    holdsTheSession();
-    if (server.moderatorMuted || server.moderatorDeafened) {
-      act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, server.moderatorMuted, server.moderatorDeafened); });
-    }
-    transportCreated();
-  }
-
   it('after a join under the deafen: the server ends not deafened and still muted, as the controls show', async () => {
     // The deafen the server keeps for the member, and the mute it brought
     Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
@@ -1156,6 +1165,159 @@ describe('a moderator\'s deafen lifted: the server is told the self-deafen ends,
     act(() => { store().updateUserState('ch-other', 'me', false, false, true, true); });
     act(() => { store().updateUserState('ch-other', 'me', false, false, true, false); });
     expect(emitted()).not.toContainEqual(['voice:deaf', false]);
+  });
+});
+
+// ─── the person's own deafen under a moderator's ─────────────────────────
+
+describe('a person\'s own deafen survives a moderator\'s deafen and its lift', () => {
+  beforeEach(() => {
+    transportsMadeThenNothing();
+    useSettingsStore.setState({ voiceMode: 'voice_activity' });
+  });
+
+  const deafSentSince = (count: number) => socket.emit.mock.calls.slice(count)
+    .map((call) => call.slice(0, 2))
+    .filter(([event]) => event === 'voice:deaf');
+
+  /** Still deafened by their own choice: the controls, the other members'
+   *  audio and the server agree. */
+  function expectOwnDeafenKept(step: string, audio: { muted: boolean }) {
+    expect(store().selfDeaf, `${step}: the person's own controls`).toBe(true);
+    expect(audio.muted, `${step}: the other members' audio`).toBe(true);
+    expect(server.deaf, `${step}: the self-deafen the server holds`).toBe(true);
+    expectDeafAgreement(step);
+  }
+
+  it('deafened by their own choice, then by a moderator: the lift leaves them deafened everywhere and sends nothing', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    const audio = otherMemberHeard();
+    act(() => store().toggleDeaf());
+    expect(audio.muted).toBe(true);
+    expect(server).toMatchObject({ deaf: true, mute: true });
+
+    moderatorDeafens(true);
+    expect(store().deafenedByModerator).toBe(false);
+    expectOwnDeafenKept('deafened by a moderator as well', audio);
+
+    const sent = socket.emit.mock.calls.length;
+    moderatorDeafens(false);
+    expect(deafSentSince(sent)).toEqual([]);
+    expectOwnDeafenKept('the moderator\'s deafen lifted', audio);
+  });
+
+  it('the same with a transport restart between the moderator\'s deafen and the lift', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    act(() => store().toggleDeaf());
+    moderatorDeafens(true);
+
+    // The restart's join states the person's own deafen, and the server
+    // re-applies the moderator's with it
+    act(() => { store().handleVoiceRejoin('ch-1'); });
+    expect(server).toMatchObject({ mute: true, deaf: true });
+    server.live = false;
+    joinAnswered();
+    const audio = otherMemberHeard();
+    expectOwnDeafenKept('restarted under both deafens', audio);
+
+    const sent = socket.emit.mock.calls.length;
+    moderatorDeafens(false);
+    expect(deafSentSince(sent)).toEqual([]);
+    expectOwnDeafenKept('the moderator\'s deafen lifted', audio);
+  });
+
+  it('deafened before joining a channel where a moderator\'s deafen is kept: that deafen is their own, and stays after the lift', async () => {
+    act(() => store().toggleDeaf()); // outside a call: only their own state
+    Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
+    await joinVoiceChannel();
+    expect(socket.emit.mock.calls.filter(([event]) => event === 'voice:join').at(-1)?.[2]).toMatchObject({ selfDeaf: true });
+    joinAnswered();
+    expect(store().deafenedByModerator).toBe(false);
+    const audio = otherMemberHeard();
+
+    const sent = socket.emit.mock.calls.length;
+    moderatorDeafens(false);
+    expect(deafSentSince(sent)).toEqual([]);
+    expectOwnDeafenKept('the moderator\'s deafen lifted', audio);
+  });
+
+  it('joined hearing under a moderator\'s deafen: that deafen is the moderator\'s, and the lift gives the hearing back and tells the server', async () => {
+    Object.assign(server, { moderatorMuted: true, moderatorDeafened: true });
+    await joinVoiceChannel();
+    expect(socket.emit.mock.calls.filter(([event]) => event === 'voice:join').at(-1)?.[2]).toMatchObject({ selfDeaf: false });
+    joinAnswered();
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+    const audio = otherMemberHeard();
+    expect(audio.muted).toBe(true);
+
+    const sent = socket.emit.mock.calls.length;
+    moderatorDeafens(false);
+    expect(deafSentSince(sent)).toEqual([['voice:deaf', false]]);
+    expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false });
+    expect(audio.muted).toBe(false);
+    expect(server.deaf).toBe(false);
+    expectDeafAgreement('the deafen lifted');
+  });
+
+  it('a moderator\'s deafen is not saved as the person\'s own preference', async () => {
+    localStorage.removeItem('voxium_voice_prefs');
+    await joinVoiceChannel();
+    joinAnswered();
+    moderatorDeafens(true);
+    // The moderator lifts the mute and keeps the deafen; the person un-mutes
+    server.moderatorMuted = false;
+    act(() => { store().updateUserState('ch-1', 'me', server.mute, server.deaf, false, true); });
+    act(() => store().toggleMute());
+    expect(store()).toMatchObject({ selfMute: false, selfDeaf: true });
+    expect(JSON.parse(localStorage.getItem('voxium_voice_prefs') ?? '{}')).toEqual({ selfMute: false, selfDeaf: false });
+  });
+
+  it('a moderator\'s deafen ends with the session: leaving gives the hearing back, the next channel is joined hearing, and a stray lift there changes nothing', async () => {
+    await joinVoiceChannel();
+    joinAnswered();
+    moderatorDeafens(true);
+    expect(store()).toMatchObject({ selfDeaf: true, deafenedByModerator: true });
+
+    act(() => store().leaveChannel());
+    expect(store()).toMatchObject({ activeChannelId: null, selfDeaf: false, deafenedByModerator: false });
+
+    // Another channel, where no deafen is kept for the member
+    Object.assign(server, { moderatorMuted: false, moderatorDeafened: false });
+    await act(async () => { await store().joinChannel('ch-2', 'srv-1', { secure: false }); });
+    expect(socket.emit.mock.calls.filter(([event]) => event === 'voice:join').at(-1)?.slice(1)).toEqual(['ch-2', expect.objectContaining({ selfDeaf: false })]);
+    joinAnswered('ch-2');
+    const audio = otherMemberHeard();
+    expect(audio.muted).toBe(false);
+
+    // A lift arriving there for a row this client still lists deafened
+    act(() => {
+      useVoiceStore.setState({
+        channelUsers: new Map([['ch-2', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: true } as never]]]),
+      });
+    });
+    const sent = socket.emit.mock.calls.length;
+    act(() => { store().updateUserState('ch-2', 'me', server.mute, server.deaf, false, false); });
+    expect(deafSentSince(sent)).toEqual([]);
+    expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false });
+    expect(audio.muted).toBe(false);
+  });
+
+  it('a moderator\'s deafen about another channel changes nothing here', () => {
+    inVoiceChannel({ mute: false });
+    const audio = otherMemberHeard();
+    act(() => {
+      useVoiceStore.setState({
+        channelUsers: new Map([
+          ['ch-1', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
+          ['ch-other', [{ id: 'me', selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false } as never]],
+        ]),
+      });
+    });
+    act(() => { store().updateUserState('ch-other', 'me', false, false, true, true); });
+    expect(store()).toMatchObject({ selfDeaf: false, deafenedByModerator: false });
+    expect(audio.muted).toBe(false);
   });
 });
 

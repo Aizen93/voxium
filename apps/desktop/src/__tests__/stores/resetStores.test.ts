@@ -466,4 +466,16 @@ describe('resetAccountStores (HIGH-14b)', () => {
     expect(useVoiceStore.getState().channelUsers.size).toBe(0);
     expect(useAnnouncementStore.getState().announcements).toEqual([]);
   });
+
+  it('drops a deafen a moderator set and keeps the person their own', () => {
+    // The moderator's deafen is not the person's preference: the next
+    // account on this device starts hearing, its own mute kept
+    useVoiceStore.setState({ selfMute: true, selfDeaf: true, deafenedByModerator: true });
+
+    resetAccountStores();
+
+    expect(useVoiceStore.getState().selfMute).toBe(true);
+    expect(useVoiceStore.getState().selfDeaf).toBe(false);
+    expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
+  });
 });

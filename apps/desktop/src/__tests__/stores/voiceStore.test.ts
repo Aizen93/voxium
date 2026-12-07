@@ -948,6 +948,8 @@ describe('voiceStore', () => {
       const screenAudio = fakeAudioElement();
       useVoiceStore.setState({
         localUserId: 'me',
+        // The deafen concerns the voice session this client holds
+        activeChannelId: 'ch-1',
         selfDeaf: false,
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false, speaking: false },
@@ -963,6 +965,8 @@ describe('voiceStore', () => {
       expect(micAudio.muted).toBe(true);
       expect(screenAudio.muted).toBe(true);
       expect(useVoiceStore.getState().selfDeaf).toBe(true);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(true);
+      useVoiceStore.setState({ activeChannelId: null, deafenedByModerator: false });
     });
 
     it('restores hearing when the server-deafen is lifted (un-deafen)', () => {
@@ -970,7 +974,9 @@ describe('voiceStore', () => {
       micAudio.muted = true;
       useVoiceStore.setState({
         localUserId: 'me',
+        activeChannelId: 'ch-1',
         selfDeaf: true, // forced on by the earlier server-deafen
+        deafenedByModerator: true,
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: true, selfDeaf: true, serverMuted: true, serverDeafened: true, speaking: false },
         ]]]),
@@ -982,6 +988,8 @@ describe('voiceStore', () => {
 
       expect(micAudio.muted).toBe(false);
       expect(useVoiceStore.getState().selfDeaf).toBe(false);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
+      useVoiceStore.setState({ activeChannelId: null });
     });
 
     it('does NOT force-undeafen a self-deafened user on unrelated state updates', () => {
