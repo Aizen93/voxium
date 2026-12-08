@@ -9,6 +9,7 @@ import { aggregateReactions, reactionInclude } from '../utils/reactions';
 import { VALID_ATTACHMENT_KEY_RE, deleteMultipleFromS3 } from '../utils/s3';
 import { verifyAttachmentUploads } from '../utils/uploadVerification';
 import { shapeMessageRow } from '../utils/messageAuthor';
+import { queryInt, queryString } from '../utils/query';
 
 const attachmentSelect = {
   select: { id: true, s3Key: true, fileName: true, fileSize: true, mimeType: true, expired: true },
@@ -188,9 +189,9 @@ dmRouter.get('/:conversationId/messages', async (req: Request<{ conversationId: 
   try {
     const { conversationId } = req.params;
     const userId = req.user!.userId;
-    const limit = Math.min(parseInt(req.query.limit as string, 10) || 50, LIMITS.MESSAGES_PER_PAGE);
-    const before = req.query.before as string | undefined;
-    const around = req.query.around as string | undefined;
+    const limit = queryInt(req, 'limit', { defaultValue: 50, max: LIMITS.MESSAGES_PER_PAGE });
+    const before = queryString(req, 'before');
+    const around = queryString(req, 'around');
 
     await getConversationOrThrow(conversationId, userId);
 

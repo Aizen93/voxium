@@ -13,6 +13,7 @@ import { extractMentionIds, resolveMentionsForServer, batchResolveMentions, atta
 import { hasChannelPermission } from '../utils/permissionCalculator';
 import { shapeMessageRow, isWebhookRow } from '../utils/messageAuthor';
 import { authorSelect, attachmentSelect, replyToSelect } from '../utils/messageSelect';
+import { queryInt, queryString } from '../utils/query';
 
 export const messageRouter = Router({ mergeParams: true });
 
@@ -22,9 +23,9 @@ messageRouter.use(authenticate, requireVerifiedEmail, requireConsent);
 messageRouter.get('/', async (req: Request<{ channelId: string }>, res: Response, next: NextFunction) => {
   try {
     const { channelId } = req.params;
-    const limit = Math.min(parseInt(req.query.limit as string, 10) || 50, LIMITS.MESSAGES_PER_PAGE);
-    const before = req.query.before as string | undefined;
-    const around = req.query.around as string | undefined;
+    const limit = queryInt(req, 'limit', { defaultValue: 50, max: LIMITS.MESSAGES_PER_PAGE });
+    const before = queryString(req, 'before');
+    const around = queryString(req, 'around');
 
     const channel = await prisma.channel.findUnique({
       where: { id: channelId },

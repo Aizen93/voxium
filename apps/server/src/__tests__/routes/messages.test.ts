@@ -302,6 +302,53 @@ describe('Message Routes', () => {
       );
     });
 
+    it('supports around cursor pagination', async () => {
+      const token = makeToken();
+      prismaMock.channel.findUnique.mockResolvedValue({
+        id: 'ch-1',
+        serverId: 'srv-1',
+      });
+      prismaMock.serverMember.findUnique.mockResolvedValue({
+        userId: 'user-1',
+        serverId: 'srv-1',
+        role: 'member',
+      });
+      prismaMock.message.findUnique.mockResolvedValue({
+        id: 'msg-target',
+        channelId: 'ch-1',
+        createdAt: new Date('2024-01-01T00:00:00.000Z'),
+      });
+      prismaMock.message.findMany
+        .mockResolvedValueOnce([makeMockMessage({ id: 'msg-target' })])
+        .mockResolvedValueOnce([]);
+
+      const res = await request(app)
+        .get('/api/v1/channels/ch-1/messages?around=msg-target&limit=20')
+        .set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.targetMessageId).toBe('msg-target');
+    });
+
+    it('returns 400 for repeated or nested query parameters instead of 500', async () => {
+      const token = makeToken();
+      for (const query of [
+        'before=2024-01-01T00:00:00.000Z&before=2024-01-02T00:00:00.000Z',
+        'around=msg-1&around=msg-2',
+        'limit=10&limit=20',
+        'around[id]=msg-1',
+      ]) {
+        const res = await request(app)
+          .get(`/api/v1/channels/ch-1/messages?${query}`)
+          .set('Authorization', `Bearer ${token}`);
+
+        expect(res.status, query).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(prismaMock.message.findMany).not.toHaveBeenCalled();
+        expect(prismaMock.message.findUnique).not.toHaveBeenCalled();
+      }
+    });
+
     it('returns 401 without auth', async () => {
       const res = await request(app).get('/api/v1/channels/ch-1/messages');
       expect(res.status).toBe(401);

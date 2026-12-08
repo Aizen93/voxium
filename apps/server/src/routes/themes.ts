@@ -5,6 +5,7 @@ import { requireAdmin } from '../middleware/requireSuperAdmin';
 import { prisma } from '../utils/prisma';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../utils/errors';
 import { sanitizeText } from '../utils/sanitize';
+import { queryInt, queryString } from '../utils/query';
 import {
   LIMITS,
   validateThemeName,
@@ -61,11 +62,11 @@ const authorSelect = { username: true, displayName: true } as const;
 
 themeRouter.get('/', rateLimitThemeBrowse, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(LIMITS.THEMES_PER_PAGE, Math.max(1, parseInt(req.query.limit as string, 10) || LIMITS.THEMES_PER_PAGE));
-    const sort = req.query.sort as string || 'newest';
-    const search = req.query.search as string || '';
-    const tag = req.query.tag as string || '';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: LIMITS.THEMES_PER_PAGE, min: 1, max: LIMITS.THEMES_PER_PAGE });
+    const sort = queryString(req, 'sort') || 'newest';
+    const search = queryString(req, 'search') || '';
+    const tag = queryString(req, 'tag') || '';
 
     const where: Record<string, unknown> = { status: 'published' };
     if (search) {
