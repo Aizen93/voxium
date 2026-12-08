@@ -173,4 +173,46 @@ describe('Search routes — server search respects visibility and encryption', (
     expect(res.body.error).toBe('Invalid channel');
     expect(prisma.message.findMany).not.toHaveBeenCalled();
   });
+
+  it('accepts valid single-string channelId, authorId, before, and limit parameters', async () => {
+    vi.mocked(prisma.channel.findUnique).mockResolvedValueOnce({
+      id: 'ch-1', serverId: 'srv-1', type: 'text', secure: false,
+    } as any);
+    mockFilterVisibleChannels.mockResolvedValueOnce([{ id: 'ch-1', secure: false }]);
+    vi.mocked(prisma.message.findMany).mockResolvedValueOnce([]);
+
+    const res = await request(createApp()).get(
+      '/api/v1/search/servers/srv-1/messages?q=hello&channelId=ch-1&authorId=user-2&before=2024-01-02T00:00:00.000Z&limit=5',
+    );
+
+    expect(res.status).toBe(200);
+    expect(prisma.message.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          channelId: { in: ['ch-1'] },
+          authorId: 'user-2',
+          createdAt: { lt: new Date('2024-01-02T00:00:00.000Z') },
+        }),
+        take: 6,
+      }),
+    );
+  });
+
+  it('returns 400 for repeated or nested query parameters instead of 500', async () => {
+    const app = createApp();
+    for (const query of [
+      'q=hello&q=world',
+      'q=hello&channelId=ch-1&channelId=ch-2',
+      'q=hello&authorId=user-1&authorId=user-2',
+      'q=hello&before=2024-01-01T00:00:00.000Z&before=2024-01-02T00:00:00.000Z',
+      'q=hello&limit=5&limit=10',
+      'q=hello&channelId[id]=ch-1',
+    ]) {
+      const res = await request(app).get(`/api/v1/search/servers/srv-1/messages?${query}`);
+      expect(res.status, query).toBe(400);
+      expect(res.body.success).toBe(false);
+    }
+    expect(prisma.channel.findUnique).not.toHaveBeenCalled();
+    expect(prisma.message.findMany).not.toHaveBeenCalled();
+  });
 });

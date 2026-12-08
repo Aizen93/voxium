@@ -29,6 +29,7 @@ import { getTierThresholds, tierOf, nextTierFor } from '../utils/discoveryTiers'
 import { joinServerMember } from '../utils/serverJoin';
 import { serverSelect } from '../utils/serverSelect';
 import { emitToModerators } from '../utils/moderatorAudience';
+import { queryInt, queryString } from '../utils/query';
 
 export const serverRouter = Router();
 
@@ -328,7 +329,7 @@ const CONTROL_CHAR_RE = new RegExp(`[${String.fromCharCode(0)}-${String.fromChar
 serverRouter.get('/:serverId/members', rateLimitMemberRead, async (req: Request<{ serverId: string }>, res: Response, next: NextFunction) => {
   try {
     const { serverId } = req.params;
-    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || LIMITS.MEMBERS_PER_PAGE, 1), LIMITS.MEMBERS_PER_PAGE);
+    const limit = queryInt(req, 'limit', { defaultValue: LIMITS.MEMBERS_PER_PAGE, min: 1, max: LIMITS.MEMBERS_PER_PAGE });
 
     const membership = await prisma.serverMember.findUnique({
       where: { userId_serverId: { userId: req.user!.userId, serverId } },
@@ -338,8 +339,8 @@ serverRouter.get('/:serverId/members', rateLimitMemberRead, async (req: Request<
     // Clients from before the directory page by NUMBER (`?page=N`) in join
     // order and read `page`/`hasMore`; they keep working unchanged until
     // they update. Everything else is the keyset directory below.
-    if (req.query.cursor === undefined && req.query.page !== undefined) {
-      const page = Math.max(parseInt(req.query.page as string, 10) || 1, 1);
+    if (req.query.cursor === undefined && queryString(req, 'page') !== undefined) {
+      const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
       const [members, total] = await Promise.all([
         prisma.serverMember.findMany({
           where: { serverId },
@@ -520,7 +521,7 @@ serverRouter.get('/:serverId/members/search', rateLimitSearch, async (req: Reque
       return;
     }
     if (CONTROL_CHAR_RE.test(q)) throw new BadRequestError('Invalid search text');
-    const limit = Math.min(Math.max(parseInt(req.query.limit as string, 10) || MEMBER_LIST.SEARCH_DEFAULT, 1), MEMBER_LIST.SEARCH_MAX);
+    const limit = queryInt(req, 'limit', { defaultValue: MEMBER_LIST.SEARCH_DEFAULT, min: 1, max: MEMBER_LIST.SEARCH_MAX });
 
     const membership = await prisma.serverMember.findUnique({
       where: { userId_serverId: { userId: req.user!.userId, serverId } },
@@ -852,8 +853,8 @@ serverRouter.post(
 serverRouter.get('/:serverId/bans', rateLimitMemberRead, async (req: Request<{ serverId: string }>, res: Response, next: NextFunction) => {
   try {
     const { serverId } = req.params;
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(LIMITS.MEMBERS_PER_PAGE, Math.max(1, parseInt(req.query.limit as string, 10) || LIMITS.MEMBERS_PER_PAGE));
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: LIMITS.MEMBERS_PER_PAGE, min: 1, max: LIMITS.MEMBERS_PER_PAGE });
 
     const canManage = await hasServerPermission(req.user!.userId, serverId, Permissions.KICK_MEMBERS);
     if (!canManage) throw new ForbiddenError('You do not have permission to manage members');
@@ -1022,8 +1023,8 @@ serverRouter.patch('/:serverId/discovery', rateLimitMemberManage, async (req: Re
 serverRouter.get('/:serverId/join-requests', rateLimitMemberRead, async (req: Request<{ serverId: string }>, res: Response, next: NextFunction) => {
   try {
     const { serverId } = req.params;
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(LIMITS.MEMBERS_PER_PAGE, Math.max(1, parseInt(req.query.limit as string, 10) || LIMITS.MEMBERS_PER_PAGE));
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: LIMITS.MEMBERS_PER_PAGE, min: 1, max: LIMITS.MEMBERS_PER_PAGE });
 
     const canManage = await hasServerPermission(req.user!.userId, serverId, Permissions.KICK_MEMBERS);
     if (!canManage) throw new ForbiddenError('You do not have permission to manage members');

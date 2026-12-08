@@ -30,6 +30,7 @@ import { serverSelect } from '../utils/serverSelect';
 import {
   webhookSelect, toWebhook, isPurgeRequested, emitWebhookChanged, deleteWebhookWithPurge, emitWebhookDeletion, disarmWebhooksHeldBy,
 } from '../utils/webhookLifecycle';
+import { queryInt, queryString } from '../utils/query';
 
 export const adminRouter = Router();
 
@@ -266,11 +267,11 @@ adminRouter.get('/stats/geo', async (_req: Request, res: Response, next: NextFun
 
 adminRouter.get('/users', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const search = (req.query.search as string)?.trim() || '';
-    const filter = (req.query.filter as string) || 'all';
-    const sort = (req.query.sort as string) || 'newest';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const search = queryString(req, 'search')?.trim() || '';
+    const filter = queryString(req, 'filter') || 'all';
+    const sort = queryString(req, 'sort') || 'newest';
 
     const where: Record<string, unknown> = {};
     if (search) {
@@ -943,9 +944,9 @@ adminRouter.patch('/users/:userId/supporter', async (req: Request<{ userId: stri
 
 adminRouter.get('/servers', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const search = (req.query.search as string)?.trim() || '';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const search = queryString(req, 'search')?.trim() || '';
 
     const where: Record<string, unknown> = {};
     if (search) {
@@ -1506,8 +1507,8 @@ adminRouter.delete('/infra-servers/:id', requireSuperAdmin, async (req: Request<
 
 adminRouter.get('/bans', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
 
     const [bans, total] = await Promise.all([
       prisma.user.findMany({
@@ -1528,8 +1529,8 @@ adminRouter.get('/bans', async (req: Request, res: Response, next: NextFunction)
 
 adminRouter.get('/ip-bans', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
 
     const [ipBans, total] = await Promise.all([
       prisma.ipBan.findMany({
@@ -1618,7 +1619,7 @@ adminRouter.delete('/ip-bans/:id', async (req: Request<{ id: string }>, res: Res
 
 adminRouter.get('/signups', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const days = Math.min(90, Math.max(1, parseInt(req.query.days as string, 10) || 30));
+    const days = queryInt(req, 'days', { defaultValue: 30, min: 1, max: 90 });
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
     const signups = await prisma.$queryRawUnsafe<Array<{ day: string; count: bigint }>>(
@@ -1641,7 +1642,7 @@ adminRouter.get('/signups', async (req: Request, res: Response, next: NextFuncti
 
 adminRouter.get('/messages-per-hour', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const hours = Math.min(168, Math.max(1, parseInt(req.query.hours as string, 10) || 24));
+    const hours = queryInt(req, 'hours', { defaultValue: 24, min: 1, max: 168 });
     const since = new Date(Date.now() - hours * 60 * 60 * 1000);
 
     const messages = await prisma.$queryRawUnsafe<Array<{ hour: string; count: bigint }>>(
@@ -1664,7 +1665,7 @@ adminRouter.get('/messages-per-hour', async (req: Request, res: Response, next: 
 
 adminRouter.get('/server-growth', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const days = Math.min(90, Math.max(1, parseInt(req.query.days as string, 10) || 30));
+    const days = queryInt(req, 'days', { defaultValue: 30, min: 1, max: 90 });
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
     const rows = await prisma.$queryRawUnsafe<Array<{ day: string; count: bigint }>>(
@@ -1687,7 +1688,7 @@ adminRouter.get('/server-growth', async (req: Request, res: Response, next: Next
 
 adminRouter.get('/top-servers', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const limit = Math.min(20, Math.max(1, parseInt(req.query.limit as string, 10) || 10));
+    const limit = queryInt(req, 'limit', { defaultValue: 10, min: 1, max: 20 });
 
     // Aggregate messages and members in separate subqueries. The old double
     // LEFT JOIN produced a cartesian rowset (messages × members per server) that
@@ -1937,9 +1938,9 @@ adminRouter.get('/storage/top-uploaders', async (_req: Request, res: Response, n
 
 adminRouter.get('/storage/files', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const filter = (req.query.filter as string) || 'all';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const filter = queryString(req, 'filter') || 'all';
 
     const prefix = filter === 'avatars' ? 'avatars/'
       : filter === 'server-icons' ? 'server-icons/'
@@ -2037,10 +2038,10 @@ adminRouter.delete('/storage/files/*path', async (req: Request, res: Response, n
 
 adminRouter.get('/audit-logs', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const action = (req.query.action as string)?.trim() || '';
-    const search = (req.query.search as string)?.trim() || '';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const action = queryString(req, 'action')?.trim() || '';
+    const search = queryString(req, 'search')?.trim() || '';
 
     const where: Record<string, unknown> = {};
     if (action) where.action = action;
@@ -2378,9 +2379,9 @@ function broadcastAnnouncement(announcement: Announcement) {
 
 adminRouter.get('/announcements', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const filter = (req.query.filter as string) || 'all';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const filter = queryString(req, 'filter') || 'all';
 
     const now = new Date();
     const where: Record<string, unknown> = {};
@@ -2601,9 +2602,9 @@ adminRouter.post('/storage/cleanup-orphans', async (req: Request, res: Response,
 
 adminRouter.get('/reports', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const filter = (req.query.filter as string) || 'all';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const filter = queryString(req, 'filter') || 'all';
 
     const where: Record<string, unknown> = {};
     if (filter === 'pending' || filter === 'resolved' || filter === 'dismissed') {
@@ -2842,9 +2843,9 @@ async function emitSupportTicketCount() {
 
 adminRouter.get('/support/tickets', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit as string, 10) || 20));
-    const status = (req.query.status as string) || 'all';
+    const page = queryInt(req, 'page', { defaultValue: 1, min: 1 });
+    const limit = queryInt(req, 'limit', { defaultValue: 20, min: 1, max: 100 });
+    const status = queryString(req, 'status') || 'all';
 
     const where: Record<string, unknown> = {};
     if (status === 'open' || status === 'claimed' || status === 'closed') {
@@ -2943,8 +2944,8 @@ adminRouter.post('/support/tickets/:id/claim', async (req: Request<{ id: string 
 adminRouter.get('/support/tickets/:id/messages', async (req: Request<{ id: string }>, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
-    const before = req.query.before as string | undefined;
-    const limit = Math.min(parseInt(req.query.limit as string, 10) || 50, 100);
+    const before = queryString(req, 'before');
+    const limit = queryInt(req, 'limit', { defaultValue: 50, max: 100 });
 
     const ticket = await prisma.supportTicket.findUnique({ where: { id } });
     if (!ticket) throw new NotFoundError('Ticket');

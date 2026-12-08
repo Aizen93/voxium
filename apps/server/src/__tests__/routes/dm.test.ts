@@ -475,6 +475,46 @@ describe('DM routes — GET /:conversationId/messages', () => {
 
     expect(res.status).toBe(404);
   });
+
+  it('supports single-string before, around, and limit query parameters', async () => {
+    const app = createApp();
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
+    vi.mocked(prisma.message.findMany).mockResolvedValueOnce([mockMessage] as any);
+
+    const beforeRes = await request(app).get('/api/v1/dm/conv-1/messages?before=2024-01-02T00:00:00.000Z&limit=10');
+    expect(beforeRes.status).toBe(200);
+    expect(beforeRes.body.data).toHaveLength(1);
+
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
+    vi.mocked(prisma.message.findUnique).mockResolvedValueOnce({
+      id: 'msg-1',
+      conversationId: 'conv-1',
+      createdAt: new Date('2024-01-01T00:00:00.000Z'),
+    } as any);
+    vi.mocked(prisma.message.findMany)
+      .mockResolvedValueOnce([mockMessage] as any)
+      .mockResolvedValueOnce([] as any);
+
+    const aroundRes = await request(app).get('/api/v1/dm/conv-1/messages?around=msg-1');
+    expect(aroundRes.status).toBe(200);
+    expect(aroundRes.body.targetMessageId).toBe('msg-1');
+  });
+
+  it('returns 400 for repeated or nested query parameters instead of 500', async () => {
+    const app = createApp();
+    for (const query of [
+      'before=2024-01-01T00:00:00.000Z&before=2024-01-02T00:00:00.000Z',
+      'around=msg-1&around=msg-2',
+      'limit=10&limit=20',
+      'around[id]=msg-1',
+    ]) {
+      const res = await request(app).get(`/api/v1/dm/conv-1/messages?${query}`);
+      expect(res.status, query).toBe(400);
+      expect(res.body.success).toBe(false);
+    }
+    expect(prisma.message.findMany).not.toHaveBeenCalled();
+    expect(prisma.message.findUnique).not.toHaveBeenCalled();
+  });
 });
 
 describe('DM routes — POST /:conversationId/messages', () => {

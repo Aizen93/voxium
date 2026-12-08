@@ -8,6 +8,7 @@ import { isFeatureEnabled } from '../utils/featureFlags';
 import type { SupportMessageData } from '@voxium/shared';
 import { getIO } from '../websocket/socketServer';
 import { sanitizeText } from '../utils/sanitize';
+import { queryInt, queryString } from '../utils/query';
 
 export const supportRouter = Router();
 
@@ -138,8 +139,8 @@ supportRouter.get('/ticket', async (req: Request, res: Response, next: NextFunct
       return res.json({ success: true, data: { ticket: null, messages: [] } });
     }
 
-    const before = req.query.before as string | undefined;
-    const limit = Math.min(parseInt(req.query.limit as string, 10) || 50, 100);
+    const before = queryString(req, 'before');
+    const limit = queryInt(req, 'limit', { defaultValue: 50, max: 100 });
 
     const where: Record<string, unknown> = { ticketId: ticket.id };
     if (before) {

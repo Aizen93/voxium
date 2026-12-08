@@ -18,6 +18,7 @@ import { sanitizeText } from '../utils/sanitize';
 import { rateLimitRoleManage } from '../middleware/rateLimiter';
 import { hasServerPermission, hasChannelPermission, getHighestRolePosition, getEffectivePermissions } from '../utils/permissionCalculator';
 import { syncChannelVisibilityRooms } from '../utils/channelVisibilityRooms';
+import { queryString } from '../utils/query';
 
 export const roleRouter = Router({ mergeParams: true });
 
@@ -610,8 +611,8 @@ roleRouter.get(
   async (req: Request<{ serverId: string }>, res: Response, next: NextFunction) => {
     try {
       const { serverId } = req.params;
-      const targetUserId = (req.query.userId as string) || req.user!.userId;
-      const channelId = req.query.channelId as string | undefined;
+      const targetUserId = queryString(req, 'userId') || req.user!.userId;
+      const channelId = queryString(req, 'channelId');
 
       const membership = await prisma.serverMember.findUnique({
         where: { userId_serverId: { userId: req.user!.userId, serverId } },
