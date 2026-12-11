@@ -620,7 +620,24 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Installs the TLS crypto provider of every HTTPS client in the process (the
+/// notification avatar download through ureq, the update check through the
+/// updater's reqwest), before either is built. rustls is linked with two
+/// providers, ring (through the updater) and aws-lc-rs (through ureq), and with
+/// two it cannot pick one from its features: a client that asked it to would
+/// panic. Installed here, one provider serves both, whatever runs first, and
+/// aws-lc-rs offers the hybrid post-quantum key exchange. False when a provider
+/// was installed already.
+fn install_tls_crypto_provider() -> bool {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_ok()
+}
+
 pub fn run() {
+    if !install_tls_crypto_provider() {
+        eprintln!("[Voxium] A TLS crypto provider was installed already: keeping it");
+    }
     let builder = tauri::Builder::default();
 
     // One running app per build. Closing the window hides the app in the tray,
@@ -1141,6 +1158,49 @@ mod updater_config_tests {
         assert!(!official.endpoints.is_empty());
         assert!(official.endpoints.iter().all(|url| url.scheme() == "https"));
         assert!(!official.pubkey.is_empty());
+    }
+}
+
+/// One TLS crypto provider for the whole process, installed before anything
+/// is built, and it offers the hybrid post-quantum key exchange.
+#[cfg(test)]
+mod tls_provider_tests {
+    use super::install_tls_crypto_provider;
+
+    #[test]
+    fn every_client_gets_aws_lc_rs_with_its_post_quantum_group() {
+        // The first call of the test process installs it; another test may have
+        // installed it already, which changes nothing: the call is the same
+        install_tls_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("a process default");
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768),
+            "aws-lc-rs, with its hybrid post-quantum group"
+        );
+        assert!(
+            !install_tls_crypto_provider(),
+            "a second install keeps the first"
+        );
+    }
+
+    #[test]
+    fn run_installs_it_before_building_anything() {
+        let source = include_str!("lib.rs");
+        let code = &source[..source
+            .find("\n#[cfg(test)]")
+            .expect("the tests follow the code")];
+        let run = &code[code.find("pub fn run() {").expect("run")..];
+        let install = run
+            .find("install_tls_crypto_provider()")
+            .expect("installed in run");
+        let builder = run.find("tauri::Builder::default()").expect("the builder");
+        assert!(
+            install < builder,
+            "before the app and its plugins are built"
+        );
     }
 }
 
