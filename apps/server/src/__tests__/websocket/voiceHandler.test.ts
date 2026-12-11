@@ -346,7 +346,7 @@ describe('voiceHandler — voice:join', () => {
     expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'You are not a member of this server.' });
   });
 
-  it('does not emit full error when channel is empty (limit check requires existing users)', async () => {
+  it('does not emit full error when channel is empty and the limit is 1', async () => {
     vi.mocked(prisma.channel.findUnique).mockResolvedValueOnce({ serverId: 's1', type: 'voice' } as any);
     vi.mocked(prisma.serverMember.findUnique).mockResolvedValueOnce({ userId: 'user-1', serverId: 's1' } as any);
     vi.mocked(getEffectiveLimits).mockResolvedValueOnce({
@@ -357,8 +357,8 @@ describe('voiceHandler — voice:join', () => {
     });
     const handler = handlers.get('voice:join')!;
     await handler('channel-1');
-    // With no existing users in the channel, the limit check is bypassed
-    // (voiceChannelUsers.get(channelId) is undefined), so the "full" error is not emitted
+    // An empty channel holds no other occupant: 0 is below the limit of 1, so
+    // the "full" error is not emitted
     expect(socket.emit).not.toHaveBeenCalledWith('voice:error', { message: 'Voice channel is full' });
   });
 
@@ -1081,7 +1081,7 @@ describe('voiceHandler — server-muted blocks self-unmute (voice:mute)', () => 
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { hasChannelPermission } from '../../utils/permissionCalculator';
-import { createWebRtcTransport } from '../../mediasoup/mediasoupManager';
+import { createWebRtcTransport, getOrCreateRouter } from '../../mediasoup/mediasoupManager';
 import { isNodeAlive as redisIsNodeAlive, socketExistsInCluster as redisSocketExists, liveNodeCounts as redisLiveNodeCounts, liveClusterSocketIds as redisLiveSocketIds, heartbeatProvablyFresh as redisHeartbeatFresh } from '../../utils/redis';
 
 /** All transports created since the last vi.clearAllMocks(), in creation order:
@@ -1420,13 +1420,29 @@ describe('voiceHandler — "speaking" is broadcast only for a session holding a 
       expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-nomic-m1']));
     });
 
-    it('server mute while not speaking emits none', async () => {
+    it('server mute while the latest state sent is "not speaking" still emits one "not speaking" (the one sent may be held, the ring lit)', async () => {
       const { io, handlers, moderator } = await speakerAndModerator('nomic-m2');
       handlers.get('voice:speaking')!(true);
       handlers.get('voice:speaking')!(false);
       io._emit.mockClear();
       await moderator.get('voice:server_mute')!({ userId: 'nomic-m2', muted: true });
-      expect(speakingBroadcasts(io)).toEqual([]);
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2')]);
+    });
+
+    it('server deafen while the latest state sent is "not speaking" still emits one "not speaking"', async () => {
+      const { io, handlers, moderator } = await speakerAndModerator('nomic-m2b');
+      handlers.get('voice:speaking')!(true);
+      handlers.get('voice:speaking')!(false);
+      io._emit.mockClear();
+      await moderator.get('voice:server_deafen')!({ userId: 'nomic-m2b', deafened: true });
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2b')]);
+    });
+
+    it('server mute of a participant who never sent a state emits one "not speaking"', async () => {
+      const { io, moderator } = await speakerAndModerator('nomic-m2c');
+      io._emit.mockClear();
+      await moderator.get('voice:server_mute')!({ userId: 'nomic-m2c', muted: true });
+      expect(speakingBroadcasts(io)).toEqual([off('nomic-m2c')]);
     });
 
     it('server deafen while shown speaking emits one "not speaking"', async () => {
@@ -1463,6 +1479,188 @@ describe('voiceHandler — "speaking" is broadcast only for a session holding a 
     await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [false]);
     await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
     expect(speakingBroadcasts(io).map((p) => p.speaking)).toEqual([true, false, true]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
+  });
+});
+
+describe('voiceHandler — the self-mute and the speaking ring agree', () => {
+  // What the server holds as a session's self-mute is the person's own state:
+  // the mute flag, or push-to-talk with its key up (a push-to-talk join states
+  // itself muted, the key's press and release send voice:mute). A session it
+  // holds self-muted is never shown speaking, and the ring follows a change of
+  // that state at once.
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockVoiceRedis.get.mockResolvedValue(null);
+  });
+
+  const speakingBroadcasts = (io: ReturnType<typeof createMockIO>) =>
+    io._emit.mock.calls.filter(([event]) => event === 'voice:speaking').map(([, payload]) => payload);
+  const stateUpdates = (io: ReturnType<typeof createMockIO>) =>
+    io._emit.mock.calls.filter(([event]) => event === 'voice:state_update').map(([, payload]) => payload);
+  const ring = (id: string, speaking: boolean) => ({ channelId: `ch-${id}`, userId: id, speaking });
+
+  /** A joined participant holding a microphone producer, joined with `state`. */
+  async function inCall(id: string, state?: { selfMute: boolean; selfDeaf: boolean }) {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket(id, `sock-${id}`);
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!(`ch-${id}`, state);
+    await handlers.get('voice:produce')!({ kind: 'audio', rtpParameters: {} }, vi.fn());
+    const transports = await getCreatedTransports();
+    const mic = await transports[transports.length - 2].produce.mock.results[0].value;
+    io._emit.mockClear();
+    io.to.mockClear();
+    return { io, socket, handlers, mic };
+  }
+
+  it('a deafen, then the push-to-talk key: deafened and not muted, the microphone producer live and its ring shown', async () => {
+    const { io, handlers, mic } = await inCall('sm-0');
+    handlers.get('voice:deaf')!(true);
+    expect(stateUpdates(io).at(-1)).toMatchObject({ selfMute: true, selfDeaf: true });
+    expect(mic.paused).toBe(true);
+
+    handlers.get('voice:mute')!(false);
+    expect(stateUpdates(io).at(-1)).toMatchObject({ selfMute: false, selfDeaf: true });
+    expect(mic.paused).toBe(false);
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io).at(-1)).toEqual(ring('sm-0', true));
+  });
+
+  it('a session joined self-muted (push-to-talk, the key up) is never shown speaking; "not speaking" still goes out', async () => {
+    const { io, handlers } = await inCall('sm-1', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    handlers.get('voice:speaking')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-1', false)]);
+  });
+
+  it('a "speaking" sent before the producer of a self-muted session gets no replay at the producer', async () => {
+    const io = createMockIO();
+    const { socket, handlers } = createMockSocket('sm-1b', 'sock-sm-1b');
+    handleVoiceEvents(io as any, socket as any);
+    await handlers.get('voice:join')!('ch-sm-1b', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true);
+    io._emit.mockClear();
+    await handlers.get('voice:produce')!({ kind: 'audio', rtpParameters: {} }, vi.fn());
+    expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a self-mute switched on while shown speaking turns the ring off at once, to the channel room only', async () => {
+    const { io, handlers } = await inCall('sm-2');
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-2', true)]);
+    io._emit.mockClear();
+    io.to.mockClear();
+
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-2', false)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-2']));
+  });
+
+  it('a self-mute switched on while not speaking sends "not speaking" all the same; sent again while muted it adds nothing', async () => {
+    const { io, handlers } = await inCall('sm-3');
+    handlers.get('voice:speaking')!(true);
+    handlers.get('voice:speaking')!(false);
+    io._emit.mockClear();
+    // The latest state SENT says nothing of what was last broadcast (a "not
+    // speaking" can be held by the indicator's budget): a "not speaking"
+    // more is harmless
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-3', false)]);
+
+    handlers.get('voice:speaking')!(true); // refused: muted
+    handlers.get('voice:mute')!(true); // no change
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-3', false)]);
+  });
+
+  it('the deafen that implies the mute turns the ring off the same way', async () => {
+    const { io, handlers } = await inCall('sm-4');
+    handlers.get('voice:speaking')!(true);
+    io._emit.mockClear();
+    handlers.get('voice:deaf')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-4', false)]);
+  });
+
+  it('un-muted while its latest state is "speaking": the ring is shown once (the key\'s un-mute may arrive after the detector\'s "speaking")', async () => {
+    const { io, handlers } = await inCall('sm-5', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:speaking')!(true); // refused while muted, recorded
+    expect(speakingBroadcasts(io)).toEqual([]);
+
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-5', true)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-5']));
+    // Once: an un-mute that changes nothing shows nothing more
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-5', true)]);
+  });
+
+  it('un-muted first, then "speaking": the ring is shown once, at the speaking', async () => {
+    const { io, handlers } = await inCall('sm-6', { selfMute: true, selfDeaf: false });
+    handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    handlers.get('voice:speaking')!(true);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-6', true)]);
+  });
+
+  it('un-muted with its latest state "not speaking", with no microphone producer, or under a server mute: nothing is shown', async () => {
+    const quiet = await inCall('sm-7', { selfMute: true, selfDeaf: false });
+    quiet.handlers.get('voice:speaking')!(true);
+    quiet.handlers.get('voice:speaking')!(false);
+    quiet.io._emit.mockClear();
+    quiet.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(quiet.io)).toEqual([]);
+
+    const closed = await inCall('sm-8', { selfMute: true, selfDeaf: false });
+    closed.handlers.get('voice:speaking')!(true);
+    closed.handlers.get('voice:producer:close')!({ producerId: closed.mic.id });
+    closed.io._emit.mockClear();
+    closed.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(closed.io)).toEqual([]);
+
+    // Server-muted before the join: the un-mute itself is refused
+    mockVoiceRedis.get.mockImplementation((key: string) =>
+      Promise.resolve(key === 'voice:server_muted:s1:sm-9' ? '1' : null));
+    const moderated = await inCall('sm-9', { selfMute: true, selfDeaf: false });
+    moderated.handlers.get('voice:speaking')!(true);
+    moderated.handlers.get('voice:mute')!(false);
+    expect(speakingBroadcasts(moderated.io)).toEqual([]);
+    expect(stateUpdates(moderated.io)).toEqual([]);
+  });
+
+  it('on the owner node, a relayed participant behind a shim gets the same treatment', async () => {
+    const io = createMockIO();
+    const shim = { id: 'shim-sm-10', data: { userId: 'sm-10' }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-sm-10', { selfMute: true, selfDeaf: false }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:produce', [{ kind: 'audio', rtpParameters: {} }], vi.fn());
+    io._emit.mockClear();
+
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    expect(speakingBroadcasts(io)).toEqual([]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [false]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-10', true)]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [true]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-10', true), ring('sm-10', false)]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    expect(speakingBroadcasts(io)).toHaveLength(2);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
+  });
+
+  it('on the owner node, a relayed participant\'s self-mute switched on while its latest state is "not speaking" turns the ring off too', async () => {
+    const io = createMockIO();
+    const shim = { id: 'shim-sm-11', data: { userId: 'sm-11' }, emit: vi.fn(), join: vi.fn(), leave: vi.fn() };
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:join', ['ch-sm-11', { selfMute: false, selfDeaf: false }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:produce', [{ kind: 'audio', rtpParameters: {} }], vi.fn());
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [true]);
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:speaking', [false]);
+    io._emit.mockClear();
+    io.to.mockClear();
+
+    await dispatchVoiceEvent(io as any, shim as any, 'voice:mute', [true]);
+    expect(speakingBroadcasts(io)).toEqual([ring('sm-11', false)]);
+    expect(new Set(io.to.mock.calls.map(([room]) => room))).toEqual(new Set(['channel:ch-sm-11']));
     await dispatchVoiceEvent(io as any, shim as any, 'voice:leave', []);
   });
 });
@@ -1838,6 +2036,126 @@ describe('voiceHandler — private channel broadcasts (HIGH-8)', () => {
 
     expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-6');
     expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-6');
+  });
+
+  describe('every way out of a voice channel asks the VIEW question', () => {
+    afterEach(() => {
+      vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    });
+
+    /** CONNECT is granted (the join's question); VIEW_CHANNEL (the question
+     *  asked on the way out) and anything else is not. */
+    function connectWithoutView() {
+      vi.mocked(hasChannelPermission).mockImplementation((async (...args: unknown[]) => args[3] === (1n << 14n)) as never);
+    }
+    const flushViewCheck = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    it('a join that ends at its Router: a socket without VIEW leaves the visibility room it had entered', async () => {
+      connectWithoutView();
+      vi.mocked(getOrCreateRouter).mockRejectedValueOnce(new Error('no worker'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-7', 'sock-h8-7');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-7');
+      await flushViewCheck();
+
+      expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'Voice server unavailable. Please try again later.' });
+      expect(socket.join).toHaveBeenCalledWith('channel:ch-h8-7');
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-7');
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-7');
+      errorSpy.mockRestore();
+    });
+
+    it('a join that ends at its transports: a socket without VIEW leaves the visibility room it had entered', async () => {
+      connectWithoutView();
+      vi.mocked(createWebRtcTransport).mockRejectedValueOnce(new Error('no port'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-8', 'sock-h8-8');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-8');
+      await flushViewCheck();
+
+      expect(socket.emit).toHaveBeenCalledWith('voice:error', { message: 'Failed to create voice connection.' });
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-8');
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-8');
+      errorSpy.mockRestore();
+    });
+
+    it('a join that ends early keeps the visibility room for a socket that may VIEW the channel', async () => {
+      vi.mocked(getOrCreateRouter).mockRejectedValueOnce(new Error('no worker'));
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const { socket, handlers } = createMockSocket('h8-9', 'sock-h8-9');
+      handleVoiceEvents(createMockIO() as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-9');
+      await flushViewCheck();
+
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-9');
+      expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-9');
+      errorSpy.mockRestore();
+    });
+
+    it('a participant without VIEW who joins the same channel again keeps the room of the new session, and loses it at the leave', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const { socket, handlers } = createMockSocket('h8-10', 'sock-h8-10');
+      handleVoiceEvents(io as any, socket as any);
+      await handlers.get('voice:join')!('ch-h8-10');
+      // The second join force-leaves the first session, which asks the VIEW
+      // question; its answer arrives once the socket is in the channel again
+      await handlers.get('voice:join')!('ch-h8-10');
+      await flushViewCheck();
+      expect(socket.data.voiceChannelId).toBe('ch-h8-10');
+      expect(socket.leave).toHaveBeenCalledWith('voice:ch-h8-10');
+      expect(socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-10');
+
+      handlers.get('voice:leave')!();
+      await flushViewCheck();
+      expect(socket.leave).toHaveBeenCalledWith('channel:ch-h8-10');
+      await settleDepartures();
+    });
+
+    it('a second socket of the same user takes the session: the evicted socket without VIEW leaves the visibility room', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const first = createMockSocket('h8-11', 'sock-h8-11-a');
+      const second = createMockSocket('h8-11', 'sock-h8-11-b');
+      io.sockets.sockets.set(first.socket.id, first.socket);
+      handleVoiceEvents(io as any, first.socket as any);
+      handleVoiceEvents(io as any, second.socket as any);
+      await first.handlers.get('voice:join')!('ch-h8-11');
+
+      await second.handlers.get('voice:join')!('ch-h8-11');
+      await flushViewCheck();
+      expect(first.socket.data.voiceChannelId).toBeUndefined();
+      expect(first.socket.leave).toHaveBeenCalledWith('voice:ch-h8-11');
+      expect(first.socket.leave).toHaveBeenCalledWith('channel:ch-h8-11');
+      // The socket that holds the session keeps the room
+      expect(second.socket.leave).not.toHaveBeenCalledWith('channel:ch-h8-11');
+      cleanupChannelVoice(io as any, 'ch-h8-11');
+    });
+
+    it('a stale socket whose session a newer socket holds leaves the visibility room at its own leave, without VIEW', async () => {
+      connectWithoutView();
+      const io = createMockIO();
+      const first = createMockSocket('h8-12', 'sock-h8-12-a');
+      const second = createMockSocket('h8-12', 'sock-h8-12-b');
+      handleVoiceEvents(io as any, first.socket as any);
+      handleVoiceEvents(io as any, second.socket as any);
+      await first.handlers.get('voice:join')!('ch-h8-12');
+      // The newer socket takes the session; this node did not find the old
+      // socket (it is not in the mock's registry), so its own record stays
+      await second.handlers.get('voice:join')!('ch-h8-12');
+      await flushViewCheck();
+      expect(first.socket.data.voiceChannelId).toBe('ch-h8-12');
+      first.socket.leave.mockClear();
+
+      first.handlers.get('voice:leave')!();
+      await flushViewCheck();
+      expect(first.socket.leave).toHaveBeenCalledWith('voice:ch-h8-12');
+      expect(first.socket.leave).toHaveBeenCalledWith('channel:ch-h8-12');
+      expect(second.socket.data.voiceChannelId).toBe('ch-h8-12');
+      cleanupChannelVoice(io as any, 'ch-h8-12');
+    });
   });
 });
 
@@ -3273,6 +3591,242 @@ describe('voiceHandler — session takeover notice', () => {
   });
 });
 
+// ─── The voice user cap counts the other occupants ──────────────────────────
+// The occupants of a channel are keyed by user id and the cap is checked before
+// the force-leave, so a member's own session counted against them: at the cap
+// their re-join (a transport restart, the same account on a second device) was
+// answered 'Voice channel is full', which names no channel, and the client
+// left the call. The join replaces that session, so only the others count.
+describe('voiceHandler — the voice user cap counts the other occupants', () => {
+  const FULL = { message: 'Voice channel is full' };
+  const limitsWith = (maxVoiceUsersPerChannel: number) => ({
+    maxChannelsPerServer: 20,
+    maxVoiceUsersPerChannel,
+    maxCategoriesPerServer: 12,
+    maxMembersPerServer: 0,
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockJoinablePrisma();
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    mockRelay.getRemoteSession.mockReturnValue(undefined);
+    mockRelay.resolveOrClaimChannelOwner.mockResolvedValue('test-node-1');
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(2));
+  });
+
+  afterEach(() => {
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(12));
+  });
+
+  function participant(io: ReturnType<typeof createMockIO>, userId: string, socketId: string) {
+    const created = createMockSocket(userId, socketId);
+    io.sockets.sockets.set(socketId, created.socket);
+    handleVoiceEvents(io as any, created.socket as any);
+    return created;
+  }
+
+  const transportsSentTo = (socket: { emit: ReturnType<typeof vi.fn> }) =>
+    socket.emit.mock.calls.filter((call: unknown[]) => call[0] === 'voice:transport_created').length;
+
+  it('accepts the re-join of a member already in the channel at the cap', async () => {
+    const io = createMockIO();
+    const a = participant(io, 'cap-a', 'sock-cap-a');
+    const b = participant(io, 'cap-b', 'sock-cap-b');
+    await a.handlers.get('voice:join')!('ch-cap-1');
+    await b.handlers.get('voice:join')!('ch-cap-1');
+    expect(transportsSentTo(a.socket)).toBe(1);
+
+    // Two occupants, limit 2: the channel is full, and A joins it again
+    await a.handlers.get('voice:join')!('ch-cap-1');
+
+    expect(a.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(a.socket)).toBe(2);
+    expect(a.socket.data.voiceChannelId).toBe('ch-cap-1');
+    cleanupChannelVoice(io as any, 'ch-cap-1');
+  });
+
+  it('still refuses another user at the cap', async () => {
+    const io = createMockIO();
+    const a = participant(io, 'cap2-a', 'sock-cap2-a');
+    const b = participant(io, 'cap2-b', 'sock-cap2-b');
+    const c = participant(io, 'cap2-c', 'sock-cap2-c');
+    await a.handlers.get('voice:join')!('ch-cap-2');
+    await b.handlers.get('voice:join')!('ch-cap-2');
+
+    await c.handlers.get('voice:join')!('ch-cap-2');
+
+    expect(c.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(c.socket)).toBe(0);
+    expect(c.socket.data.voiceChannelId).toBeUndefined();
+    // The two in the channel keep their sessions
+    expect(a.socket.data.voiceChannelId).toBe('ch-cap-2');
+    expect(b.socket.data.voiceChannelId).toBe('ch-cap-2');
+    cleanupChannelVoice(io as any, 'ch-cap-2');
+  });
+
+  it('accepts a second socket of the same user at the cap and tells the first its session moved', async () => {
+    const io = createMockIO();
+    const first = participant(io, 'cap3-a', 'sock-cap3-a1');
+    const b = participant(io, 'cap3-b', 'sock-cap3-b');
+    const second = participant(io, 'cap3-a', 'sock-cap3-a2');
+    await first.handlers.get('voice:join')!('ch-cap-3');
+    await b.handlers.get('voice:join')!('ch-cap-3');
+    io.to.mockClear();
+    io._emit.mockClear();
+
+    await second.handlers.get('voice:join')!('ch-cap-3');
+
+    expect(second.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(second.socket)).toBe(1);
+    expect(second.socket.data.voiceChannelId).toBe('ch-cap-3');
+    expect(io.to).toHaveBeenCalledWith('sock-cap3-a1');
+    expect(io._emit).toHaveBeenCalledWith('voice:error', { message: VOICE_SESSION_TAKEN_OVER, channelId: 'ch-cap-3' });
+    expect(first.socket.data.voiceChannelId).toBeUndefined();
+    cleanupChannelVoice(io as any, 'ch-cap-3');
+  });
+
+  it('refuses a first join when the limit is 0', async () => {
+    vi.mocked(getEffectiveLimits).mockResolvedValue(limitsWith(0));
+    const io = createMockIO();
+    const a = participant(io, 'cap4-a', 'sock-cap4-a');
+
+    await a.handlers.get('voice:join')!('ch-cap-4');
+
+    expect(a.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+    expect(transportsSentTo(a.socket)).toBe(0);
+    expect(a.socket.data.voiceChannelId).toBeUndefined();
+  });
+
+  // The cap is checked before the join's awaits and the seat is taken at the
+  // insert after them: a join parked on the router lets another one through.
+  describe('a race for a seat between the check and the insert', () => {
+    beforeEach(() => {
+      // Each joiner's own row, so the arrivals announced can be told apart
+      vi.mocked(prisma.user.findUnique).mockImplementation((async (args: { where: { id: string } }) => (
+        { id: args.where.id, username: args.where.id, displayName: args.where.id, avatarUrl: null }
+      )) as never);
+    });
+
+    afterEach(() => {
+      mockJoinablePrisma();
+    });
+
+    /** The next router lookup waits until the returned function is called. */
+    function parkNextRouter(): () => void {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      vi.mocked(getOrCreateRouter).mockImplementationOnce((async () => { await gate; return mockRouter; }) as never);
+      return release;
+    }
+
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    const occupants = (channelId: string) =>
+      (getVoiceDiagnostics().find((entry) => entry.channelId === channelId)?.users ?? []).map((u) => u.userId).sort();
+
+    const arrivalsAnnounced = (io: ReturnType<typeof createMockIO>, userId: string) =>
+      io._emit.mock.calls.filter((call: unknown[]) =>
+        call[0] === 'voice:user_joined' && (call[1] as { user: { id: string } }).user.id === userId).length;
+
+    it('refuses a newcomer whose check passed for the last seat another newcomer took first', async () => {
+      const io = createMockIO();
+      const a = participant(io, 'cap5-a', 'sock-cap5-a');
+      const b = participant(io, 'cap5-b', 'sock-cap5-b');
+      const c = participant(io, 'cap5-c', 'sock-cap5-c');
+      await a.handlers.get('voice:join')!('ch-cap-5');
+
+      // B passes the check for the last seat, then waits for the router
+      const releaseRouter = parkNextRouter();
+      const bJoin = b.handlers.get('voice:join')!('ch-cap-5');
+      await flush();
+      expect(getOrCreateRouter).toHaveBeenLastCalledWith('ch-cap-5');
+      expect(b.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+
+      // C takes the last seat meanwhile
+      await c.handlers.get('voice:join')!('ch-cap-5');
+      expect(transportsSentTo(c.socket)).toBe(1);
+      const madeBeforeB = vi.mocked(createWebRtcTransport).mock.results.length;
+
+      releaseRouter();
+      await bJoin;
+
+      expect(b.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+      expect(transportsSentTo(b.socket)).toBe(0);
+      const madeForB = await Promise.all(vi.mocked(createWebRtcTransport).mock.results.slice(madeBeforeB).map((r) => r.value));
+      expect(madeForB).toHaveLength(2);
+      for (const transport of madeForB) expect(transport.close).toHaveBeenCalled();
+      expect(b.socket.data.voiceChannelId).toBeUndefined();
+      expect(b.socket.leave).toHaveBeenCalledWith('voice:ch-cap-5');
+      // A viewer of the channel keeps its events
+      expect(b.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-5');
+      expect(occupants('ch-cap-5')).toEqual(['cap5-a', 'cap5-c']);
+      expect(arrivalsAnnounced(io, 'cap5-b')).toBe(0);
+      expect(arrivalsAnnounced(io, 'cap5-c')).toBe(1);
+      cleanupChannelVoice(io as any, 'ch-cap-5');
+    });
+
+    it('a refused newcomer without VIEW leaves the visibility room its join had entered', async () => {
+      // CONNECT is granted; VIEW_CHANNEL, asked on the way out, is not
+      vi.mocked(hasChannelPermission).mockImplementation((async (...args: unknown[]) => args[3] === (1n << 14n)) as never);
+      try {
+        const io = createMockIO();
+        const a = participant(io, 'cap7-a', 'sock-cap7-a');
+        const b = participant(io, 'cap7-b', 'sock-cap7-b');
+        const c = participant(io, 'cap7-c', 'sock-cap7-c');
+        await a.handlers.get('voice:join')!('ch-cap-7');
+
+        const releaseRouter = parkNextRouter();
+        const bJoin = b.handlers.get('voice:join')!('ch-cap-7');
+        await flush();
+        await c.handlers.get('voice:join')!('ch-cap-7');
+        releaseRouter();
+        await bJoin;
+        await flush();
+
+        expect(b.socket.emit).toHaveBeenCalledWith('voice:error', FULL);
+        expect(b.socket.join).toHaveBeenCalledWith('channel:ch-cap-7');
+        expect(b.socket.leave).toHaveBeenCalledWith('channel:ch-cap-7');
+        // The two who hold a seat keep the room of their own channel
+        expect(a.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-7');
+        expect(c.socket.leave).not.toHaveBeenCalledWith('channel:ch-cap-7');
+        cleanupChannelVoice(io as any, 'ch-cap-7');
+      } finally {
+        vi.mocked(hasChannelPermission).mockResolvedValue(true);
+      }
+    });
+
+    it('lets a member re-joining at the cap back in when a newcomer took the seat meanwhile: one over the cap until someone leaves', async () => {
+      const io = createMockIO();
+      const a = participant(io, 'cap6-a', 'sock-cap6-a');
+      const b = participant(io, 'cap6-b', 'sock-cap6-b');
+      const c = participant(io, 'cap6-c', 'sock-cap6-c');
+      await a.handlers.get('voice:join')!('ch-cap-6');
+      await b.handlers.get('voice:join')!('ch-cap-6');
+
+      // A re-joins at the cap: its seat is its own, given up at the
+      // force-leave, and it waits for the router
+      const releaseRouter = parkNextRouter();
+      const aRejoin = a.handlers.get('voice:join')!('ch-cap-6');
+      await flush();
+      expect(occupants('ch-cap-6')).toEqual(['cap6-b']);
+
+      // C finds the seat free and takes it
+      await c.handlers.get('voice:join')!('ch-cap-6');
+      expect(c.socket.data.voiceChannelId).toBe('ch-cap-6');
+
+      releaseRouter();
+      await aRejoin;
+
+      expect(a.socket.emit).not.toHaveBeenCalledWith('voice:error', FULL);
+      expect(transportsSentTo(a.socket)).toBe(2);
+      expect(a.socket.data.voiceChannelId).toBe('ch-cap-6');
+      expect(occupants('ch-cap-6')).toEqual(['cap6-a', 'cap6-b', 'cap6-c']);
+      cleanupChannelVoice(io as any, 'ch-cap-6');
+    });
+  });
+});
+
 // ─── voice:speaking over the rate limit (#90) ───────────────────────────────
 // The mic producer pauses on "not speaking" and resumes on "speaking". The
 // events used to pass a fixed 120-a-minute limit FIRST: once a socket had spent
@@ -3411,6 +3965,57 @@ describe('voiceHandler — voice:speaking keeps the latest state over the rate l
     io._emit.mockClear();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a held "speaking" applied after a self-mute is not broadcast', async () => {
+    const { io, handlers } = await joinedSpeaker('sp-7a');
+    toggles((s) => handlers.get('voice:speaking')!(s), 360); // the indicator budget is spent, ends on false
+    handlers.get('voice:speaking')!(true); // held
+    handlers.get('voice:mute')!(true);
+    io._emit.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(speakingBroadcasts(io)).toEqual([]);
+  });
+
+  it('a self-mute switched on while the budget holds a "not speaking" turns the lit ring off at once, not when the window ends', async () => {
+    const { io, handlers } = await joinedSpeaker('sp-7d');
+    toggles((s) => handlers.get('voice:speaking')!(s), 359); // ends on true
+    handlers.get('voice:speaking')!(true); // the 360th, the last the budget lets through
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    expect(speakingBroadcasts(io).at(-1)).toBe(true); // the ring is lit
+    handlers.get('voice:speaking')!(false); // held until the window ends
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    io._emit.mockClear();
+
+    handlers.get('voice:mute')!(true);
+    expect(speakingBroadcasts(io)).toEqual([false]);
+  });
+
+  /** A moderator in the speaker's channel, on the speaker's io. */
+  async function moderatorIn(io: ReturnType<typeof createMockIO>, id: string) {
+    const moderator = createMockSocket(`mod-${id}`, `sock-mod-${id}`);
+    handleVoiceEvents(io as any, moderator.socket as any);
+    await moderator.handlers.get('voice:join')!(`ch-${id}`);
+    return moderator.handlers;
+  }
+
+  it.each([
+    ['mute', 'voice:server_mute', (id: string) => ({ userId: id, muted: true })],
+    ['deafen', 'voice:server_deafen', (id: string) => ({ userId: id, deafened: true })],
+  ] as const)('a moderator\'s %s switched on while the budget holds a "not speaking" turns the lit ring off at once', async (kind, event, payload) => {
+    const id = `sp-7e-${kind}`;
+    const { io, handlers } = await joinedSpeaker(id);
+    const moderator = await moderatorIn(io, id);
+    toggles((s) => handlers.get('voice:speaking')!(s), 359); // ends on true
+    handlers.get('voice:speaking')!(true); // the 360th, the last the budget lets through
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    expect(speakingBroadcasts(io).at(-1)).toBe(true); // the ring is lit
+    handlers.get('voice:speaking')!(false); // held until the window ends
+    expect(speakingBroadcasts(io)).toHaveLength(360);
+    io._emit.mockClear();
+
+    await moderator.get(event)!(payload(id));
+    expect(speakingBroadcasts(io)).toEqual([false]);
   });
 
   it('a held "speaking" applied after the microphone producer closed is not broadcast', async () => {

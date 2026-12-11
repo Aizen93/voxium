@@ -65,7 +65,10 @@ export function resetAccountStores(): void {
   // (toggleMute/dismissAnnouncement) write STALE prefs back to localStorage —
   // dropping mute/deafen prefs and resurrecting dismissed announcements after
   // a client-side logout→login.
-  const { selfMute, selfDeaf } = useVoiceStore.getState();
+  // A deafen a moderator set is not the person's preference: the deafen kept
+  // is their own (the session's teardown has normally given it back already)
+  const { selfMute, selfDeaf: deafened, deafenedByModerator } = useVoiceStore.getState();
+  const selfDeaf = deafened && !deafenedByModerator;
   const { dismissedIds } = useAnnouncementStore.getState();
   // annotationPrefs-backed fields: persistPrefs/setShowReactions write from
   // STORE state, so reverting them would clobber localStorage with the

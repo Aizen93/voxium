@@ -433,10 +433,29 @@ export function createVoiceHandlers(
     socket.data.voiceChannelId === channelId && voiceChannelUsers.get(channelId)?.get(userId) === media;
 
   /** THE gate of a "speaking" broadcast, for the state applied at event time
-   *  and for the replay at voice:produce: the session is current, not
-   *  server-muted, and holds an open microphone producer. */
+   *  and for the replays at voice:produce and at an un-mute: the session is
+   *  current, neither self-muted (the mute flag, or push-to-talk with its key
+   *  up) nor server-muted, and holds an open microphone producer. */
   const mayShowSpeaking = (channelId: string, media: UserMediaState): boolean =>
-    isCurrentSession(channelId, media) && !media.serverMuted && holdsMicProducer(media);
+    isCurrentSession(channelId, media) && !media.selfMute && !media.serverMuted && holdsMicProducer(media);
+
+  /** The ring follows a change of the session's self-mute at once. Switched
+   *  on, the session is shown not speaking, whatever its latest state: that
+   *  state is the latest SENT, not the latest broadcast, and a "not speaking"
+   *  the indicator's budget is holding leaves the ring lit until its window
+   *  ends (a "not speaking" more is harmless). Switched off, a recorded
+   *  "speaking" is shown once, through the gate: the un-mute and the
+   *  detector's "speaking" that follows a push-to-talk press can arrive in
+   *  either order (a press made while the join was answered, a relay from
+   *  another node), and the ring must not be lost to the order. */
+  function showSelfMuteChange(channelId: string, media: UserMediaState, wasMuted: boolean) {
+    if (media.selfMute === wasMuted) return;
+    if (media.selfMute) {
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: false });
+    } else if (media.speakingRequested === true && mayShowSpeaking(channelId, media)) {
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking: true });
+    }
+  }
 
   // ── voice:join ────────────────────────────────────────────────────────
   on('voice:join', async (channelId: string, state?: { selfMute: boolean; selfDeaf: boolean; deviceId?: string; epoch?: string }) => {
@@ -507,10 +526,21 @@ export function createVoiceHandlers(
       return;
     }
 
-    // Enforce max voice users per channel (dynamic limits)
+    // Enforce max voice users per channel (dynamic limits). The cap counts the
+    // OTHER occupants: the joiner's own session in this channel is replaced by
+    // this join (the force-leave below), so a re-join at the cap (a transport
+    // restart, a second device of the same account) is not refused for the
+    // seat it already holds. A limit of 0 still refuses everyone. Whether the
+    // joiner holds a seat here is read now, before any await: the seat is
+    // given up at the force-leave and taken again only at the insert below,
+    // where a newcomer is checked a second time (heldSeat)
     const existingChannel = voiceChannelUsers.get(channelId);
+    const heldSeat = existingChannel?.has(userId) === true;
     const limits = await getEffectiveLimits(channel.serverId);
-    if (existingChannel && existingChannel.size >= limits.maxVoiceUsersPerChannel) {
+    const otherOccupants = existingChannel
+      ? existingChannel.size - (heldSeat ? 1 : 0)
+      : 0;
+    if (otherOccupants >= limits.maxVoiceUsersPerChannel) {
       socket.emit('voice:error', { message: 'Voice channel is full' });
       return;
     }
@@ -549,6 +579,7 @@ export function createVoiceHandlers(
       socket.emit('voice:error', { message: 'Voice server unavailable. Please try again later.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
+      dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
       return;
     }
 
@@ -567,6 +598,7 @@ export function createVoiceHandlers(
       socket.emit('voice:error', { message: 'Failed to create voice connection.' });
       socket.leave(`voice:${channelId}`);
       socket.data.voiceChannelId = undefined;
+      dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
       return;
     }
 
@@ -591,6 +623,36 @@ export function createVoiceHandlers(
       ...(e2eDeviceId && { e2eDeviceId }),
       ...(e2eEpoch && { e2eEpoch }),
     };
+
+    // The seat is taken here, and the cap was checked before the awaits above:
+    // two newcomers can both have passed it for the last seat, and a member
+    // re-joining at the cap gave their seat up at the force-leave, where a
+    // newcomer could pass it too. A newcomer is checked again against the
+    // live occupants, in the same step as the insert, and refused like the
+    // first check (its transports closed, the voice room left; the channel
+    // room stays only for a socket that may view the channel). What its join
+    // set up stays for the channel, which still has occupants (at least the
+    // limit, which the first check found above zero): the map, its server,
+    // the secure mark, the router. A member who held a seat here is never
+    // refused: when
+    // a newcomer took the seat meanwhile, the channel is one over the cap
+    // until someone leaves. The cap is never exceeded by a newcomer, and a
+    // member is never thrown out of their own call by a race.
+    if (!heldSeat) {
+      const occupantsNow = voiceChannelUsers.get(channelId);
+      const othersNow = occupantsNow
+        ? occupantsNow.size - (occupantsNow.has(userId) ? 1 : 0)
+        : 0;
+      if (othersNow >= limits.maxVoiceUsersPerChannel) {
+        sendTransport.close();
+        recvTransport.close();
+        socket.leave(`voice:${channelId}`);
+        socket.data.voiceChannelId = undefined;
+        dropChannelRoomUnlessViewer(socket, userId, channelId, channel.serverId);
+        socket.emit('voice:error', { message: 'Voice channel is full' });
+        return;
+      }
+    }
 
     // Defensive: the channel Map was created before the awaits above; re-ensure it exists
     // in case a concurrent leave/disconnect drained it mid-join, so this never throws or
@@ -1113,6 +1175,7 @@ export function createVoiceHandlers(
     // If server-muted, user cannot unmute themselves
     if (!muted && userMedia.serverMuted) return;
 
+    const wasMuted = userMedia.selfMute;
     userMedia.selfMute = muted;
 
     if (muted) {
@@ -1123,6 +1186,7 @@ export function createVoiceHandlers(
 
     mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
+    showSelfMuteChange(channelId, userMedia, wasMuted);
   });
 
   // ── voice:deaf ────────────────────────────────────────────────────────
@@ -1138,6 +1202,7 @@ export function createVoiceHandlers(
     // If server-deafened, user cannot undeafen themselves
     if (!deafened && userMedia.serverDeafened) return;
 
+    const wasMuted = userMedia.selfMute;
     userMedia.selfDeaf = deafened;
 
     // Deafen implies mute — if deafening, also mute
@@ -1148,6 +1213,7 @@ export function createVoiceHandlers(
 
     mirrorVoiceStateUpdate(io, channelId, userId, userMedia);
     emitStateUpdate(channelId, userId, userMedia);
+    showSelfMuteChange(channelId, userMedia, wasMuted);
   });
 
   // ── voice:speaking ────────────────────────────────────────────────────
@@ -1183,10 +1249,10 @@ export function createVoiceHandlers(
     applyLatestState(socket, 'voice:speaking', SPEAKING_INDICATOR_EVENTS_PER_MINUTE, () => {
       if (!userMedia || !sameSession()) return;
       // "Speaking" only for a session that can be heard: one holding a
-      // microphone producer (a member without SPEAK holds none) and not
-      // server-muted. Read when applied: a held state can run after the
-      // producer closed or a mute. "Not speaking" always goes out, or a ring
-      // shown earlier would stay on.
+      // microphone producer (a member without SPEAK holds none), neither
+      // self-muted nor server-muted. Read when applied: a held state can run
+      // after the producer closed or a mute. "Not speaking" always goes out,
+      // or a ring shown earlier would stay on.
       if (speaking && !mayShowSpeaking(channelId, userMedia)) return;
       // Channel visibility room — private voice channels must not leak activity server-wide
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId, speaking });
@@ -1228,12 +1294,12 @@ export function createVoiceHandlers(
 
     if (muted) {
       pauseUserAudio(targetMedia);
-      // The ring of a target shown speaking goes off now, not at its next
-      // state change. No notice on un-mute: the gate lets its next "speaking"
-      // through.
-      if (targetMedia.speakingRequested === true) {
-        io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
-      }
+      // The target's ring goes off now, whatever its latest state: that state
+      // is the latest SENT, not the latest broadcast, and a "not speaking" the
+      // indicator's budget is holding leaves the ring lit until its window
+      // ends (a "not speaking" more is harmless). No notice on un-mute: the
+      // gate lets its next "speaking" through.
+      io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
     } else {
       resumeUserAudioIfAllowed(targetMedia);
     }
@@ -1290,9 +1356,10 @@ export function createVoiceHandlers(
       pauseUserAudio(targetMedia);
     }
 
-    // Deafen implies mute: the ring of a target shown speaking goes off now.
-    // No notice on un-deafen: the gate lets its next "speaking" through.
-    if (deafened && targetMedia.speakingRequested === true) {
+    // Deafen implies mute: the target's ring goes off now, whatever its latest
+    // state (as at a server mute, above). No notice on un-deafen: the gate
+    // lets its next "speaking" through.
+    if (deafened) {
       io.to(`channel:${channelId}`).emit('voice:speaking', { channelId, userId: targetId, speaking: false });
     }
 
@@ -2157,6 +2224,34 @@ async function createConsumerForUser(
 
 // ─── Leave / cleanup ────────────────────────────────────────────────────────
 
+/**
+ * voice:join force-joins the participant's socket to the channel's visibility
+ * room (so it always receives its own channel's events, even with unusual
+ * permissions). Members who can VIEW keep that subscription once they are out
+ * of the voice channel — normal room semantics — but a CONNECT-without-VIEW
+ * socket must not keep receiving the room's events. The ways out that ask
+ * here: every leave (a disconnect, an eviction, a deleted channel and a
+ * worker's death go through it), a join that ended before its session existed
+ * (no Router, no transports, a seat lost at the cap), which has entered the
+ * room already, a stale socket's own leave, and the local socket a newer
+ * socket of the same user evicted. Two do NOT ask: a channel this node lost
+ * to another owner (abandonLostChannel: its sessions are asked to join again
+ * and need the room; a socket of it that does not join again keeps the room
+ * until it disconnects), and an evicted socket that lives on another node
+ * (only its home node holds it). A space's deletion empties every room.
+ * Fire-and-forget: a failed check leaves the socket subscribed until it
+ * disconnects. The room is left only while the socket is still out of that
+ * voice channel when the check answers: a join made meanwhile entered the
+ * room for its own session, and must keep it.
+ */
+function dropChannelRoomUnlessViewer(socket: VoiceSocket, userId: string, channelId: string, serverId: string): void {
+  hasChannelPermission(userId, channelId, serverId, Permissions.VIEW_CHANNEL)
+    .then((canView) => {
+      if (!canView && socket.data.voiceChannelId !== channelId) socket.leave(`channel:${channelId}`);
+    })
+    .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, describeCaughtError(err)));
+}
+
 export function leaveCurrentVoiceChannel(
   io: SocketServer<ClientToServerEvents, ServerToClientEvents>,
   socket: VoiceSocket,
@@ -2183,6 +2278,10 @@ export function leaveCurrentVoiceChannel(
   if (!force && ownerMedia && ownerMedia.socketId !== socket.id) {
     socket.leave(`voice:${channelId}`);
     if (socket.data.voiceChannelId === channelId) socket.data.voiceChannelId = undefined;
+    // This socket is out of the voice channel (the session lives on another
+    // socket of the same user): it keeps the visibility room only as a viewer
+    const staleServerId = channelServerMap.get(channelId);
+    if (staleServerId) dropChannelRoomUnlessViewer(socket, userId, channelId, staleServerId);
     return;
   }
 
@@ -2198,6 +2297,11 @@ export function leaveCurrentVoiceChannel(
     if (oldSocket) {
       oldSocket.leave(`voice:${channelId}`);
       oldSocket.data.voiceChannelId = undefined;
+      // The evicted socket is out of the voice channel too (another device of
+      // the same user, or a connection about to end): the visibility room
+      // stays only for a viewer
+      const evictedServerId = channelServerMap.get(channelId);
+      if (evictedServerId) dropChannelRoomUnlessViewer(oldSocket, userId, channelId, evictedServerId);
     }
     // If the evicted session belonged to a RELAYED participant, drop its
     // owner-side shim state so reconnect cycles don't accumulate stale shims.
@@ -2281,19 +2385,7 @@ export function leaveCurrentVoiceChannel(
   socket.leave(`voice:${channelId}`);
   socket.data.voiceChannelId = undefined;
 
-  // voice:join force-joins the participant's socket to the channel's visibility
-  // room (so it always receives its own channel's events, even with unusual
-  // permissions). Members who can VIEW keep that subscription after leaving —
-  // normal room semantics — but a CONNECT-without-VIEW participant must not
-  // keep receiving presence events. Fire-and-forget: a failed check just leaves
-  // the socket subscribed until disconnect, same as before this guard existed.
-  if (serverId) {
-    hasChannelPermission(userId, channelId, serverId, Permissions.VIEW_CHANNEL)
-      .then((canView) => {
-        if (!canView) socket.leave(`channel:${channelId}`);
-      })
-      .catch((err) => console.warn(`[Voice] VIEW re-check on leave failed for ${userId}:`, describeCaughtError(err)));
-  }
+  if (serverId) dropChannelRoomUnlessViewer(socket, userId, channelId, serverId);
 
   // Broadcast to the channel's visibility room (VIEW_CHANNEL-scoped), with the
   // E2E epoch of the session that left when it announced one (secure voice):
