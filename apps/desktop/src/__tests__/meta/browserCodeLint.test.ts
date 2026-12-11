@@ -1,8 +1,9 @@
 // @vitest-environment node
-// The desktop and admin apps' code runs in a browser, so their src/ outside
-// src/**/__tests__/** (what tsconfig.browser.json checks) is linted against
-// Node's globals and built-in modules (scripts/lib/eslintBrowserCode.mjs, added
-// by each app's eslint.config.js): the editor shows what
+// The desktop and admin apps' code runs in a browser, and so does packages/shared
+// (bundled into both), so their src/ outside src/**/__tests__/** (what
+// tsconfig.browser.json checks) is linted against Node's globals and built-in
+// modules (scripts/lib/eslintBrowserCode.mjs, added by each package's
+// eslint.config.js): the editor shows what
 // `pnpm typecheck:browser` refuses. Each source string below is linted by
 // ESLint with the package's own config, as `pnpm lint` runs it, under the path
 // given; the files need not exist.
@@ -21,10 +22,11 @@ const PACKAGES = {
   desktop: join(REPO, 'apps', 'desktop'),
   admin: join(REPO, 'apps', 'admin'),
   server: join(REPO, 'apps', 'server'),
+  shared: join(REPO, 'packages', 'shared'),
 } as const;
 type Package = keyof typeof PACKAGES;
 type App = Exclude<Package, 'server'>;
-const APPS: App[] = ['desktop', 'admin'];
+const APPS: App[] = ['desktop', 'admin', 'shared'];
 
 const RULES = new Set(['no-restricted-globals', 'no-restricted-imports']);
 // Written out here, not read from the config: the test says what must be refused.
@@ -117,15 +119,17 @@ const ALLOWED = [
 const SOURCE_PATHS: Record<App, string[]> = {
   desktop: ['src/components/chat/Probe.tsx', 'src/services/probe.ts', 'src/workers/probe.worker.ts', 'src/components/Probe.test.tsx'],
   admin: ['src/components/AdminProbe.tsx', 'src/stores/probe.ts', 'src/stores/probe.spec.ts'],
+  shared: ['src/validators.ts', 'src/probe.ts'],
 };
 
 const OUTSIDE_PATHS: Record<App, string[]> = {
   // the tests, the test setup, config files, scripts
   desktop: ['src/__tests__/stores/probe.test.ts', 'src/__tests__/setup.ts', 'vite.config.ts', 'scripts/probe.mjs'],
   admin: ['src/__tests__/components/probe.test.tsx', 'vite.config.ts'],
+  shared: ['eslint.config.js'],
 };
 
-describe.each(APPS)('the %s app: browser code', (app) => {
+describe.each(APPS)('the %s package: browser code', (app) => {
   it.each(SOURCE_PATHS[app])('%s: refuses each Node-only global used as a value', async (path) => {
     const messages = await restricted(app, path, GLOBALS_AS_VALUES);
     expect(messages.map((m) => m.ruleId)).toEqual(NODE_ONLY_GLOBALS.map(() => 'no-restricted-globals'));
@@ -184,7 +188,8 @@ describe('the server', () => {
 
 // Before each config named its tsconfigRootDir, linting a desktop file and then
 // a server file in one process failed to parse the second ("multiple candidate
-// TSConfigRootDirs"). Every order of the three packages, each with fresh linters.
+// TSConfigRootDirs"). Every order of the three apps, each with fresh linters, and the
+// shared package first and last.
 const ORDERS: Package[][] = [
   ['desktop', 'admin', 'server'],
   ['desktop', 'server', 'admin'],
@@ -192,10 +197,12 @@ const ORDERS: Package[][] = [
   ['admin', 'server', 'desktop'],
   ['server', 'desktop', 'admin'],
   ['server', 'admin', 'desktop'],
+  ['shared', 'desktop', 'server'],
+  ['server', 'admin', 'shared'],
 ];
-const PROBE: Record<Package, string> = { desktop: 'src/probe.ts', admin: 'src/probe.ts', server: 'src/probe.ts' };
+const PROBE: Record<Package, string> = { desktop: 'src/probe.ts', admin: 'src/probe.ts', server: 'src/probe.ts', shared: 'src/probe.ts' };
 
-describe('the three linted packages in one process', () => {
+describe('the linted packages in one process', () => {
   it.each(ORDERS.map((order) => [order.join(' → '), order] as const))('lint in the order %s', async (_, order) => {
     for (const pkg of order) {
       const eslint = new ESLint({ cwd: PACKAGES[pkg] });
