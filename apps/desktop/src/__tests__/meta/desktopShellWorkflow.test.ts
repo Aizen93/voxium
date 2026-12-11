@@ -71,7 +71,7 @@ describe('desktop shell workflow', () => {
       return m![1].split('\n').map((l) => l.trim()).filter(Boolean);
     };
 
-    it('runs on exactly ubuntu-latest and macos-latest, on the same triggers as the Windows job', () => {
+    it('runs on exactly ubuntu-latest and macos-latest, and skips the weekly advisory schedule like the Windows job', () => {
       expect(unix).toContain('runs-on: ${{ matrix.os }}');
       const os = [...unix.matchAll(/- os: ([\w.-]+)/g)].map((m) => m[1]);
       expect(os).toEqual(['ubuntu-latest', 'macos-latest']);
@@ -93,6 +93,8 @@ describe('desktop shell workflow', () => {
       const mine = step(unix, 'Install Linux system dependencies');
       expect(mine).toContain("if: matrix.os == 'ubuntu-latest'");
       expect(mine).toContain('bash .github/scripts/apt-install.sh');
+      // The job's default working directory is the shell's folder; the script's path is the repository's
+      expect(mine).toContain('working-directory: .');
       const theirs = step(release.slice(release.indexOf('\n    steps:\n')), 'Install Linux system dependencies');
       expect(aptPackages(mine).length).toBeGreaterThan(0);
       expect(aptPackages(mine)).toEqual(aptPackages(theirs));
@@ -108,7 +110,9 @@ describe('desktop shell workflow', () => {
       const windows = pins(job('check'));
       for (const pin of pins(unix)) expect(windows).toContain(pin);
       expect(step(unix, 'Install Rust stable')).toContain('toolchain: stable');
-      expect(step(unix, 'Cache Cargo')).toContain('key: ${{ runner.os }}-cargo-check-');
+      const cache = step(unix, 'Cache Cargo');
+      expect(cache).toContain('key: ${{ runner.os }}-cargo-check-');
+      for (const path of ['~/.cargo/registry', '~/.cargo/git', 'apps/desktop/src-tauri/target']) expect(cache, path).toContain(path);
     });
 
     it('has a bounded runtime and asks for no more than the workflow\'s read access', () => {
