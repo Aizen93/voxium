@@ -222,3 +222,45 @@ describe('AdminUserDetail — deleting an account asks for its username', () => 
     expect(store.deleteUser).toHaveBeenCalledWith('u-1');
   });
 });
+
+describe('AdminUserDetail — the ban dialog sends one request at a time', () => {
+  const press = async (label: string) => {
+    const b = qa('button').find((x) => x.textContent?.trim() === label)!;
+    await act(async () => { b.click(); });
+  };
+  const banButton = () => qa('button').find((x) => x.textContent?.trim() === 'Ban') as HTMLButtonElement;
+
+  beforeEach(() => {
+    store.fetchUserOwnedServers.mockResolvedValue([]);
+    store.selectedUser = { ...USER, _count: { messages: 0, memberships: 2, ownedServers: 0 } };
+  });
+
+  it('two clicks while the first ban is out send one request; the button stays mounted, focused and aria-disabled; Cancel works', async () => {
+    let release!: () => void;
+    store.banUser.mockImplementation(() => new Promise<void>((resolve) => { release = resolve; }));
+    await render();
+    await press('Ban User');
+    const button = banButton();
+    button.focus();
+    await act(async () => { button.click(); });
+    await act(async () => { button.click(); });
+    expect(store.banUser).toHaveBeenCalledTimes(1);
+    expect(banButton()).toBe(button);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(button);
+    expect(qa('button').some((x) => x.textContent?.trim() === 'Cancel')).toBe(true);
+    await act(async () => { release(); });
+    expect(toast.success).toHaveBeenCalledWith('User banned');
+  });
+
+  it('after a failure (a timeout) the button works again and a second ban can go out', async () => {
+    store.banUser.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(undefined);
+    await render();
+    await press('Ban User');
+    await act(async () => { banButton().click(); });
+    expect(toast.error).toHaveBeenCalled();
+    expect(banButton().getAttribute('aria-disabled')).toBe('false');
+    await act(async () => { banButton().click(); });
+    expect(store.banUser).toHaveBeenCalledTimes(2);
+  });
+});

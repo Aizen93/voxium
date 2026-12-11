@@ -6,6 +6,7 @@ import { useAdminStore } from '../stores/adminStore';
 import { AdminTable } from './AdminTable';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 import { ANNOUNCEMENT_LEGAL_DOCS, isAnnouncementLegalDoc } from '@voxium/shared';
 import type { Announcement, AnnouncementLegalDoc } from '@voxium/shared';
 
@@ -109,7 +110,7 @@ export function AdminAnnouncements() {
       setShowCreate(false);
       resetForm();
     } catch (err: unknown) {
-      const msg = (axios.isAxiosError(err) && (err.response?.data?.error || err.response?.data?.message)) || 'Failed to create announcement';
+      const msg = (axios.isAxiosError(err) && (err.response?.data?.error || err.response?.data?.message)) || failureMessage(err, 'Failed to create announcement');
       toast.error(msg);
     } finally {
       setCreating(false);
@@ -369,8 +370,8 @@ export function AdminAnnouncements() {
             try {
               await publishAnnouncement(confirmPublish.id);
               toast.success('Announcement published');
-            } catch {
-              toast.error('Failed to publish');
+            } catch (err) {
+              toast.error(failureMessage(err, 'Failed to publish'));
             }
             setConfirmPublish(null);
           }}
@@ -389,8 +390,8 @@ export function AdminAnnouncements() {
             try {
               await deleteAnnouncement(confirmDelete.id);
               toast.success('Announcement deleted');
-            } catch {
-              toast.error('Failed to delete');
+            } catch (err) {
+              toast.error(failureMessage(err, 'Failed to delete'));
             }
             setConfirmDelete(null);
           }}

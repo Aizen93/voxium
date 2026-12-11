@@ -3,6 +3,7 @@ import { ToggleLeft, ToggleRight, RotateCcw, Zap } from 'lucide-react';
 import { Tip } from './Tip';
 import { useAdminStore } from '../stores/adminStore';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 
 export function AdminFeatureFlags() {
   const { featureFlags, fetchFeatureFlags, updateFeatureFlag, resetFeatureFlag } = useAdminStore();
@@ -17,8 +18,8 @@ export function AdminFeatureFlags() {
     try {
       await updateFeatureFlag(name, !currentlyEnabled);
       toast.success(`Feature "${name}" ${!currentlyEnabled ? 'enabled' : 'disabled'}`);
-    } catch {
-      toast.error('Failed to update feature flag');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to update feature flag'));
     } finally {
       setToggling(null);
     }
@@ -28,8 +29,8 @@ export function AdminFeatureFlags() {
     try {
       await resetFeatureFlag(name);
       toast.success(`Feature "${name}" reset to default`);
-    } catch {
-      toast.error('Failed to reset feature flag');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to reset feature flag'));
     }
   };
 

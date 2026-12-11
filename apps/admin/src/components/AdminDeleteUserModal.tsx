@@ -3,7 +3,7 @@ import { X, ArrowRightLeft, Trash2, AlertTriangle } from 'lucide-react';
 import { useAdminStore } from '../stores/adminStore';
 import type { OwnedServerInfo, ServerAction } from '../stores/adminStore';
 import { toast } from '../stores/toastStore';
-import { apiErrorMessage } from '../utils/apiError';
+import { apiErrorMessage, logMessage } from '../utils/apiError';
 import { TypedConfirmInput, typedTextMatches } from './TypedConfirmInput';
 
 interface Props {
@@ -48,7 +48,8 @@ export function AdminDeleteUserModal({ userId, username, onSuccess, onCancel }: 
         );
         setLoading(false);
       })
-      .catch(() => {
+      .catch((err) => {
+        console.error('Failed to load owned servers:', logMessage(err));
         if (!cancelled) {
           setError('Failed to load owned servers');
           setLoading(false);

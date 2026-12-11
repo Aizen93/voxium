@@ -3,6 +3,7 @@ import { Gauge, RotateCcw, Trash2, Save } from 'lucide-react';
 import { Tip } from './Tip';
 import { useAdminStore } from '../stores/adminStore';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 
 interface EditState {
   name: string;
@@ -83,8 +84,8 @@ export function AdminRateLimits() {
       });
       toast.success(`Rate limit "${editing.name}" updated`);
       setEditing(null);
-    } catch {
-      toast.error('Failed to update rate limit');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to update rate limit'));
     }
   };
 
@@ -92,8 +93,8 @@ export function AdminRateLimits() {
     try {
       await resetRateLimit(name);
       toast.success(`Rate limit "${name}" reset to default`);
-    } catch {
-      toast.error('Failed to reset rate limit');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to reset rate limit'));
     }
   };
 
@@ -105,8 +106,8 @@ export function AdminRateLimits() {
       const cleared = await clearUserRateLimits(clearKey.trim());
       toast.success(`Cleared ${cleared} rate limit key(s) for "${clearKey.trim()}"`);
       setClearKey('');
-    } catch {
-      toast.error('Failed to clear user rate limits');
+    } catch (err) {
+      toast.error(failureMessage(err, 'Failed to clear user rate limits'));
     } finally {
       setClearing(false);
     }

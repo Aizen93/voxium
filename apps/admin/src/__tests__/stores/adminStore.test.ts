@@ -33,16 +33,16 @@ describe('adminStore — servers and directory curation', () => {
   it('fetchServers sends listed=1 only while the filter is on', async () => {
     api.get.mockResolvedValue({ data: { data: [server({ id: 'x' })], total: 20 } });
     await useAdminStore.getState().fetchServers(2);
-    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 2, limit: 12, search: '' } });
+    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 2, limit: 12, search: '' }, timeout: 600_000 });
 
     useAdminStore.getState().setServersListedOnly(true);
     useAdminStore.getState().setServersSearch('raid');
     await useAdminStore.getState().fetchServers(1);
-    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 1, limit: 12, search: 'raid', listed: '1' } });
+    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 1, limit: 12, search: 'raid', listed: '1' }, timeout: 600_000 });
 
     useAdminStore.getState().setServersListedOnly(false);
     await useAdminStore.getState().fetchServers();
-    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 1, limit: 12, search: 'raid' } });
+    expect(api.get).toHaveBeenLastCalledWith('/admin/servers', { params: { page: 1, limit: 12, search: 'raid' }, timeout: 600_000 });
   });
 
   it('a slower earlier fetch never paints over a newer one (Search vs "Listed only" overlap)', async () => {
@@ -68,8 +68,8 @@ describe('adminStore — servers and directory curation', () => {
       .mockResolvedValueOnce({ data: { data: [], total: 13 } })
       .mockResolvedValueOnce({ data: { data: [server({ id: 'p2' })], total: 13 } });
     await useAdminStore.getState().fetchServers();
-    expect(api.get).toHaveBeenNthCalledWith(1, '/admin/servers', { params: { page: 3, limit: 12, search: '' } });
-    expect(api.get).toHaveBeenNthCalledWith(2, '/admin/servers', { params: { page: 2, limit: 12, search: '' } });
+    expect(api.get).toHaveBeenNthCalledWith(1, '/admin/servers', { params: { page: 3, limit: 12, search: '' }, timeout: 600_000 });
+    expect(api.get).toHaveBeenNthCalledWith(2, '/admin/servers', { params: { page: 2, limit: 12, search: '' }, timeout: 600_000 });
     expect(useAdminStore.getState().serversPage).toBe(2);
     expect(useAdminStore.getState().servers.map((s) => s.id)).toEqual(['p2']);
     expect(useAdminStore.getState().loading).toBe(false);
@@ -224,13 +224,13 @@ describe('adminStore — server webhooks (moderation)', () => {
     useAdminStore.setState({ serverWebhooks: [WH], serverWebhooksServerId: 'srv-1' });
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 0 } } });
     await useAdminStore.getState().deleteServerWebhook('wh-1', false);
-    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1');
+    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1', { timeout: 600_000 });
     expect(toast.success).toHaveBeenLastCalledWith('Webhook deleted');
     expect(api.get).toHaveBeenLastCalledWith('/admin/servers/srv-1/webhooks');
 
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 3 } } });
     await useAdminStore.getState().deleteServerWebhook('wh-1', true);
-    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1?purge=1');
+    expect(api.delete).toHaveBeenLastCalledWith('/admin/webhooks/wh-1?purge=1', { timeout: 600_000 });
     expect(toast.success).toHaveBeenLastCalledWith('Webhook deleted with 3 messages');
 
     api.delete.mockResolvedValueOnce({ data: { success: true, data: { deletedMessages: 1 } } });

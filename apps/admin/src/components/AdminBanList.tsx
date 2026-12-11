@@ -4,6 +4,7 @@ import { useAdminStore } from '../stores/adminStore';
 import { AdminTable } from './AdminTable';
 import { AdminConfirmModal } from './AdminConfirmModal';
 import { toast } from '../stores/toastStore';
+import { failureMessage } from '../utils/apiError';
 
 /** Four dot-separated parts, each 0 or a number from 1 to 255 without a leading zero. */
 const IPV4_PART = '(?:0|[1-9]\\d?|1\\d\\d|2[0-4]\\d|25[0-5])';
@@ -178,7 +179,7 @@ export function AdminBanList() {
                     setShowAddIp(false);
                     setIpInput('');
                     setReasonInput('');
-                  } catch { toast.error('Failed to add IP ban'); }
+                  } catch (err) { toast.error(failureMessage(err, 'Failed to add IP ban')); }
                 }}
                 className="px-4 py-2 text-sm rounded-md bg-vox-accent-danger text-white hover:bg-red-600"
               >
@@ -202,7 +203,7 @@ export function AdminBanList() {
               toast.success('User unbanned');
               fetchBans();
               fetchIpBans();
-            } catch { toast.error('Failed to unban user'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to unban user')); }
             setConfirmUnban(null);
           }}
           onCancel={() => setConfirmUnban(null)}
@@ -219,7 +220,7 @@ export function AdminBanList() {
             try {
               await removeIpBan(confirmRemoveIp.id);
               toast.success('IP ban removed');
-            } catch { toast.error('Failed to remove IP ban'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to remove IP ban')); }
             setConfirmRemoveIp(null);
           }}
           onCancel={() => setConfirmRemoveIp(null)}
