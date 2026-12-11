@@ -613,7 +613,7 @@ describe('the speaking state once the microphone producer is made', () => {
     expect(restartJoinSelfMute()).toBe(true);
   });
 
-  it('push-to-talk held while self-muted: nothing is sent', async () => {
+  it('push-to-talk held under the mute flag as the first producer is made: the key is heard, the producer is live and the state goes out', async () => {
     useSettingsStore.setState({ voiceMode: 'push_to_talk' });
     try {
       inChannel(fakeTrack('raw'), fakeTrack('gated'));
@@ -622,8 +622,35 @@ describe('the speaking state once the microphone producer is made', () => {
 
       await useVoiceStore.getState().handleTransportCreated(transportCreated());
 
-      expect(micProducers()).toHaveLength(1);
+      const [producer] = micProducers();
+      expect(producer.paused).toBe(false);
+      expect(speakingSent()).toEqual([true]);
+    } finally {
+      useSettingsStore.setState({ voiceMode: 'voice_activity' });
+    }
+  });
+
+  it('push-to-talk held under the mute flag through a transport restart: the hold ends, the new producer starts paused and nothing is sent', async () => {
+    useSettingsStore.setState({ voiceMode: 'push_to_talk' });
+    try {
+      const raw = fakeTrack('raw');
+      inChannel(raw, fakeTrack('gated'));
+      await useVoiceStore.getState().handleTransportCreated(transportCreated());
+      useVoiceStore.setState({ selfMute: true, pttActive: true });
+      raw.enabled = true;
+      aa.state.speaking = true;
+      socket.emit.mockClear();
+
+      restartTransport(0);
+      expect(useVoiceStore.getState().pttActive).toBe(false);
+      await useVoiceStore.getState().handleTransportCreated(transportCreated());
+
+      const [producer] = micProducers();
+      expect(producer.paused).toBe(true);
+      expect(raw.enabled).toBe(false);
       expect(speakingSent()).toEqual([]);
+      // What the re-join stated (muted) is what the microphone is: nothing more to tell
+      expect(socket.emit).not.toHaveBeenCalledWith('voice:mute', expect.anything());
     } finally {
       useSettingsStore.setState({ voiceMode: 'voice_activity' });
     }
