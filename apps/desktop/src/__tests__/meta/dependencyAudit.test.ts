@@ -56,6 +56,24 @@ describe('dependency audit policy', () => {
     expect(targets.length).toBe(ecosystems.length);
   });
 
+  it('dependabot proposes the media server and its client in a group of their own, ahead of the production group', () => {
+    // A mediasoup update is a voice change that is listened to before it
+    // merges; inside the production group it held every other update back.
+    // A dependency joins the FIRST group that matches it, so the voice group
+    // has to come before the production group.
+    const npm = ecosystem(read('.github/dependabot.yml'), 'npm');
+    const groups = npm.slice(npm.indexOf('    groups:\n'), npm.indexOf('    ignore:\n'));
+    const voice = groups.indexOf('      voice:\n');
+    const production = groups.indexOf('      production:\n');
+    expect(voice, 'voice group').toBeGreaterThan(-1);
+    expect(production, 'production group').toBeGreaterThan(voice);
+    const voiceGroup = groups.slice(voice, production);
+    expect(voiceGroup).toContain('        patterns: ["mediasoup", "mediasoup-client"]\n');
+    expect(voiceGroup).toContain('        update-types: [minor, patch]\n');
+    // No wildcard: a pattern such as "mediasoup*" would also take in unrelated packages
+    expect(voiceGroup).not.toContain('*');
+  });
+
   it('dependabot waits the same three days as the install guard before proposing a release', () => {
     const bot = read('.github/dependabot.yml');
     const minutes = /^minimumReleaseAge: (\d+)$/m.exec(read('pnpm-workspace.yaml'))?.[1];
