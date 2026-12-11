@@ -13,9 +13,11 @@ import {
   requestVaultRelease,
   subscribeVaultOwnership,
   takeOverVault,
+  vaultNewerThanThisPage,
   vaultOwnershipModeOf,
   type VaultCall,
 } from '../../services/e2e/vaultOwnership';
+import { inDesktopApp, vaultNewerSentenceKey } from '../../services/vaultNewerNotice';
 import { connectSocket, holdSocketConnections } from '../../services/socket';
 import { getAccessToken } from '../../services/tokenStorage';
 import { api } from '../../services/api';
@@ -72,10 +74,16 @@ type View =
   | { kind: 'releasing' }
   | { kind: 'noReply' }
   | { kind: 'opening' }
-  | { kind: 'lost' };
+  | { kind: 'lost' }
+  /**
+   * The vault was written by a newer version of Voxium than this page, and
+   * another tab owns it: this page does not ask that tab to let go nor take
+   * its lock, since it could not open the vault it took.
+   */
+  | { kind: 'newer' };
 
 /** Views in which this tab stays off the socket: it shows a screen, not the app. */
-const OFF_SOCKET: ReadonlySet<View['kind']> = new Set(['blocked', 'asking', 'confirmCall', 'releasing', 'noReply', 'opening', 'lost']);
+const OFF_SOCKET: ReadonlySet<View['kind']> = new Set(['blocked', 'asking', 'confirmCall', 'releasing', 'noReply', 'opening', 'lost', 'newer']);
 
 /** Waits between two tries of the session check when the server did not answer. */
 export const SESSION_CHECK_RETRY_MS = [2_000, 5_000, 10_000, 30_000];
@@ -244,6 +252,7 @@ class GateController {
   readonly release = async (): Promise<void> => {
     this.screened = true;
     this.show({ kind: 'releasing' });
+    if (await this.stoppedByNewerVault('releasing')) return;
     const outcome = await requestVaultRelease(this.userId);
     if (outcome === 'noReply') this.show({ kind: 'noReply' });
     else if (outcome === 'lost') this.show({ kind: 'lost' });
@@ -254,10 +263,28 @@ class GateController {
   readonly takeOver = async (): Promise<void> => {
     this.screened = true;
     this.show({ kind: 'opening' });
+    if (await this.stoppedByNewerVault('opening')) return;
     const outcome = await takeOverVault(this.userId);
     if (outcome === 'lost') this.show({ kind: 'lost' });
     else void this.open();
   };
+
+  /**
+   * Before this page displaces the tab that owns the vault, with the lock (a
+   * release ends that tab's calls, a steal takes its lock): is the vault newer
+   * than this page? Then this page, which could not open the vault, leaves it
+   * to that tab (which may run the newer version) and says why. Without Web
+   * Locks nothing is asked: a claim refused this way is not announced
+   * (becomeOwner), so it displaces nobody. A vault given to this page
+   * meanwhile opens the app as usual (follow); its start then says why
+   * encryption cannot start.
+   */
+  private async stoppedByNewerVault(during: 'releasing' | 'opening'): Promise<boolean> {
+    if (vaultOwnershipModeOf(this.userId) !== 'lock') return false;
+    if (!(await vaultNewerThanThisPage(this.userId))) return false;
+    if (getVaultOwnershipState(this.userId) !== 'owned' && this.view.kind === during) this.show({ kind: 'newer' });
+    return true;
+  }
 
   readonly cancel = (): void => {
     this.show({ kind: 'blocked' });
@@ -361,6 +388,7 @@ function VaultOwnershipScreen({ view, controller }: { view: View; controller: Ga
   }
 
   const lost = view.kind === 'lost';
+  const newer = view.kind === 'newer';
   const busy = view.kind === 'asking' || view.kind === 'releasing' || view.kind === 'opening';
   const busyText =
     view.kind === 'asking' ? t('vaultOwnership.asking')
@@ -381,7 +409,11 @@ function VaultOwnershipScreen({ view, controller }: { view: View; controller: Ga
               {lost ? t('vaultOwnership.lostTitle') : t('vaultOwnership.blockedTitle')}
             </h1>
             <p className="mt-2 text-sm text-vox-text-secondary">
-              {lost ? t('vaultOwnership.lostBody') : t('vaultOwnership.blockedBody')}
+              {lost
+                ? t('vaultOwnership.lostBody')
+                : newer
+                  ? t(vaultNewerSentenceKey(inDesktopApp()))
+                  : t('vaultOwnership.blockedBody')}
             </p>
           </div>
 
@@ -435,10 +467,16 @@ function VaultOwnershipScreen({ view, controller }: { view: View; controller: Ga
                 </button>
               </>
             )}
+            {/* the newest page this browser can load: the other tab keeps the vault meanwhile */}
+            {newer && (
+              <button type="button" onClick={reloadPage} className="btn-primary flex w-full items-center justify-center gap-2 py-2.5">
+                {t('errorBoundary.reloadPage')}
+              </button>
+            )}
           </div>
 
           {/* true with the lock only: without it (fence mode) nothing waits for the other tab */}
-          {(view.kind === 'blocked' || view.kind === 'noReply') && vaultOwnershipModeOf(controller.userId) === 'lock' && (
+          {(view.kind === 'blocked' || view.kind === 'noReply' || newer) && vaultOwnershipModeOf(controller.userId) === 'lock' && (
             <p className="mt-6 text-center text-xs text-vox-text-muted">{t('vaultOwnership.waitingNote')}</p>
           )}
         </div>

@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import { test, expect } from './helpers/fixtures';
 import { testUser, injectAuth } from './helpers/auth';
 import { registerUser } from './helpers/api';
@@ -89,6 +89,19 @@ async function readVault(page: Page, name: string): Promise<{ version: number; r
   }, name);
 }
 
+/** Record, in every page of `context`, the messages the tabs exchange about the vault (VAULT_CHANNEL_NAME). */
+async function recordVaultMessages(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    const seen: unknown[] = [];
+    (window as unknown as { __vaultMessages: unknown[] }).__vaultMessages = seen;
+    const channel = new BroadcastChannel('voxium-e2e-vault');
+    channel.onmessage = (event) => seen.push(event.data);
+  });
+}
+
+const vaultMessages = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __vaultMessages?: Array<Record<string, unknown>> }).__vaultMessages ?? []);
+
 test.describe('a vault a newer version of Voxium wrote', () => {
   test('the app works, encryption does not start or ask anything, the notice and the panel say why, and the vault is untouched', async ({ page, request }) => {
     test.setTimeout(120_000);
@@ -140,5 +153,44 @@ test.describe('a vault a newer version of Voxium wrote', () => {
     expect(await page.evaluate((id) => localStorage.getItem(`voxium_e2e_pk_${id}`), userId)).toBeNull();
     expect(await readVault(page, vaultName)).toEqual({ version: NEWER, records: NEWER_RECORDS });
     expect(errors).toEqual([]);
+  });
+
+  test('a second tab of the same browser: "Use it here" says why, and leaves the vault to the first tab', async ({ browser, request }) => {
+    test.setTimeout(120_000);
+    const user = testUser('vnewer2');
+    const registered = await registerUser(request, user);
+    const vaultName = `voxium-e2e-v2-${registered.user.id}`;
+    const context = await browser.newContext();
+    await recordVaultMessages(context);
+    try {
+      // the first tab owns the vault (it holds its lock), though it cannot use it either
+      const first = await context.newPage();
+      await first.goto('/login');
+      await raiseVault(first, vaultName);
+      await injectAuth(first, registered);
+      await expect(dmHeading(first)).toBeVisible({ timeout: 20_000 });
+
+      // a second tab: the screen of a tab that waits, then "Use it here"
+      const second = await context.newPage();
+      await second.goto('/');
+      await expect(second.getByRole('heading', { name: 'Voxium is open in another tab', exact: true })).toBeVisible({ timeout: 20_000 });
+      await second.getByRole('button', { name: 'Use it here', exact: true }).click();
+
+      // it reads the vault's version first: why it stops, Reload, and the first tab never asked to let go
+      await expect(second.getByText(SENTENCE)).toBeVisible({ timeout: 20_000 });
+      await expect(second.getByRole('button', { name: 'Reload Page', exact: true })).toBeVisible();
+      await expect(second.getByRole('button', { name: 'Use it here', exact: true })).toHaveCount(0);
+      await expect(second.getByRole('heading', { name: 'Direct Messages' })).toHaveCount(0);
+      // the first tab keeps the vault: never the screen of a tab that gave it up
+      await expect(dmHeading(first)).toBeVisible();
+      await expect(first.getByRole('heading', { name: 'Voxium is now open in another tab', exact: true })).toHaveCount(0);
+      // it was asked which call runs, and answered; never asked to let go, and nobody took the vault
+      const seen = await vaultMessages(first);
+      expect(seen.map((m) => m.type)).toEqual(expect.arrayContaining(['query', 'status']));
+      expect(seen.filter((m) => m.type === 'release' || m.type === 'taken')).toEqual([]);
+      expect(await readVault(first, vaultName)).toEqual({ version: NEWER, records: NEWER_RECORDS });
+    } finally {
+      await context.close();
+    }
   });
 });

@@ -43,8 +43,10 @@ vi.mock('../../stores/authStore', () => ({ useAuthStore: { getState: () => auth 
 import { VaultOwnershipGate, installVaultOwnershipHooks, _resetVaultOwnershipGatesForTests } from '../../components/layout/VaultOwnershipGate';
 import {
   getVaultOwnershipState,
+  HIDDEN_START_DELAY_MS,
   LOCK_REQUEST_SETTLE_MS,
   OWNER_REPLY_TIMEOUT_MS,
+  VERSION_PROBE_TIMEOUT_MS,
   TAKEOVER_INTENT_KEY,
   VAULT_LOCK_PREFIX,
   _resetVaultOwnershipForTests,
@@ -53,7 +55,7 @@ import {
 } from '../../services/e2e/vaultOwnership';
 import { vaultDbName } from '../../services/e2e/vault';
 import { registerE2ESessionUser } from '../../services/e2e/session';
-import { releaseVaultOwnershipNotInUse } from '../../services/e2e/vaultOwnership';
+import { releaseVaultOwnershipNotInUse, vaultOwnershipFor } from '../../services/e2e/vaultOwnership';
 import { Bus, FakeChannel, FakeLocks } from '../helpers/fakeVaultOwnership';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -70,11 +72,13 @@ let reload: ReturnType<typeof vi.fn<() => void>>;
 let container: HTMLDivElement;
 let root: Root;
 
-function install(opts: { locks?: boolean; hidden?: boolean } = {}) {
+type Stamp = (name: string, token: string, mode: 'claim' | 'keep') => Promise<'stamped' | 'kept' | 'other' | 'missing'>;
+
+function install(opts: { locks?: boolean; hidden?: boolean; stamp?: Stamp } = {}) {
   _setVaultOwnershipEnvironmentForTests({
     locks: opts.locks === false ? null : locks,
     openChannel: () => new FakeChannel(bus),
-    stamp: async () => 'stamped',
+    stamp: opts.stamp ?? (async () => 'stamped'),
     visibility: () => (opts.hidden ? 'hidden' : 'visible'),
     watchVisibility: () => () => {},
     watchPageLifecycle: () => {},
@@ -567,16 +571,27 @@ describe('VaultOwnershipGate', () => {
   });
 
   it('waits a moment when it starts hidden in a browser, and not in the desktop app, whose window starts hidden', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     install({ hidden: true });
     mount();
-    await settle();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
     expect(appShown()).toBe(false); // a browser tab restored in the background asks later
+    // ...and asks once the wait is over: its start ends here, not inside a later test
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(HIDDEN_START_DELAY_MS + 50);
+    });
+    await vi.waitFor(() => expect(appShown()).toBe(true));
+    vi.useRealTimers();
 
     act(() => root.unmount());
     container.remove();
     _resetVaultOwnershipForTests();
     _resetVaultOwnershipGatesForTests();
     installVaultOwnershipHooks();
+    // the desktop app: another page, with a lock manager of its own
+    locks = new FakeLocks();
     install({ hidden: true });
     vi.stubGlobal('__TAURI_INTERNALS__', {});
     try {
@@ -605,6 +620,351 @@ describe('VaultOwnershipGate', () => {
       await settle();
       expect(me.get).toHaveBeenCalledTimes(2);
       expect(appShown()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+// A page older than the vault: a newer version of Voxium wrote it (vault.ts,
+// VAULT_DB_VERSION), and every open this page makes of it is refused. Such a
+// page never displaces the tab that owns the vault (which may run the newer
+// version), since it could not open the vault it took.
+describe('VaultOwnershipGate — a page older than the vault', () => {
+  const lowerVersion = () => new DOMException('The requested version (1) is less than the existing version (2).', 'VersionError');
+
+  it('"Use it here" asks which call runs, never asks the owner to let go, and says why, with Reload', async () => {
+    const stamps: string[] = [];
+    install({
+      stamp: async (_name, _token, mode) => {
+        stamps.push(mode);
+        throw lowerVersion();
+      },
+    });
+    const owner = ownerTab({ call: 'none' });
+    mount();
+    await settle();
+    expect(text()).toContain('vaultOwnership.blockedTitle');
+
+    await click('vaultOwnership.useHere');
+    await settle();
+    expect(other.received.map((m) => m.type)).toEqual(['query']);
+    expect(owner.lost()).toBe(false);
+    expect(stamps).toEqual(['keep']); // the version read, nothing written
+    expect(text()).toContain('vaultOwnership.blockedTitle');
+    expect(text()).toContain('e2e.vaultNewerBrowser');
+    expect(text()).not.toContain('vaultOwnership.blockedBody');
+    expect(text()).toContain('vaultOwnership.waitingNote');
+    expect(() => button('vaultOwnership.useHere')).toThrow();
+    expect(appShown()).toBe(false);
+    expect(socket.state.lifted).toBe(0);
+
+    await click('errorBoundary.reloadPage');
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(getVaultOwnershipState(userId)).toBe('waiting');
+  });
+
+  it('a frozen owner: "Take over anyway" takes no lock and says why', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    install({
+      stamp: async () => {
+        throw lowerVersion();
+      },
+    });
+    const owner = ownerTab({ frozen: true });
+    mount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    await click('vaultOwnership.useHere');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(OWNER_REPLY_TIMEOUT_MS);
+    });
+    expect(text()).toContain('vaultOwnership.noReply');
+
+    await click('vaultOwnership.takeOverAnyway');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(owner.lost()).toBe(false);
+    expect(locks.requests.some((request) => request.steal)).toBe(false);
+    expect(text()).toContain('e2e.vaultNewerBrowser');
+    expect(appShown()).toBe(false);
+  });
+
+  it('the vault given to it through the queue meanwhile: the app opens as usual, nothing more is asked', async () => {
+    let releaseProbe!: () => void;
+    const probeHeld = new Promise<void>((resolve) => (releaseProbe = resolve));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      stamp: async (_name, _token, mode) => {
+        if (mode === 'keep') {
+          await probeHeld;
+          throw lowerVersion();
+        }
+        throw lowerVersion();
+      },
+    });
+    const owner = ownerTab({ call: 'none' });
+    try {
+      mount();
+      await settle();
+      await click('vaultOwnership.useHere');
+      await settle();
+      // the owning tab closes while this page reads the version
+      owner.release();
+      await settle();
+      releaseProbe();
+      await settle();
+      expect(other.received.map((m) => m.type)).toEqual(['query']);
+      expect(appShown()).toBe(true);
+      expect(text()).not.toContain('e2e.vaultNewerBrowser');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a version read that fails for another reason goes on as before: the owner is asked to let go', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      stamp: async (_name, _token, mode) => {
+        if (mode === 'keep') throw new DOMException('the disk is busy', 'UnknownError');
+        return 'stamped';
+      },
+    });
+    const owner = ownerTab({ call: 'none' });
+    try {
+      mount();
+      await settle();
+      await click('vaultOwnership.useHere');
+      await settle();
+      expect(other.received.map((m) => m.type)).toEqual(['query', 'release', 'taken']);
+      expect(owner.lost()).toBe(true);
+      expect(appShown()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('"Take over anyway", and the vault given to it through the queue during the version read: the app opens, the newer screen never shows', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let releaseProbe!: () => void;
+    const probeHeld = new Promise<void>((resolve) => (releaseProbe = resolve));
+    let answerSession!: () => void;
+    const sessionHeld = new Promise<void>((resolve) => (answerSession = resolve));
+    me.get.mockImplementationOnce(async () => {
+      await sessionHeld;
+      return { data: { data: { id: userId } } };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      stamp: async (_name, _token, mode) => {
+        if (mode === 'keep') await probeHeld;
+        throw lowerVersion();
+      },
+    });
+    const owner = ownerTab({ frozen: true });
+    try {
+      mount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      await click('vaultOwnership.useHere');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(OWNER_REPLY_TIMEOUT_MS);
+      });
+      await click('vaultOwnership.takeOverAnyway');
+      // the owning tab closes while the version is read: the lock comes through the queue
+      owner.release();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      releaseProbe();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      // opening (the session is checked): never the newer screen in between
+      expect(text()).not.toContain('e2e.vaultNewerBrowser');
+      expect(text()).toContain('vaultOwnership.opening');
+      answerSession();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(appShown()).toBe(true);
+      expect(locks.requests.some((request) => request.steal)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('without Web Locks nothing is read first, and a claim refused this way is not announced (a tab that holds the lock would give the vault up on it)', async () => {
+    const stamps: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // this page without Web Locks (or fallen back from them), another tab holding the lock
+    install({
+      locks: false,
+      stamp: async (_name, _token, mode) => {
+        stamps.push(mode);
+        throw lowerVersion();
+      },
+    });
+    ownerTab({ call: 'none' });
+    try {
+      mount();
+      await vi.waitFor(() => expect(appShown()).toBe(true));
+      expect(stamps).toEqual(['claim']);
+      // asked which call runs (a start without Web Locks does), never told it was taken
+      expect(other.received.map((m) => m.type)).toEqual(['query']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a version read that never answers goes on as before once its time is up: the owner is asked to let go', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      stamp: (_name, _token, mode) => (mode === 'keep' ? new Promise(() => {}) : Promise.resolve('stamped' as const)),
+    });
+    const owner = ownerTab({ call: 'none' });
+    try {
+      mount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      await click('vaultOwnership.useHere');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(VERSION_PROBE_TIMEOUT_MS - 10);
+      });
+      // still reading: nothing asked of the owner yet
+      expect(other.received.map((m) => m.type)).toEqual(['query']);
+      expect(text()).toContain('vaultOwnership.releasing');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(other.received.map((m) => m.type)).toEqual(['query', 'release', 'taken']);
+      expect(owner.lost()).toBe(true);
+      expect(warn).toHaveBeenCalledWith('e2e: the vault version was not read in time before taking it over (going on)');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('without Web Locks, a page that cannot use the vault answers only to name a call of its own, and never lets go on request', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      locks: false,
+      stamp: async () => {
+        throw lowerVersion();
+      },
+    });
+    try {
+      mount();
+      await vi.waitFor(() => expect(appShown()).toBe(true));
+      const sent = () => other.received.filter((m) => m.to === 'asker');
+
+      // another tab asks which call runs here: none, so this page says nothing
+      // (the tab that really owns the vault is the one to answer)
+      other.postMessage({ v: 1, type: 'query', vault: vaultKey, from: 'asker', nonce: 'q1' });
+      await settle();
+      expect(sent()).toEqual([]);
+
+      // a call of its own is named, so the asker warns about it
+      voice.activeChannelId = 'voice-channel';
+      other.postMessage({ v: 1, type: 'query', vault: vaultKey, from: 'asker', nonce: 'q2' });
+      await settle();
+      expect(sent()).toEqual([expect.objectContaining({ type: 'status', nonce: 'q2', call: 'voice' })]);
+
+      // asked to let go: no answer, nothing ends here
+      other.postMessage({ v: 1, type: 'release', vault: vaultKey, from: 'asker', nonce: 'r1' });
+      await settle();
+      expect(sent().map((m) => m.type)).toEqual(['status']);
+      expect(voice.leaveChannel).not.toHaveBeenCalled();
+      expect(appShown()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('without Web Locks, the start finding the vault newer makes the page answer only for a call of its own, until a write goes through again', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let next: 'busy' | 'newer' | 'written' = 'busy';
+    install({
+      locks: false,
+      stamp: async () => {
+        if (next === 'busy') throw new DOMException('the disk is busy', 'UnknownError');
+        if (next === 'newer') throw lowerVersion();
+        return 'stamped';
+      },
+    });
+    try {
+      mount();
+      await vi.waitFor(() => expect(appShown()).toBe(true));
+      const answered = () => other.received.filter((m) => m.to === 'asker').map((m) => m.nonce);
+      const ask = async (nonce: string) => {
+        other.postMessage({ v: 1, type: 'query', vault: vaultKey, from: 'asker', nonce });
+        await settle();
+      };
+
+      // its token's first write failed for another reason: it answers as an owner does
+      await ask('q1');
+      expect(answered()).toEqual(['q1']);
+
+      // the service's start writes it again and finds the vault newer: silent without a call
+      next = 'newer';
+      await expect(vaultOwnershipFor(userId).ensure()).rejects.toMatchObject({ name: 'VersionError' });
+      await ask('q2');
+      expect(answered()).toEqual(['q1']);
+
+      // a later write that goes through (the vault made anew at this version) ends that
+      next = 'written';
+      await vaultOwnershipFor(userId).ensure();
+      await ask('q3');
+      expect(answered()).toEqual(['q1', 'q3']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('with the lock, a page that cannot use the vault answers and lets go as before (it is the only owner)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      stamp: async () => {
+        throw lowerVersion();
+      },
+    });
+    try {
+      mount();
+      await settle();
+      expect(appShown()).toBe(true);
+      const sent = () => other.received.filter((m) => m.to === 'asker');
+
+      other.postMessage({ v: 1, type: 'query', vault: vaultKey, from: 'asker', nonce: 'q1' });
+      await settle();
+      expect(sent()).toEqual([expect.objectContaining({ type: 'status', nonce: 'q1', call: 'none' })]);
+
+      other.postMessage({ v: 1, type: 'release', vault: vaultKey, from: 'asker', nonce: 'r1' });
+      await settle();
+      expect(sent().map((m) => m.type)).toEqual(['status', 'releasing', 'released']);
+      expect(text()).toContain('vaultOwnership.lostTitle');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('without Web Locks, a claim that fails for another reason is announced as before', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    install({
+      locks: false,
+      stamp: async () => {
+        throw new DOMException('the disk is busy', 'UnknownError');
+      },
+    });
+    ownerTab({ call: 'none' });
+    try {
+      mount();
+      await vi.waitFor(() => expect(appShown()).toBe(true));
+      expect(other.received.map((m) => m.type)).toEqual(['query', 'taken']);
     } finally {
       warn.mockRestore();
     }

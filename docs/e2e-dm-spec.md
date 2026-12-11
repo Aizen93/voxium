@@ -578,7 +578,8 @@ ciphertexts at one Megolm index. So one page owns a vault at a time
   page gives its vault up; coming back from it, it reloads. A question or a
   release about the vault of an account the page has signed out of (its
   teardown still pending after an account switch) is answered with no call
-  and ends nothing of the account it is signed in to now.
+  and ends nothing of the account it is signed in to now (a page that owns a
+  vault without the lock and cannot use it, §7.5, answers nothing then).
 - **The fence.** Acquiring the vault writes a random owner token into it
   (`vault_owner`): at once at the start and after a steal, and for a tab that
   got the vault through the queue at its first use of it, once the screen has
@@ -727,6 +728,22 @@ page served by an older deployment.
   Olm step is committed. A claim already sent when the raise lands leases its
   page on the server without storing it; the server hands that page out
   again when the lease ends.
+- **An older page does not displace a newer tab (§7.4).** With Web Locks,
+  before a page asks the tab that owns the vault to let go ("Use it here",
+  which ends that tab's calls) or takes its lock ("Take over anyway"), it
+  reads the vault's version with the owner check, which writes nothing (a
+  read with no answer within 3 seconds goes on as before). On a vault a
+  newer version wrote, it asks nothing and takes nothing: its screen says
+  why, with a Reload button, and the other tab keeps the vault. A vault
+  given to such a page through the queue (the owner closed) opens the app as
+  usual, and the start says why encryption cannot start. Without Web Locks
+  (or a page fallen back from them) nothing is read first, and a claim the
+  vault refuses this way is not announced to the other tabs: a tab that holds
+  the lock would give the vault up on that word alone, while a tab without
+  Web Locks keeps it anyway as long as the token on disk is its own. Such a
+  page, owning the vault without the lock and unable to use it, answers
+  another tab's question only to name a call of its own, and never lets the
+  vault go on request: the tab that really owns it is the one to answer.
 
 **Rules for every later build** (stated beside the constant and held by a test
 of the desktop sources):
