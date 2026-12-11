@@ -30,13 +30,17 @@ import {
   e2eChannelScope,
   parseE2EScope,
   isDeletedParticipantId,
+  KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE,
 } from '@voxium/shared';
 import type {
   E2EDeviceEntry,
   E2EDeviceRegistration,
   E2EDeviceRevokeRequest,
+  E2EKeyBackupWrite,
   E2EKeyBundle,
+  E2EKeyChangeProof,
   E2EKeySharePayload,
+  E2EMasterKeyPublication,
   E2EOlmEnvelope,
   E2EPreKey,
   E2EScopeStatesRequest,
@@ -284,6 +288,16 @@ function answerLost(err: unknown): boolean {
 function isDefinitiveRefusal(err: unknown): boolean {
   const status = (err as { response?: { status?: unknown } } | null)?.response?.status;
   return status === 403 || status === 404;
+}
+
+/**
+ * The server's refusal of a key other than the one the account publishes, for
+ * want of proof (spec §14.6): exactly the 403 with that sentence, nothing
+ * written. Any other answer is not this one.
+ */
+function isKeyChangeRefusal(err: unknown): boolean {
+  const response = (err as { response?: { status?: unknown; data?: { error?: unknown } } } | null)?.response;
+  return response?.status === 403 && response.data?.error === KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE;
 }
 
 /**
@@ -1982,12 +1996,66 @@ export class E2EService {
     // a key nobody holds, and it can never be replaced silently.
     await this.vault.putMasterSecret(master.seal(this.vault.pickleKey()));
     this.assertLive();
-    await this.publishMasterKey(master, [own]);
+    try {
+      await this.publishMasterKey(master, [own]);
+    } catch (err) {
+      // Refused for want of proof: the account publishes a key by now
+      // (another device of it published its first key while this one was
+      // starting), and a start carries no proof to replace it (spec §14.6,
+      // §14.7). Nothing was written. Every other answer is handled as before.
+      if (!isKeyChangeRefusal(err)) throw err;
+      if (await this.yieldToPublishedMasterKey(master)) return;
+      throw err;
+    }
     // Published, then disposed: the sealed copy above makes the next start
     // take path A with this same key, so nothing is lost by stopping here.
     this.assertLive();
     await this.vault.putMasterIdentity(this.userId, { masterKey: master.publicKey(), verified: true });
     this.deviceListCache.delete(this.userId);
+  }
+
+  /**
+   * Path D's publication was refused for want of proof: the account publishes
+   * a key this start did not read. The key this start made was never
+   * published, so nothing but this device holds it: it is let go (the sealed
+   * copy, the only thing of it in the vault, deleted) and the device goes on
+   * as one that found a published key (C): the key read again now is pinned
+   * UNVERIFIED and the device waits for an approval like any new one, which
+   * then hands it the account key. True when it let go.
+   *
+   * When the key read again does not verify, nothing changes: this device
+   * keeps the key it made, unpublished, and the refusal stands, as before
+   * (§14.7). When the read gets no answer the key is let go all the same and
+   * nothing is pinned: the next start reads the account key and takes C (or,
+   * for a key that does not verify, D again).
+   */
+  private async yieldToPublishedMasterKey(made: EngineMasterKey): Promise<boolean> {
+    let published: string | null | undefined;
+    try {
+      const res = await this.api.get(`/e2e/devices/me?deviceId=${encodeURIComponent(this.deviceId)}`);
+      this.assertLive();
+      const data = res.data.data as { masterKey?: string | null; masterSignature?: string | null };
+      published = this.verifiedMasterKey(this.userId, data.masterKey, data.masterSignature);
+    } catch (err) {
+      this.assertLive();
+      console.warn('e2e: the published account key could not be read again after this start\'s key was refused:', errText(err));
+      published = undefined;
+    }
+    if (published === null || published === made.publicKey()) return false;
+    // The vault holds one sealed account key: delete it only while it is the
+    // one this start made (spec §14.2, rule 1's one exception). Nothing else
+    // installs a key during a start, so this is a guard, not a branch.
+    if (this.masterKey !== made) return false;
+    await this.vault.deleteMasterSecret();
+    this.assertLive();
+    if (this.masterKey === made) this.masterKey = null;
+    made.free();
+    if (published !== undefined) {
+      await this.vault.putMasterIdentity(this.userId, { masterKey: published, verified: false });
+      this.assertLive();
+    }
+    this.deviceListCache.delete(this.userId);
+    return true;
   }
 
   /**
@@ -1998,8 +2066,13 @@ export class E2EService {
    * cannot prove. Minting is safe HERE precisely because the user asked for
    * it: the danger the bootstrap guards against is a SERVER provoking a mint.
    * Peers see the account safety number change, which is the honest signal.
+   *
+   * The server replaces an account's key, and deletes its backup, only with
+   * the account password or a sign-in made minutes ago (spec §14.6, §15.5):
+   * `password`, typed in the reset's confirmation, goes into those two request
+   * bodies and nowhere else (never onto this service, the vault or a log line).
    */
-  async resetAccountIdentity(): Promise<void> {
+  async resetAccountIdentity(password: string): Promise<void> {
     return this.enqueue(async () => {
       const account = this.requireAccount();
       // Re-publish rather than replace when this device still holds the account
@@ -2021,7 +2094,7 @@ export class E2EService {
           curve25519Key: account.curve25519Key(),
           ed25519Key: account.ed25519Key(),
         },
-      ]);
+      ], password);
       if (!held) {
         try {
           await this.vault.putMasterSecret(master.seal(this.vault.pickleKey()));
@@ -2038,16 +2111,15 @@ export class E2EService {
       await this.vault.putMasterIdentity(this.userId, { masterKey: master.publicKey(), verified: true });
       this.masterKeyConflict = false;
       if (!held) {
-        // The backup subkey is derived from the master key, so every stored
-        // session key just became undecryptable. Leaving them would bill the
-        // user storage for rows nothing can ever read.
-        await this.api.delete('/e2e/message-keys').catch((err) => {
-          console.warn('e2e: could not drop message keys the new identity orphaned:', errText(err));
-        });
+        // The message-key backups were sealed under a subkey of the old key:
+        // the server drops them in the transaction that replaced it, so no
+        // request of its own is sent for them (DELETE /e2e/message-keys).
         // The old backup decrypts to a key this account no longer publishes,
         // so restoring from it could only ever fail. Leaving it would hand the
-        // user a recovery key that looks like a way back and is not.
-        await this.api.delete('/e2e/backup').catch((err) => {
+        // user a recovery key that looks like a way back and is not. Deleting
+        // a stored backup asks the same password.
+        const proof: E2EKeyChangeProof = { password };
+        await this.api.delete('/e2e/backup', { data: proof }).catch((err) => {
           console.warn('e2e: could not drop the superseded key backup:', errText(err));
         });
       }
@@ -2056,10 +2128,16 @@ export class E2EService {
     });
   }
 
-  /** Publish (or re-publish) our master key, optionally signing devices with it. */
+  /**
+   * Publish (or re-publish) our master key, optionally signing devices with it.
+   * `password` only from the reset's confirmation: the server replaces a key
+   * other than the one it holds only with it (or a sign-in made minutes ago),
+   * and the publications of the start send the body they always sent.
+   */
   private async publishMasterKey(
     master: EngineMasterKey,
-    devices: Array<{ deviceId: string; curve25519Key: string; ed25519Key: string }>
+    devices: Array<{ deviceId: string; curve25519Key: string; ed25519Key: string }>,
+    password?: string
   ): Promise<void> {
     const masterKey = master.publicKey();
     const deviceSignatures = devices.map((device) => ({
@@ -2068,11 +2146,13 @@ export class E2EService {
         e2eDeviceCrossCanonical(this.userId, device.deviceId, device.curve25519Key, device.ed25519Key)
       ),
     }));
-    await this.api.put('/e2e/master-key', {
+    const body: E2EMasterKeyPublication = {
       masterKey,
       masterSignature: master.sign(e2eMasterCanonical(this.userId, masterKey)),
       ...(deviceSignatures.length > 0 && { deviceSignatures }),
-    });
+      ...(password !== undefined && { password }),
+    };
+    await this.api.put('/e2e/master-key', body);
   }
 
   private async crossSignOwnDevice(
@@ -2455,8 +2535,15 @@ export class E2EService {
    * blob and clears the record. Anything else throws
    * E2EKeyBackupUnconfirmedError and keeps both. A refusal (4xx) propagates as
    * itself, the vault as it was.
+   *
+   * The server replaces a stored backup with another only with the account
+   * password or a sign-in made minutes ago (spec §15.5): `password`, typed in
+   * the panel's confirmation, goes into the write's body and nowhere else
+   * (never into the vault's record of the write, never into a log line). A
+   * first backup needs none; one refused for want of it is the 403
+   * KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE, a refusal like any other.
    */
-  async createKeyBackup(): Promise<string> {
+  async createKeyBackup(password?: string): Promise<string> {
     return this.enqueue(async () => {
       const master = this.masterKey;
       if (!master) throw new E2EKeyBackupUnavailableError('This device does not hold the account key');
@@ -2490,7 +2577,8 @@ export class E2EService {
       const attempt: KeyBackupWrites = { ...writes, pending: { baseline }, unconfirmed: withUnconfirmed(writes, sealed) };
       await this.vault.putKeyBackupWrites(attempt);
       try {
-        await this.api.put('/e2e/backup', { blob });
+        const body: E2EKeyBackupWrite = { blob, ...(password !== undefined && { password }) };
+        await this.api.put('/e2e/backup', body);
       } catch (err) {
         if (isE2ESessionEnded(err)) throw err;
         if (!writeOutcomeUnknown(err)) {
@@ -2579,10 +2667,15 @@ export class E2EService {
    * nothing is pending against it any more: the record of a write not
    * confirmed goes with it. The digests of blobs sealed and never confirmed
    * stay, so that one landing after this is still recognised.
+   *
+   * The server deletes a stored backup only with the account password or a
+   * sign-in made minutes ago (spec §15.5): `password`, typed in the panel's
+   * confirmation, goes into this one request's body and nowhere else.
    */
-  async deleteKeyBackup(): Promise<void> {
+  async deleteKeyBackup(password: string): Promise<void> {
     await this.enqueue(async () => {
-      await this.api.delete('/e2e/backup');
+      const proof: E2EKeyChangeProof = { password };
+      await this.api.delete('/e2e/backup', { data: proof });
       await this.forgetPendingKeyBackupWrite();
     });
   }

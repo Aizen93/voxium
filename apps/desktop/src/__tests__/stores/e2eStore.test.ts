@@ -103,11 +103,16 @@ vi.mock('../../services/e2e/e2eService', async () => {
   };
 });
 
-import { useE2EStore, stopE2EDeviceListWatch, E2ELinkingCodeUnknownError } from '../../stores/e2eStore';
+import {
+  useE2EStore,
+  stopE2EDeviceListWatch,
+  E2ELinkingCodeUnknownError,
+  isKeyChangePasswordRequired,
+} from '../../stores/e2eStore';
 import { useToastStore } from '../../stores/toastStore';
 import { _resetDevicePasswordNoticeForTests } from '../../services/devicePasswordNotice';
 import i18n from '../../i18n';
-import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import {
   E2EIdentityChangedError,
   E2EKeyBackupUnconfirmedError,
@@ -116,6 +121,8 @@ import {
 
 const USER = 'alice';
 const PEER = 'bob';
+/** The account password a confirmation hands to the actions that ask it. */
+const CONFIRMED_PASSWORD = 'typed-in-the-confirmation';
 
 /** Let the fire-and-forget promises inside initialize() settle. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -569,16 +576,19 @@ describe('e2eStore own-device actions', () => {
       service._canApprove = true;
     });
 
-    await useE2EStore.getState().resetAccountIdentity(USER);
+    await useE2EStore.getState().resetAccountIdentity(USER, CONFIRMED_PASSWORD);
 
-    expect(service.resetAccountIdentity).toHaveBeenCalled();
+    // the password typed in the confirmation reaches the service, and the
+    // store keeps no copy of it
+    expect(service.resetAccountIdentity).toHaveBeenCalledWith(CONFIRMED_PASSWORD);
+    expect(JSON.stringify(useE2EStore.getState())).not.toContain(CONFIRMED_PASSWORD);
     expect(useE2EStore.getState().canApprove).toBe(true);
     expect(useE2EStore.getState().masterKeyConflict).toBe(false);
   });
 
   it('does not swallow a failed reset — the caller has to be able to report it', async () => {
     service.resetAccountIdentity.mockRejectedValueOnce(new Error('publish failed'));
-    await expect(useE2EStore.getState().resetAccountIdentity(USER)).rejects.toThrow('publish failed');
+    await expect(useE2EStore.getState().resetAccountIdentity(USER, CONFIRMED_PASSWORD)).rejects.toThrow('publish failed');
   });
 
   it('leaves the device list loaded flag false when loading fails', async () => {
@@ -708,6 +718,14 @@ describe('e2eStore key backup (spec §15)', () => {
     expect(key).toBe(RECOVERY_KEY);
     expect(JSON.stringify(useE2EStore.getState())).not.toContain(RECOVERY_KEY);
     expect(JSON.stringify(useE2EStore.getState())).not.toContain('ABCD');
+  });
+
+  it('hands the password of a confirmation to the backup write, and a first backup none', async () => {
+    await useE2EStore.getState().createKeyBackup(USER);
+    await useE2EStore.getState().createKeyBackup(USER, CONFIRMED_PASSWORD);
+
+    expect(service.createKeyBackup.mock.calls).toEqual([[undefined], [CONFIRMED_PASSWORD]]);
+    expect(JSON.stringify(useE2EStore.getState())).not.toContain(CONFIRMED_PASSWORD);
   });
 
   it('shows the backup as existing even if the confirming read fails', async () => {
@@ -974,7 +992,7 @@ describe('e2eStore key backup (spec §15)', () => {
     service.keyBackupInfo.mockImplementationOnce(() => new Promise((resolve) => (infoLoad = resolve)));
 
     const loading = useE2EStore.getState().loadKeyBackup(USER);
-    await useE2EStore.getState().deleteKeyBackup(USER);
+    await useE2EStore.getState().deleteKeyBackup(USER, CONFIRMED_PASSWORD);
     infoLoad({ exists: true, updatedAt: '2026-07-01T00:00:00.000Z' });
     judgeLoad(null);
     await loading;
@@ -1052,7 +1070,10 @@ describe('e2eStore key backup (spec §15)', () => {
   it('clears the backup state when the backup is deleted', async () => {
     useE2EStore.setState({ keyBackup: { exists: true, updatedAt: '2026-07-01T00:00:00.000Z' } });
     useE2EStore.setState({ keyBackupAttempt: { outcome: 'changed', firstSetup: false } });
-    await useE2EStore.getState().deleteKeyBackup(USER);
+    await useE2EStore.getState().deleteKeyBackup(USER, CONFIRMED_PASSWORD);
+    // the password typed in the confirmation reaches the service, and only it
+    expect(service.deleteKeyBackup).toHaveBeenCalledWith(CONFIRMED_PASSWORD);
+    expect(JSON.stringify(useE2EStore.getState())).not.toContain(CONFIRMED_PASSWORD);
     expect(useE2EStore.getState().keyBackup).toEqual({ exists: false, updatedAt: null });
     // recovery is off: no write is pending against any backup
     expect(useE2EStore.getState().keyBackupAttempt).toBeNull();
@@ -1062,7 +1083,7 @@ describe('e2eStore key backup (spec §15)', () => {
     useE2EStore.setState({ keyBackup: { exists: true, updatedAt: '2026-07-01T00:00:00.000Z' } });
     service.deleteKeyBackup.mockRejectedValueOnce(new Error('offline'));
 
-    await expect(useE2EStore.getState().deleteKeyBackup(USER)).rejects.toThrow('offline');
+    await expect(useE2EStore.getState().deleteKeyBackup(USER, CONFIRMED_PASSWORD)).rejects.toThrow('offline');
     expect(useE2EStore.getState().keyBackup?.exists).toBe(true);
   });
 
@@ -1109,7 +1130,7 @@ describe('e2eStore key backup (spec §15)', () => {
     useE2EStore.setState({ keyBackup: { exists: true, updatedAt: '2026-07-01T00:00:00.000Z' } });
     service.keyBackupInfo.mockResolvedValueOnce({ exists: false, updatedAt: null });
 
-    await useE2EStore.getState().resetAccountIdentity(USER);
+    await useE2EStore.getState().resetAccountIdentity(USER, CONFIRMED_PASSWORD);
 
     expect(service.keyBackupInfo).toHaveBeenCalled();
     expect(useE2EStore.getState().keyBackup).toEqual({ exists: false, updatedAt: null });
@@ -1211,17 +1232,17 @@ describe('e2eStore actions across a logout', () => {
     { action: 'revokeDevice', held: () => service.revokeDevice, run: () => store().revokeDevice(USER, 'laptop', 'the password') },
     { action: 'approveDevice', held: () => service.approveDevice, run: () => store().approveDevice(USER, 'laptop') },
     { action: 'approveLinkedDevice', held: () => service.approveDevice, run: () => store().approveLinkedDevice(USER, 'laptop') },
-    { action: 'resetAccountIdentity', held: () => service.resetAccountIdentity, run: () => store().resetAccountIdentity(USER) },
+    { action: 'resetAccountIdentity', held: () => service.resetAccountIdentity, run: () => store().resetAccountIdentity(USER, CONFIRMED_PASSWORD) },
     { action: 'loadKeyBackup', held: () => service.keyBackupInfo, run: () => store().loadKeyBackup(USER) },
     { action: 'createKeyBackup', held: () => service.createKeyBackup, run: () => store().createKeyBackup(USER) },
-    { action: 'deleteKeyBackup', held: () => service.deleteKeyBackup, run: () => store().deleteKeyBackup(USER) },
+    { action: 'deleteKeyBackup', held: () => service.deleteKeyBackup, run: () => store().deleteKeyBackup(USER, CONFIRMED_PASSWORD) },
     { action: 'restoreKeyBackup', held: () => service.restoreKeyBackup, run: () => store().restoreKeyBackup(USER, RECOVERY_KEY) },
     // the same actions overtaken at a LATER await, after their first one returned
     { action: 'refreshDeviceList, at its last read', held: () => service.isAccountVerified, run: () => store().refreshDeviceList(USER, PEER) },
     { action: 'acknowledgeOwnDevices, at the status read', held: () => service.deviceListStatus, run: () => store().acknowledgeOwnDevices(USER, ['laptop']) },
     { action: 'revokeDevice, at the status read', held: () => service.deviceListStatus, run: () => store().revokeDevice(USER, 'laptop', 'the password') },
     { action: 'approveDevice, at the device reload', held: () => service.listOwnDevices, run: () => store().approveDevice(USER, 'laptop') },
-    { action: 'resetAccountIdentity, at the backup read', held: () => service.keyBackupInfo, run: () => store().resetAccountIdentity(USER) },
+    { action: 'resetAccountIdentity, at the backup read', held: () => service.keyBackupInfo, run: () => store().resetAccountIdentity(USER, CONFIRMED_PASSWORD) },
     { action: 'restoreKeyBackup, at the status read', held: () => service.deviceListStatus, run: () => store().restoreKeyBackup(USER, RECOVERY_KEY) },
     { action: 'createKeyBackup, at the backup read', held: () => service.keyBackupInfo, run: () => store().createKeyBackup(USER) },
     {
@@ -1610,5 +1631,23 @@ describe('e2eStore start that needs the account password', () => {
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
+  });
+});
+
+describe('isKeyChangePasswordRequired', () => {
+  const answered = (status: number, data: unknown) =>
+    new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', undefined, undefined, {
+      status,
+      data,
+    } as AxiosResponse);
+
+  it("is true only for the server's own sentence, never for a status alone", () => {
+    expect(isKeyChangePasswordRequired(answered(403, { success: false, error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE })))
+      .toBe(true);
+    expect(isKeyChangePasswordRequired(answered(403, { success: false, error: DEVICE_PASSWORD_REQUIRED_MESSAGE })))
+      .toBe(false);
+    expect(isKeyChangePasswordRequired(answered(403, { success: false }))).toBe(false);
+    expect(isKeyChangePasswordRequired(answered(400, { success: false, error: 'Password is incorrect' }))).toBe(false);
+    expect(isKeyChangePasswordRequired(new Error(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE))).toBe(false);
   });
 });

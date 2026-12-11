@@ -6,6 +6,7 @@ import {
   LIMITS, USERNAME_TAKEN_MESSAGE, SIGNUP_CODE_INVALID_MESSAGE, SIGNUP_EMAIL_REGISTERED_MESSAGE, VOICE_SPEAK_REFUSED_MESSAGE, CONVERSATION_READ_ONLY_MESSAGE,
   SESSION_NOT_FOUND_MESSAGE, SESSION_REVOKE_CURRENT_MESSAGE, TRUSTED_DEVICE_TOKEN_INVALID_MESSAGE, REMEMBER_ME_INVALID_MESSAGE,
   SIGNED_OUT_ELSEWHERE_REASON, SESSION_ENDED_REASON, DEVICE_PASSWORD_REQUIRED_MESSAGE,
+  KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE,
 } from '@voxium/shared';
 
 /**
@@ -199,6 +200,9 @@ const ERROR_MAP: Record<string, string> = {
   // A new device, or new keys for one, from a session that proves neither
   // the account password nor a sign-in made minutes ago (routes/e2e.ts)
   [DEVICE_PASSWORD_REQUIRED_MESSAGE]: 'devicePasswordRequired',
+  // The account's key replaced, or its backup replaced or deleted, from a
+  // session that proves neither the password nor a recent sign-in either
+  [KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE]: 'keyChangePasswordRequired',
   'Unknown recipient device': 'e2eUnknownRecipientDevice',
   'Recipient is not a participant of this conversation': 'e2eRecipientNotParticipant',
   // The shared theme validators (publish answers them, and a theme file import runs them here)

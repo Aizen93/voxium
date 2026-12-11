@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { lazyStatement } from '../helpers/lazyStatement';
 import * as store from '../../utils/sessionStore';
-import { DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS } from '@voxium/shared';
+import { FRESH_SIGN_IN_PROOF_SECONDS } from '@voxium/shared';
 
 /**
  * The SQL of the sign-in sessions. These statements (all but the last
@@ -389,7 +389,7 @@ describe('sessionStore — the proof a device registration reads (isRecentCreden
   it('the redemption record outlives the window: it is swept only the margin past the old token\'s expiry, and that margin is longer than the window', async () => {
     // An upgrade happens before the old token expires, and its session is
     // created then: the record that marks it stays at least the margin
-    expect(DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).toBe(900);
-    expect(DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).toBeLessThan(store.SWEEP_MARGIN_SECONDS);
+    expect(FRESH_SIGN_IN_PROOF_SECONDS).toBe(900);
+    expect(FRESH_SIGN_IN_PROOF_SECONDS).toBeLessThan(store.SWEEP_MARGIN_SECONDS);
   });
 });
