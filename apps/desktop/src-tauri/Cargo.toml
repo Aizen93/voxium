@@ -28,6 +28,10 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3"
+# The process-wide TLS crypto provider (src/lib.rs, install_tls_crypto_provider):
+# aws-lc-rs, which ureq and the updater's reqwest then both use. The rustls
+# the two already link; nothing beyond the provider and std is asked for.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # OS keychain for the E2E pickle key (docs/e2e-dm-spec.md §7.3):
 # Windows Credential Manager / macOS Keychain / Linux Secret Service.
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "vendored"] }
@@ -39,4 +43,4 @@ tauri-winrt-notification = "0.7"
 webview2-com = "0.39"
 windows-core = "0.62"
 # Win32_System_Console: the debug build's Ctrl-C handler (src/dev_console.rs)
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
