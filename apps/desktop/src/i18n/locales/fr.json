@@ -1848,6 +1848,8 @@
     "linkConfirmAction": "Approuver l’appareil",
     "devicesNotReady": "Le chiffrement est encore en cours de configuration sur cet appareil : vos appareils ne peuvent pas encore être listés. Revenez dans un instant.",
     "startFailed": "Le chiffrement n’a pas pu être configuré sur cet appareil.",
+    "vaultNewerDesktop": "Les données chiffrées de cet appareil ont été enregistrées par une version de Voxium plus récente que cette application. Les messages et appels chiffrés ne fonctionnent pas ici tant que l’application n’est pas mise à jour vers cette version ou une version ultérieure.",
+    "vaultNewerBrowser": "Les données chiffrées de ce navigateur ont été enregistrées par une version de Voxium plus récente que cette page. Les messages et appels chiffrés ne fonctionnent pas ici tant que la page n’est pas mise à jour vers cette version ou une version ultérieure. Recharger la page charge la dernière version disponible.",
     "startFailedDeviceLimitWhere": "Sur un appareil où le chiffrement est déjà configuré, ouvrez {{settings}}, {{security}}, « {{devices}} », puis utilisez « {{revoke}} » sur un appareil que vous n’utilisez plus. Revenez ensuite ici et réessayez.",
     "deviceLimitListNote": "Voici les appareils que le serveur indique pour votre compte. Cet appareil n’a pas encore de clés, il ne peut donc pas les vérifier.",
     "deviceLimitListLoading": "Chargement de vos appareils…",

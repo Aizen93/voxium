@@ -11,7 +11,9 @@ import {
 } from '../services/e2e/e2eService';
 import { watchKeyArrivals } from '../services/e2e/redecryptOnKeyArrival';
 import { isE2ESessionEnded } from '../services/e2e/session';
+import { isVaultNewerThanBuild } from '../services/e2e/vault';
 import { tellDevicePasswordRequired } from '../services/devicePasswordNotice';
+import { tellVaultNewer } from '../services/vaultNewerNotice';
 import { DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 
 // UI-facing E2E state. The crypto itself lives in services/e2e — this store
@@ -189,6 +191,13 @@ interface E2EState {
    */
   startFailureServerMessage: string | null;
   /**
+   * What stopped the last failed start, when the panel has a sentence of its
+   * own for it: `vault-newer`, this device's vault was written by a newer
+   * version of Voxium (isVaultNewerThanBuild), which no start of this build
+   * can open. Cleared at every start, like startFailureServerMessage.
+   */
+  startFailureKind: 'vault-newer' | null;
+  /**
    * The last start was refused because the server asks the account password
    * to set this device up (`DEVICE_PASSWORD_REQUIRED_MESSAGE`), or was a start
    * made WITH a password while that was already so (a wrong password, a 429, a
@@ -315,6 +324,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   error: null,
   startFailed: false,
   startFailureServerMessage: null,
+  startFailureKind: null,
   startNeedsPassword: false,
   masterReady: false,
   canApprove: false,
@@ -338,7 +348,7 @@ export const useE2EStore = create<E2EState>((set, get) => ({
     // Only the one start this call makes carries the password: it is passed as
     // an argument, never kept in the store, and a later start sends none.
     const withPassword = opts.password !== undefined;
-    set({ initializing: true, error: null, startFailed: false, startFailureServerMessage: null });
+    set({ initializing: true, error: null, startFailed: false, startFailureServerMessage: null, startFailureKind: null });
     // A logout while this runs ends the session that asked for it: from then on
     // the store belongs to the next one, and nothing below may write to it.
     const current = sessionCheck();
@@ -438,11 +448,28 @@ export const useE2EStore = create<E2EState>((set, get) => ({
         set({ ready: false, initializing: false, startNeedsPassword: false });
         return;
       }
-      console.warn('e2e: initialization failed:', message);
       // A service that never started has no device list to report; the retry
       // subscribes again. The key-arrival watch stays: the service stays
       // active, and a session its decrypts store meanwhile is announced once.
       unsubscribeDeviceList();
+      if (isVaultNewerThanBuild(err)) {
+        // A newer version of Voxium wrote this device's vault: no start of this
+        // build opens it, and none wrote, made or sent anything (vault.ts,
+        // VAULT_DB_VERSION). Only an update helps, so the password is not asked.
+        console.warn('e2e: initialization stopped: the vault on this device was written by a newer version of Voxium:', message);
+        set({
+          ready: false,
+          initializing: false,
+          error: message,
+          startFailed: true,
+          startFailureServerMessage: null,
+          startFailureKind: 'vault-newer',
+          startNeedsPassword: false,
+        });
+        tellVaultNewer(userId, opts.fromPanel ? 'panel' : 'elsewhere');
+        return;
+      }
+      console.warn('e2e: initialization failed:', message);
       const sentence = serverSentenceOf(err);
       const passwordRequired = sentence === DEVICE_PASSWORD_REQUIRED_MESSAGE;
       set({

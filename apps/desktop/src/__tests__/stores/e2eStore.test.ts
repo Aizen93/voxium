@@ -111,6 +111,8 @@ import {
 } from '../../stores/e2eStore';
 import { useToastStore } from '../../stores/toastStore';
 import { _resetDevicePasswordNoticeForTests } from '../../services/devicePasswordNotice';
+import { _resetVaultNewerNoticeForTests } from '../../services/vaultNewerNotice';
+import { isE2ESessionEnded } from '../../services/e2e/session';
 import i18n from '../../i18n';
 import { DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import {
@@ -1649,5 +1651,114 @@ describe('isKeyChangePasswordRequired', () => {
     expect(isKeyChangePasswordRequired(answered(403, { success: false }))).toBe(false);
     expect(isKeyChangePasswordRequired(answered(400, { success: false, error: 'Password is incorrect' }))).toBe(false);
     expect(isKeyChangePasswordRequired(new Error(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE))).toBe(false);
+  });
+});
+
+describe('e2eStore start on a vault a newer version wrote', () => {
+  // What the browser rejects an open with when the database holds a higher
+  // version than this build names (vault.ts, VAULT_DB_VERSION)
+  const newerVault = () => new DOMException('The requested version (1) is less than the existing version (2).', 'VersionError');
+  const state = () => useE2EStore.getState();
+  const toasts = () => useToastStore.getState().toasts;
+  type TauriWindow = { __TAURI_INTERNALS__?: unknown };
+
+  beforeEach(() => {
+    _resetVaultNewerNoticeForTests();
+    _resetDevicePasswordNoticeForTests();
+    useToastStore.setState({ toasts: [] });
+  });
+
+  afterEach(() => {
+    delete (window as TauriWindow).__TAURI_INTERNALS__;
+  });
+
+  it('records its own kind, never asks the password, and keeps no server sentence', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      service.initialize.mockRejectedValueOnce(newerVault());
+      await state().initialize(USER);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(state()).toMatchObject({
+      ready: false,
+      initializing: false,
+      startFailed: true,
+      startFailureKind: 'vault-newer',
+      startFailureServerMessage: null,
+      startNeedsPassword: false,
+    });
+  });
+
+  it('clears the kind at the next start, and records none for any other failure', async () => {
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER);
+    expect(state().startFailureKind).toBe('vault-newer');
+
+    service.initialize.mockRejectedValueOnce(new DOMException('the disk is busy', 'UnknownError'));
+    await state().initialize(USER);
+    expect(state().startFailed).toBe(true);
+    expect(state().startFailureKind).toBeNull();
+
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER);
+    await state().initialize(USER);
+    expect(state().ready).toBe(true);
+    expect(state().startFailed).toBe(false);
+    expect(state().startFailureKind).toBeNull();
+  });
+
+  it('a start WITH the password that finds the vault newer stops asking for it', async () => {
+    service.initialize.mockRejectedValueOnce(
+      new AxiosError('Request failed with status code 403', 'ERR_BAD_REQUEST', undefined, undefined, {
+        status: 403,
+        data: { error: DEVICE_PASSWORD_REQUIRED_MESSAGE },
+      } as AxiosResponse)
+    );
+    await state().initialize(USER);
+    expect(state().startNeedsPassword).toBe(true);
+
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER, { password: 'typed-for-this-start' });
+    expect(state().startFailureKind).toBe('vault-newer');
+    expect(state().startNeedsPassword).toBe(false);
+  });
+
+  it('tells once per signed-in account and page load, in the browser’s words in a browser', async () => {
+    service.initialize.mockRejectedValue(newerVault());
+    await state().initialize(USER);
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(1);
+    expect(toasts()[0]).toMatchObject({ type: 'info', message: i18n.t('e2e.vaultNewerBrowser') });
+    expect(i18n.t('e2e.vaultNewerBrowser')).not.toBe('e2e.vaultNewerBrowser');
+    service.initialize.mockReset();
+  });
+
+  it('in the desktop app, tells in the desktop app’s words', async () => {
+    (window as TauriWindow).__TAURI_INTERNALS__ = {};
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(1);
+    expect(toasts()[0]).toMatchObject({ type: 'info', message: i18n.t('e2e.vaultNewerDesktop') });
+    expect(i18n.t('e2e.vaultNewerDesktop')).not.toBe('e2e.vaultNewerDesktop');
+  });
+
+  it('a start asked from the settings panel shows no notice, and the account then counts as told', async () => {
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER, { fromPanel: true });
+    expect(state().startFailureKind).toBe('vault-newer');
+    expect(toasts()).toHaveLength(0);
+
+    service.initialize.mockRejectedValueOnce(newerVault());
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(0);
+  });
+
+  it('is not read as the end of the session: the start is recorded as failed', async () => {
+    const err = newerVault();
+    expect(isE2ESessionEnded(err)).toBe(false);
+    service.initialize.mockRejectedValueOnce(err);
+    await state().initialize(USER);
+    expect(state().startFailed).toBe(true);
   });
 });

@@ -26,6 +26,8 @@ import {
   type E2EOwnDevices,
 } from '../../services/e2e/e2eService';
 import { isE2ESessionEnded } from '../../services/e2e/session';
+import { reloadPage } from '../../services/e2e/vaultOwnership';
+import { inDesktopApp, vaultNewerSentenceKey } from '../../services/vaultNewerNotice';
 import { shortDeviceId } from '../../utils/deviceId';
 import { copyToClipboard } from '../../utils/clipboard';
 import { formatDate } from '../../utils/formatDate';
@@ -948,6 +950,7 @@ export function E2EDevicesSection() {
   const initializing = useE2EStore((s) => s.initializing);
   const startFailed = useE2EStore((s) => s.startFailed);
   const startServerMessage = useE2EStore((s) => s.startFailureServerMessage);
+  const startFailureKind = useE2EStore((s) => s.startFailureKind);
   const startNeedsPassword = useE2EStore((s) => s.startNeedsPassword);
   const ownDevices = useE2EStore((s) => s.ownDevices);
   const loading = useE2EStore((s) => s.ownDevicesLoading);
@@ -981,9 +984,13 @@ export function E2EDevicesSection() {
   // the device limit wins over the password (a correct password at the limit
   // is answered with the limit).
   const failure = !retrying && startFailed && !initializing ? { serverMessage: startServerMessage } : null;
-  const deviceLimit = failure?.serverMessage != null && DEVICE_LIMIT_RE.test(failure.serverMessage);
+  // A newer version of Voxium wrote this device's vault: no start of this
+  // build can open it, so the block offers no "Try again", only the update
+  // (the desktop app) or a reload to the newest page (a browser)
+  const vaultNewer = failure !== null && startFailureKind === 'vault-newer';
+  const deviceLimit = !vaultNewer && failure?.serverMessage != null && DEVICE_LIMIT_RE.test(failure.serverMessage);
   const passwordMode =
-    !e2eReady && !deviceLimit && ((failure !== null && startNeedsPassword) || (retrying && retryWithPassword));
+    !e2eReady && !deviceLimit && !vaultNewer && ((failure !== null && startNeedsPassword) || (retrying && retryWithPassword));
 
   // A password typed and not sent goes when the panel stops asking for it.
   useEffect(() => {
@@ -1002,15 +1009,15 @@ export function E2EDevicesSection() {
     } catch (err) {
       console.warn('e2e: starting again failed:', err instanceof Error ? err.message : err);
     }
-    // The button goes away when the start ended ready, or ended without
-    // recording a failure. Focus then goes to the heading, but only when it was
-    // still on the button (or had fallen to the document): a person who moved
-    // on during the retry keeps their place. A recorded failure keeps the
-    // button, and its focus.
+    // The button goes away when the start ended ready, ended without
+    // recording a failure, or found a vault a newer version wrote. Focus then
+    // goes to the heading, but only when it was still on the button (or had
+    // fallen to the document): a person who moved on during the retry keeps
+    // their place. Any other recorded failure keeps the button, and its focus.
     const after = useE2EStore.getState();
     const active = document.activeElement;
     const takeFocus =
-      (after.ready || !after.startFailed) &&
+      (after.ready || !after.startFailed || after.startFailureKind === 'vault-newer') &&
       (active === retryButtonRef.current || active === document.body || active === null);
     retryingRef.current = false;
     flushSync(() => {
@@ -1165,14 +1172,19 @@ export function E2EDevicesSection() {
     // sentence when it answered one, and a button that is the only way to run
     // the start again. When the server asks the account password to set this
     // device up, the block says so and the button sends the password typed
-    // beside it with that one start.
+    // beside it with that one start. When a newer version of Voxium wrote this
+    // device's vault, the block says that only an update (or, in a browser, a
+    // reload to the newest page) helps, and offers no start.
     const serverSentence = failure?.serverMessage ? translateServerError(failure.serverMessage, t) : null;
     const askingPassword = failure !== null && passwordMode;
+    const desktopApp = inDesktopApp();
     return (
       <div className="border-t border-vox-border pt-5" data-testid="e2e-devices-section">
         {heading}
         <div role="status" data-testid="e2e-start-status" className="rounded-md bg-vox-bg-secondary p-2 text-xs text-vox-text-muted">
-          {failure && askingPassword ? (
+          {vaultNewer ? (
+            <p>{t(vaultNewerSentenceKey(desktopApp))}</p>
+          ) : failure && askingPassword ? (
             <>
               {/* No answer at all: the attempt failed, and the password is still asked */}
               {!failure.serverMessage && <p>{t('e2e.startFailed')}</p>}
@@ -1203,6 +1215,18 @@ export function E2EDevicesSection() {
           )}
         </div>
         {deviceLimit && <DeviceLimitDeviceList headingRef={headingRef} />}
+        {/* A page older than the vault: a reload gets the newest page. The
+            desktop app is updated by its own updater, so it has no button. */}
+        {vaultNewer && !desktopApp && (
+          <button
+            type="button"
+            data-testid="e2e-vault-newer-reload"
+            onClick={reloadPage}
+            className="mt-2 rounded-md bg-vox-bg-secondary px-3 py-1.5 text-xs font-medium text-vox-text-primary hover:bg-vox-bg-tertiary"
+          >
+            {t('errorBoundary.reloadPage')}
+          </button>
+        )}
         {/* One form in every state, so the button stays the same element (and
             keeps its focus) when the block starts or stops asking for the
             password. */}
@@ -1231,7 +1255,7 @@ export function E2EDevicesSection() {
               />
             </div>
           )}
-          {(failure || retrying) && (
+          {((failure && !vaultNewer) || retrying) && (
             <button
               ref={retryButtonRef}
               type="button"

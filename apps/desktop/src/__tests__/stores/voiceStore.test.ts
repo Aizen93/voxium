@@ -125,6 +125,10 @@ const e2eEnv = vi.hoisted(() => ({
   deviceId: 'device-me000001' as string | null,
   ready: true,
   error: null as string | null,
+  // what stopped the last failed start (e2eStore): a vault a newer version wrote
+  startFailureKind: null as 'vault-newer' | null,
+  // runs when the store reads that kind for a toast's words (a newer join or call landing meanwhile)
+  onKindRead: null as null | (() => void),
   initialize: vi.fn(async (_userId: string) => {}),
   subscribers: [] as Array<(s: { ready: boolean; error: string | null }) => void>,
 }));
@@ -142,7 +146,15 @@ vi.mock('../../services/e2e/e2eService', () => ({
 }));
 vi.mock('../../stores/e2eStore', () => ({
   useE2EStore: {
-    getState: () => ({ ready: e2eEnv.ready, error: e2eEnv.error, initialize: e2eEnv.initialize }),
+    getState: () => ({
+      ready: e2eEnv.ready,
+      error: e2eEnv.error,
+      get startFailureKind() {
+        e2eEnv.onKindRead?.();
+        return e2eEnv.startFailureKind;
+      },
+      initialize: e2eEnv.initialize,
+    }),
     subscribe: (cb: (s: { ready: boolean; error: string | null }) => void) => {
       e2eEnv.subscribers.push(cb);
       return () => {};
@@ -308,6 +320,8 @@ describe('voiceStore', () => {
     e2eEnv.deviceId = 'device-me000001';
     e2eEnv.ready = true;
     e2eEnv.error = null;
+    e2eEnv.startFailureKind = null;
+    e2eEnv.onKindRead = null;
     e2eEnv.initialize.mockClear();
     e2eEnv.subscribers.length = 0;
     vi.mocked(vi.mocked(getSocket)()!.emit).mockClear();
@@ -1476,6 +1490,48 @@ describe('voiceStore', () => {
       expect(joins).toHaveLength(0);
     });
 
+    it('says why when the call cannot start: "try again in a moment", or the newer-vault sentence when a newer version wrote this device’s vault', async () => {
+      const toastError = vi.spyOn(toast, 'error').mockImplementation(() => undefined as never);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        e2eEnv.deviceId = null;
+        useVoiceStore.getState().setLocalUserId('me');
+        await useVoiceStore.getState().joinDMCall('conv-1');
+        expect(toastError).toHaveBeenLastCalledWith(i18n.t('e2e.callNotReady'));
+
+        // trying again cannot help: the sentence says what can
+        e2eEnv.startFailureKind = 'vault-newer';
+        await useVoiceStore.getState().joinDMCall('conv-1');
+        expect(toastError).toHaveBeenLastCalledWith(i18n.t('e2e.vaultNewerBrowser'));
+        expect(i18n.t('e2e.vaultNewerBrowser')).not.toBe(i18n.t('e2e.callNotReady'));
+        expect(socketEmit().mock.calls.filter((c) => c[0] === 'dm:voice:join')).toHaveLength(0);
+      } finally {
+        e2eEnv.startFailureKind = null;
+        toastError.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
+    it('a call that cannot start says nothing when another call or leave came while its words were read', async () => {
+      const toastError = vi.spyOn(toast, 'error').mockImplementation(() => undefined as never);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        e2eEnv.deviceId = null;
+        e2eEnv.startFailureKind = 'vault-newer';
+        // the session moves on while the store is read for the toast's words
+        e2eEnv.onKindRead = () => useVoiceStore.getState().handleDMCallEnded();
+        useVoiceStore.getState().setLocalUserId('me');
+        await useVoiceStore.getState().joinDMCall('conv-1');
+        expect(toastError).not.toHaveBeenCalled();
+        expect(socketEmit().mock.calls.filter((c) => c[0] === 'dm:voice:join')).toHaveLength(0);
+      } finally {
+        e2eEnv.onKindRead = null;
+        e2eEnv.startFailureKind = null;
+        toastError.mockRestore();
+        warn.mockRestore();
+      }
+    });
+
     it('waits for in-flight E2E init before joining (first call right after app launch)', async () => {
       e2eEnv.ready = false;
       useVoiceStore.getState().setLocalUserId('me');
@@ -2000,6 +2056,50 @@ describe('voiceStore — secure voice re-announcement keying (spec 21)', () => {
 
   afterEach(() => {
     useVoiceStore.getState().leaveChannel();
+  });
+
+  it('a secure session that cannot start says why: "try again", or the newer-vault sentence when a newer version wrote this device’s vault', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => undefined as never);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // this describe's own start: whatever an earlier test left (its own beforeEach resets nothing of E2E)
+    e2eEnv.startFailureKind = null;
+    try {
+      useVoiceStore.getState().leaveChannel();
+      svk.beginSecureVoiceSession.mockRejectedValueOnce(new Error('e2e service not initialized'));
+      await useVoiceStore.getState().joinChannel('ch-sec', 'srv-1', { secure: true });
+      expect(toastError).toHaveBeenLastCalledWith(i18n.t('secureVoice.cantJoin'));
+      expect(useVoiceStore.getState().activeChannelId).toBeNull();
+
+      e2eEnv.startFailureKind = 'vault-newer';
+      svk.beginSecureVoiceSession.mockRejectedValueOnce(new Error('e2e service not initialized'));
+      await useVoiceStore.getState().joinChannel('ch-sec', 'srv-1', { secure: true });
+      expect(toastError).toHaveBeenLastCalledWith(i18n.t('e2e.vaultNewerBrowser'));
+      expect(useVoiceStore.getState().activeChannelId).toBeNull();
+    } finally {
+      e2eEnv.startFailureKind = null;
+      toastError.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  it('a secure session that cannot start says nothing when another join or leave came while its words were read', async () => {
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => undefined as never);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    e2eEnv.startFailureKind = 'vault-newer';
+    try {
+      useVoiceStore.getState().leaveChannel();
+      svk.beginSecureVoiceSession.mockRejectedValueOnce(new Error('e2e service not initialized'));
+      // the session moves on while the store is read for the toast's words
+      e2eEnv.onKindRead = () => useVoiceStore.getState().leaveChannel();
+      await useVoiceStore.getState().joinChannel('ch-sec', 'srv-1', { secure: true });
+      expect(toastError).not.toHaveBeenCalled();
+      expect(useVoiceStore.getState().activeChannelId).toBeNull();
+    } finally {
+      e2eEnv.onKindRead = null;
+      e2eEnv.startFailureKind = null;
+      toastError.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('a same-session re-announcement refreshes the row but NEVER keys the peer again', async () => {

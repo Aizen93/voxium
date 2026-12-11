@@ -77,7 +77,9 @@ import { initEngine, EngineAccount, EngineMasterKey, EngineGroupSession } from '
 import {
   E2EVault,
   E2EVaultClosedError,
+  VAULT_DB_VERSION,
   VAULT_OWNER_KEY,
+  isVaultNewerThanBuild,
   stampVaultOwner,
   vaultDbName,
   type KeyBackupWriteRecord,
@@ -9067,6 +9069,313 @@ describe('E2EService — one page owns the vault', () => {
     expect(imported !== undefined || kept.length > 0).toBe(true);
     // and once `released` is out, the vault refuses this page
     expect(vaultOwnershipFor(aliceId, vaultName).token()).toBeNull();
+  });
+
+  // ─── A vault a newer version of Voxium wrote (vault.ts, VAULT_DB_VERSION) ──
+  //
+  // A newer build raises the database's version. This build's opens name a
+  // lower one, which the browser refuses with nothing read, written or deleted.
+
+  /** The database as a newer build leaves it: one version up, with records of its own. */
+  async function raiseVault(name: string, records: Record<string, unknown>): Promise<void> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, VAULT_DB_VERSION + 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('kv')) req.result.createObjectStore('kv');
+      };
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => resolve(req.result);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('kv', 'readwrite');
+      for (const [key, value] of Object.entries(records)) tx.objectStore('kv').put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  }
+
+  /** Every record of the raised database, read at its own version. */
+  async function raisedRecords(name: string): Promise<{ version: number; records: Record<string, unknown> }> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, VAULT_DB_VERSION + 1);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => resolve(req.result);
+    });
+    const records = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const store = db.transaction('kv', 'readonly').objectStore('kv');
+      const keys = store.getAllKeys();
+      const values = store.getAll();
+      values.onsuccess = () => resolve(Object.fromEntries(keys.result.map((key, i) => [String(key), values.result[i]])));
+      values.onerror = () => reject(values.error);
+    });
+    const version = db.version;
+    db.close();
+    return { version, records };
+  }
+
+  /** The fake server's client for `userId`, with every request it sends written down. */
+  function countingApi(server: Server, userId: string) {
+    const base = server.apiFor(userId);
+    const requests: string[] = [];
+    const api = {
+      get: (url: string) => (requests.push(`GET ${url}`), base.get(url)),
+      put: (url: string, payload: Parameters<typeof base.put>[1]) => (requests.push(`PUT ${url}`), base.put(url, payload)),
+      post: (url: string, payload?: Parameters<typeof base.post>[1]) => (requests.push(`POST ${url}`), base.post(url, payload)),
+      delete: (url: string, config?: Parameters<typeof base.delete>[1]) => (requests.push(`DELETE ${url}`), base.delete(url, config)),
+    };
+    return { api, requests };
+  }
+
+  /** A key provider that counts every use: a start on a newer vault must not reach it. */
+  function countingKeyProvider() {
+    const inner = memoryKeyProvider();
+    const uses = { count: 0 };
+    const provider: PickleKeyProvider = {
+      load: (userId) => (uses.count++, inner.load(userId)),
+      save: (userId, key) => (uses.count++, inner.save(userId, key)),
+      remove: (userId) => (uses.count++, inner.remove(userId)),
+    };
+    return { provider, uses };
+  }
+
+  it('a start on a vault a newer version raised stops at the owner stamp: no request, no pickle key, the database as it was', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-${uniq}`;
+    const vaultNamespace = `v${++vaultSeq}`;
+    const vaultName = vaultDbName(userId, vaultNamespace);
+    const newer = { device_id: 'newer-device', account_pickle: 'pickled-by-a-newer-build', [VAULT_OWNER_KEY]: 'newer-page' };
+    await raiseVault(vaultName, newer);
+
+    const { api, requests } = countingApi(server, userId);
+    const { provider, uses } = countingKeyProvider();
+    const service = new E2EService(userId, {
+      api: api as unknown as E2EServiceOptions['api'],
+      keyProvider: provider,
+      wasmInput: wasmBytes,
+      vaultNamespace,
+      deviceListCacheMs: 0,
+    });
+    liveServices.add(service);
+    _setVaultOwnershipEnvironmentForTests({ locks: new FakeLocks(), openChannel: null });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // what the gate does before the app mounts: its token write is refused,
+      // and the page owns the vault with the write left to the start
+      await expect(acquireVaultOwnership(userId, { vaultName })).resolves.toBe('owned');
+      const started = service.initialize();
+      await expect(started).rejects.toSatisfy(isVaultNewerThanBuild);
+      await expect(started).rejects.not.toSatisfy(isE2ESessionEnded);
+      // a later start (a voice join, a reload of the panel) stops the same way
+      await expect(service.initialize()).rejects.toSatisfy(isVaultNewerThanBuild);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(requests).toEqual([]);
+    expect(uses.count).toBe(0);
+    expect(server.users.get(userId)?.devices.size ?? 0).toBe(0);
+    // not a vault lost to another page: no screen of a lost vault
+    expect(getVaultOwnershipState(userId, vaultName)).toBe('owned');
+    expect(await raisedRecords(vaultName)).toEqual({ version: VAULT_DB_VERSION + 1, records: newer });
+  });
+
+  it('a vault raised after this page claimed it: the start’s owner check refuses it the same way', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-${uniq}`;
+    const vaultNamespace = `v${++vaultSeq}`;
+    const vaultName = vaultDbName(userId, vaultNamespace);
+    const { api, requests } = countingApi(server, userId);
+    const { provider, uses } = countingKeyProvider();
+    const service = new E2EService(userId, {
+      api: api as unknown as E2EServiceOptions['api'],
+      keyProvider: provider,
+      wasmInput: wasmBytes,
+      vaultNamespace,
+      deviceListCacheMs: 0,
+    });
+    liveServices.add(service);
+    _setVaultOwnershipEnvironmentForTests({ locks: new FakeLocks(), openChannel: null });
+    await expect(acquireVaultOwnership(userId, { vaultName })).resolves.toBe('owned');
+    const token = vaultOwnershipFor(userId, vaultName).token();
+    expect(token).not.toBeNull();
+
+    await raiseVault(vaultName, { account_pickle: 'pickled-by-a-newer-build' });
+    await expect(service.initialize()).rejects.toSatisfy(isVaultNewerThanBuild);
+    expect(requests).toEqual([]);
+    expect(uses.count).toBe(0);
+    expect(getVaultOwnershipState(userId, vaultName)).toBe('owned');
+    expect(await raisedRecords(vaultName)).toEqual({
+      version: VAULT_DB_VERSION + 1,
+      records: { [VAULT_OWNER_KEY]: token, account_pickle: 'pickled-by-a-newer-build' },
+    });
+  });
+
+  it('a running service whose vault a newer version raises claims nothing more: the share waits on the server, nothing is deleted', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-${uniq}`;
+    const { api, requests } = countingApi(server, userId);
+    const alice = makeDevice(server, userId, { api });
+    const bob = makeParty(server, 'bob');
+    await alice.service.initialize();
+    await bob.service.initialize();
+    await flushQueue();
+    await bob.service.encryptMessage('c1', alice.userId, 'sent before the raise');
+    const waiting = () => server.shares.filter((s) => s.recipientUserId === alice.userId);
+    expect(waiting().length).toBeGreaterThan(0);
+
+    const vaultName = vaultNameOf(alice);
+    const before = await rawKeys(vaultName);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await raiseVault(vaultName, { account_pickle: 'pickled-by-a-newer-build' });
+      const sentBefore = requests.length;
+      const claim = (alice.service as unknown as { claimKeyShares(): Promise<number> }).claimKeyShares();
+      await expect(claim).rejects.toSatisfy(isVaultNewerThanBuild);
+      // stopped at its first read of the vault: no claim went out, nothing was acknowledged
+      expect(requests.slice(sentBefore)).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(waiting().every((s) => s.leasedUntil === null)).toBe(true);
+    const after = await raisedRecords(vaultName);
+    expect(after.version).toBe(VAULT_DB_VERSION + 1);
+    // every record this build had written is still there, under the newer build's own
+    expect(Object.keys(after.records)).toEqual(expect.arrayContaining(before));
+    expect(after.records.account_pickle).toBe('pickled-by-a-newer-build');
+  });
+
+  /** Every record of the vault at this build's version, read raw (no fence). */
+  async function currentRecords(name: string): Promise<Record<string, unknown>> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(name, VAULT_DB_VERSION);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => resolve(req.result);
+    });
+    const records = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const store = db.transaction('kv', 'readonly').objectStore('kv');
+      const keys = store.getAllKeys();
+      const values = store.getAll();
+      values.onsuccess = () => resolve(Object.fromEntries(keys.result.map((key, i) => [String(key), values.result[i]])));
+      values.onerror = () => reject(values.error);
+    });
+    db.close();
+    return records;
+  }
+
+  const claimOf = (service: E2EService) => (service as unknown as { claimKeyShares(): Promise<number> }).claimKeyShares();
+
+  it('a vault raised between a claim’s owner check and its record: the claim is not sent, so no page is leased for this device', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-${uniq}`;
+    const { api, requests } = countingApi(server, userId);
+    const alice = makeDevice(server, userId, { api });
+    const bob = makeParty(server, 'bob');
+    await alice.service.initialize();
+    await bob.service.initialize();
+    await flushQueue();
+    await bob.service.encryptMessage('c1', alice.userId, 'sent before the raise');
+    const waiting = () => server.shares.filter((s) => s.recipientUserId === alice.userId);
+    expect(waiting().length).toBeGreaterThan(0);
+
+    const vaultName = vaultNameOf(alice);
+    const vault = vaultOf(alice.service);
+    const recordClaim = vault.putClaimSent.bind(vault);
+    vi.spyOn(vault, 'putClaimSent').mockImplementation(async () => {
+      // the owner check passed; a newer version raises the database before the claim's record
+      await raiseVault(vaultName, {});
+      return recordClaim();
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const sentBefore = requests.length;
+      await expect(claimOf(alice.service)).rejects.toSatisfy(isVaultNewerThanBuild);
+      expect(requests.slice(sentBefore).filter((r) => r.includes('/e2e/keyshares'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(waiting().length).toBeGreaterThan(0);
+    expect(waiting().every((s) => s.leasedUntil === null)).toBe(true);
+  });
+
+  it('a vault raised while a claimed share is imported: the share stays kept, no Olm step is committed, nothing is acknowledged', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const userId = `alice-${uniq}`;
+    const { api, requests } = countingApi(server, userId);
+    const alice = makeDevice(server, userId, { api });
+    const bob = makeParty(server, 'bob');
+    await alice.service.initialize();
+    await bob.service.initialize();
+    await flushQueue();
+    // Bob is known: his share imports without asking the server anything
+    await alice.service.fetchDeviceList(bob.userId, true);
+    await bob.service.encryptMessage('c1', alice.userId, 'in flight at the raise');
+
+    const vaultName = vaultNameOf(alice);
+    const before = await currentRecords(vaultName);
+    const vault = vaultOf(alice.service);
+    const store = vault.putInboundGroupSession.bind(vault);
+    const storing = vi.spyOn(vault, 'putInboundGroupSession').mockImplementation(async (sessionId, record) => {
+      // the share is claimed and kept; a newer version raises the database as its session is stored
+      await raiseVault(vaultName, {});
+      return store(sessionId, record);
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sentBefore = requests.length;
+    try {
+      // A failure of the storage: the share is kept, and the run ends with the
+      // page (or at its next access to the vault, refused the same way)
+      const imported = await claimOf(alice.service).catch((err: unknown) => {
+        if (!isVaultNewerThanBuild(err)) throw err;
+        return 0;
+      });
+      expect(imported).toBe(0);
+      expect(storing).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+    const after = (await raisedRecords(vaultName)).records;
+    const keysOf = (records: Record<string, unknown>, prefix: string) => Object.keys(records).filter((k) => k.startsWith(prefix)).sort();
+    // the share claimed before the raise is still kept, for the build that raised the vault
+    expect(keysOf(after, 'pks:')).toHaveLength(1);
+    expect(keysOf(before, 'pks:')).toHaveLength(0);
+    // no Olm step committed: the account and the pairwise sessions are as they were before the claim
+    expect(after.account).toEqual(before.account);
+    expect(keysOf(after, 'session:')).toEqual(keysOf(before, 'session:'));
+    for (const key of keysOf(before, 'session:')) expect(after[key]).toEqual(before[key]);
+    // nothing stored of the share's session, nothing acknowledged
+    expect(keysOf(after, 'igs:')).toEqual(keysOf(before, 'igs:'));
+    expect(keysOf(after, 'pka:')).toEqual([]);
+    expect(requests.slice(sentBefore).filter((r) => r.startsWith('POST /e2e/keyshares/ack'))).toEqual([]);
+  });
+
+  it('a decrypt on a vault a newer version raised fails as the storage does: it rejects, is no end of the session, and caches nothing', async () => {
+    uniq++;
+    const server = createFakeServer();
+    const alice = makeParty(server, 'alice');
+    const bob = makeParty(server, 'bob');
+    await alice.service.initialize();
+    await bob.service.initialize();
+    await flushQueue();
+    const sent = await bob.service.encryptMessage('c1', alice.userId, 'sent before the raise');
+    const message = { id: `m-${uniq}`, conversationId: 'c1', authorId: bob.userId, content: sent.envelope };
+
+    const vaultName = vaultNameOf(alice);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await raiseVault(vaultName, {});
+      const refused = alice.service.decryptMessage(message, { storageFailureRejects: true });
+      await expect(refused).rejects.toSatisfy(isVaultNewerThanBuild);
+      await expect(refused).rejects.not.toSatisfy(isE2ESessionEnded);
+    } finally {
+      warn.mockRestore();
+    }
+    const after = (await raisedRecords(vaultName)).records;
+    expect(Object.keys(after).filter((k) => k.startsWith('pt:') || k.startsWith('mi:'))).toEqual([]);
   });
 });
 

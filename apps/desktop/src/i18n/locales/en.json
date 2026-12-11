@@ -1801,6 +1801,8 @@
     "linkConfirmAction": "Approve device",
     "devicesNotReady": "Encryption is still setting up on this device, so your devices can't be listed yet. Check back in a moment.",
     "startFailed": "Encryption could not be set up on this device.",
+    "vaultNewerDesktop": "Encrypted data on this device was saved by a newer version of Voxium than this app. Encrypted messages and calls don't work here until the app is updated to that version or a later one.",
+    "vaultNewerBrowser": "Encrypted data in this browser was saved by a newer version of Voxium than this page. Encrypted messages and calls don't work here until the page is updated to that version or a later one. Reloading loads the newest version available.",
     "startFailedDeviceLimitWhere": "On a device where encryption is already set up, open {{settings}}, {{security}}, “{{devices}}”, and use “{{revoke}}” on a device you no longer use. Then come back here and try again.",
     "deviceLimitListNote": "These are the devices the server lists for your account. This device has no keys yet, so it cannot check them.",
     "deviceLimitListLoading": "Loading your devices…",

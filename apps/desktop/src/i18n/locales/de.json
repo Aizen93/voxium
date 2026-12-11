@@ -1848,6 +1848,8 @@
     "linkConfirmAction": "Gerät genehmigen",
     "devicesNotReady": "Die Verschlüsselung wird auf diesem Gerät noch eingerichtet, deine Geräte können daher noch nicht angezeigt werden. Schau gleich noch einmal vorbei.",
     "startFailed": "Die Verschlüsselung konnte auf diesem Gerät nicht eingerichtet werden.",
+    "vaultNewerDesktop": "Verschlüsselte Daten auf diesem Gerät wurden von einer neueren Version von Voxium gespeichert; diese App ist älter. Verschlüsselte Nachrichten und Anrufe funktionieren hier erst, wenn die App mindestens auf dem Stand dieser neueren Version ist.",
+    "vaultNewerBrowser": "Verschlüsselte Daten in diesem Browser wurden von einer neueren Version von Voxium gespeichert; diese Seite ist älter. Verschlüsselte Nachrichten und Anrufe funktionieren hier erst, wenn die Seite mindestens auf dem Stand dieser neueren Version ist. Beim Neuladen wird die neueste verfügbare Version geladen.",
     "startFailedDeviceLimitWhere": "Öffne auf einem Gerät, auf dem die Verschlüsselung bereits eingerichtet ist, {{settings}}, {{security}}, „{{devices}}“ und wähle bei einem nicht mehr genutzten Gerät „{{revoke}}“. Komm danach hierher zurück und versuche es erneut.",
     "deviceLimitListNote": "Das sind die Geräte, die der Server für dein Konto auflistet. Dieses Gerät hat noch keine Schlüssel und kann sie daher nicht prüfen.",
     "deviceLimitListLoading": "Deine Geräte werden geladen…",
