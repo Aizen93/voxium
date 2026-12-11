@@ -129,3 +129,41 @@ describe.runIf(usableTools())('crypto-deps-watch: newer vodozemac check', () => 
     }
   });
 });
+
+describe('crypto-deps-watch: the jobs', () => {
+  const yml = readFileSync(WORKFLOW, 'utf8').replace(/\r\n/g, '\n');
+  /** The text of one job, from its key to the next job's. */
+  const job = (id: string): string => {
+    const start = yml.indexOf(`\n  ${id}:\n`);
+    expect(start, id).toBeGreaterThan(-1);
+    const next = yml.slice(start + 1).search(/\n {2}[\w-]+:\n/);
+    return next === -1 ? yml.slice(start) : yml.slice(start, start + 1 + next);
+  };
+
+  it('checks for a newer vodozemac in a job of its own, so a release waiting for review never stops the audit', () => {
+    const vodozemac = job('vodozemac');
+    const watch = job('watch');
+    expect(vodozemac).toContain(`- name: ${STEP}`);
+    expect(vodozemac).not.toContain('cargo audit');
+    expect(watch).not.toContain(STEP);
+    expect(watch).toContain('cargo audit');
+    expect(watch).toContain('- name: License policy');
+    // Neither job waits for the other
+    expect(yml).not.toMatch(/\n {4}needs:/);
+  });
+
+  it('reports the license policy also when the audit failed', () => {
+    const watch = job('watch');
+    const licence = watch.slice(watch.indexOf('- name: License policy'));
+    expect(licence).toMatch(/^ {8}if: \$\{\{ !cancelled\(\) \}\}$/m);
+    expect(watch.indexOf('cargo audit')).toBeLessThan(watch.indexOf('- name: License policy'));
+  });
+
+  it('bounds both jobs', () => {
+    for (const id of ['vodozemac', 'watch']) {
+      const limit = Number(/\n {4}timeout-minutes: (\d+)\n/.exec(job(id))?.[1]);
+      expect(limit, id).toBeGreaterThan(0);
+      expect(limit, id).toBeLessThanOrEqual(20);
+    }
+  });
+});
