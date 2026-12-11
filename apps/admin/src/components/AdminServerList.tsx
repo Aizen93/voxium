@@ -6,7 +6,7 @@ import { AdminConfirmModal } from './AdminConfirmModal';
 import { DirectoryChips } from './DirectoryChips';
 import { AdminServerWebhooksModal } from './AdminServerWebhooksModal';
 import { toast } from '../stores/toastStore';
-import { apiErrorMessage, logMessage } from '../utils/apiError';
+import { apiErrorMessage, logMessage, failureMessage } from '../utils/apiError';
 import { LIMITS } from '@voxium/shared';
 import type { AdminServer, ResourceLimits, ServerResourceLimits } from '@voxium/shared';
 
@@ -357,7 +357,7 @@ export function AdminServerList() {
             try {
               await deleteServer(deleteTarget.id);
               toast.success('Server deleted');
-            } catch { toast.error('Failed to delete server'); }
+            } catch (err) { toast.error(failureMessage(err, 'Failed to delete server')); }
             setDeleteTarget(null);
           }}
           onCancel={() => setDeleteTarget(null)}

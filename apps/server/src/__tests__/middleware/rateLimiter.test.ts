@@ -1185,6 +1185,10 @@ describe('clearUserRateLimits — the admin tool reaches the account buckets too
 
     await mod.clearUserRateLimits('clx1user');
     expect(del).toHaveBeenCalledWith('rl:loginacct:t:clx1user');
+    // the three device buckets are keyed on the user id alone
+    for (const key of ['rl:e2edev:clx1user', 'rl:e2edevtry:clx1user', 'rl:e2erevoke:clx1user']) {
+      expect(del, key).toHaveBeenCalledWith(key);
+    }
     // An id may be a webhook's (its unverified-delivery buckets) or a user's
     // (the per-session buckets of its sign-in sessions): both are scanned
     expect(scanIterator.mock.calls).toEqual([
@@ -1697,7 +1701,7 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
   it('registers the two buckets: the list 30 a minute, no block; the step-up 5 per 15 minutes, then 15 minutes blocked; both per session', () => {
     const byName = (name: string) => getAllRateLimits().find((l) => l.name === name);
     expect(byName('sessionsRead')).toMatchObject({ keyPrefix: 'rl:sessread', points: 30, duration: 60, blockDuration: 0, keyType: 'userId', label: 'Sign-in sessions: list (per session)' });
-    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs and password change (per session)' });
+    expect(byName('sessionRevoke')).toMatchObject({ keyPrefix: 'rl:sessrvk', points: 5, duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device changes (per session)' });
   });
 
   it('the key is the account AND the caller\'s session; a token that names no session is keyed `nosid`; never the account alone', () => {
@@ -1844,5 +1848,268 @@ describe('sign-in sessions: the list\'s bucket and the step-up\'s, which counts 
     await mod.clearUserRateLimits('u-6|*');
     await mod.clearUserRateLimits('*');
     expect(scanIterator).not.toHaveBeenCalled();
+  });
+
+  it('the in-handler charge (a registration that carries a password) takes the SAME bucket and key as the middleware, and gives back what it took', async () => {
+    // four wrong passwords through a sign-out leave one point for the session
+    for (let i = 0; i < 4; i++) {
+      const c = call('u-7', 's-7');
+      await rl.rateLimitPasswordStepUp(c.req, c.res, vi.fn());
+      c.res.locals[rl.STEP_UP_REFUSED_LOCAL] = true;
+      c.finished(400);
+    }
+    const inHandler = call('u-7', 's-7').req;
+    await expect(rl.chargePasswordStepUp(inHandler)).resolves.toBe(true);
+    expect(store.get('rl:sessrvk u-7|s-7')).toBe(5);
+    await rl.refundPasswordStepUp(inHandler);
+    expect(store.get('rl:sessrvk u-7|s-7')).toBe(4);
+    expect(rewards).toEqual([{ prefix: 'rl:sessrvk', key: 'u-7|s-7' }]);
+
+    // the fifth wrong one closes the bucket for the sign-outs and the
+    // registration alike: the refusal is the limiters' 429, with its wait
+    await rl.chargePasswordStepUp(inHandler);
+    const refused = await rl.chargePasswordStepUp(inHandler).catch((err: unknown) => err);
+    // (a fresh module instance: its error class is not the one this file imports)
+    const answer = refused as { constructor: { name: string }; statusCode: number; retryAfterSeconds: number; message: string };
+    expect(answer.constructor.name).toBe('TooManyRequestsError');
+    expect(answer.statusCode).toBe(429);
+    expect(answer.retryAfterSeconds).toBe(900);
+    expect(answer.message).toBe('Too many requests. Please try again later.');
+    expect(await passes(rl.rateLimitPasswordStepUp, call('u-7', 's-7'))).toBe(false);
+    // another session of the account is untouched
+    await expect(rl.chargePasswordStepUp(call('u-7', 's-8').req)).resolves.toBe(true);
+  });
+
+  it('chargeOrThrow: a store error charges nothing, lets the request through and says no point is held (logged by message)', async () => {
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new Error('store down'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(rl.chargeOrThrow('sessionRevoke', 'u-9|s-9')).resolves.toBe(false);
+    expect(warn).toHaveBeenCalledWith('[RateLimit] sessionRevoke limiter error, allowing request:', expect.stringContaining('store down'));
+    warn.mockRestore();
+  });
+});
+
+describe('device buckets: only a registration marked as not counted (refused at the device limit or for its proof) gives its hourly point back', () => {
+  let rl: RateLimiterModule;
+  let store: Map<string, number>;
+  let rewards: string[];
+
+  beforeEach(async () => {
+    rl = await freshRateLimiter();
+    vi.mocked(getRedis).mockImplementation(() => ({}) as ReturnType<typeof getRedis>);
+    store = new Map();
+    rewards = [];
+    vi.spyOn(RateLimiterRedis.prototype, 'consume').mockImplementation(async function (this: RateLimiterRedis, key) {
+      const slot = `${this.keyPrefix} ${String(key)}`;
+      const consumed = (store.get(slot) ?? 0) + 1;
+      store.set(slot, consumed);
+      if (consumed > this.points) throw new RateLimiterRes(0, 60_000, consumed);
+      return new RateLimiterRes(this.points - consumed, 60_000, consumed) as never;
+    });
+    vi.spyOn(RateLimiterRedis.prototype, 'reward').mockImplementation(async function (this: RateLimiterRedis, key) {
+      const slot = `${this.keyPrefix} ${String(key)}`;
+      rewards.push(slot);
+      store.set(slot, (store.get(slot) ?? 0) - 1);
+      return new RateLimiterRes(0, 0, 0) as never;
+    });
+  });
+
+  /** A request of `userId` (authenticate ran) and a response that can finish, or be cut off. */
+  function call(userId: string) {
+    // every listener the middleware registers, by event: a refund hung on
+    // another event than 'finish' is then seen by aborted() below
+    const listeners = new Map<string, Array<() => void>>();
+    const fire = (event: string) => { for (const fn of listeners.get(event) ?? []) fn(); };
+    const res: any = {
+      statusCode: 200,
+      locals: {},
+      set: vi.fn(),
+      status: vi.fn((code: number) => { res.statusCode = code; return { json: vi.fn() }; }),
+      on: vi.fn((event: string, fn: () => void) => { listeners.set(event, [...(listeners.get(event) ?? []), fn]); return res; }),
+    };
+    return {
+      req: { method: 'PUT', params: {}, body: {}, user: { userId }, ip: '203.0.113.7', socket: {} } as any,
+      res,
+      /** The response was sent: 'finish', then 'close'. */
+      finished: (status: number) => { res.statusCode = status; fire('finish'); fire('close'); },
+      /** The connection went away before a response was sent: 'close' alone. */
+      aborted: () => { fire('close'); },
+    };
+  }
+  type Limiter = (req: any, res: any, next: () => void) => Promise<void>;
+  /** One request through `mw` that ends with `status`, marked as refused at the device limit or not. */
+  async function request(mw: Limiter, userId: string, status: number, mark?: unknown) {
+    const c = call(userId);
+    const next = vi.fn();
+    await mw(c.req, c.res, next);
+    if (next.mock.calls.length !== 1) return false;
+    if (mark !== undefined) c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = mark;
+    c.finished(status);
+    return true;
+  }
+
+  it('keeps the charge of every outcome but the marked refusal', async () => {
+    // registered or replaced (the route answers 201 for both), any other
+    // success, malformed, another conflict, account gone, a failure
+    for (const status of [201, 200, 400, 409, 404, 500]) {
+      expect(await request(rl.rateLimitE2EDevice, 'u-1', status)).toBe(true);
+      expect(rewards, String(status)).toEqual([]);
+      store.clear();
+    }
+    expect(await request(rl.rateLimitE2EDevice, 'u-1', 409, true)).toBe(true);
+    expect(rewards).toEqual(['rl:e2edev u-1']);
+    expect(store.get('rl:e2edev u-1')).toBe(0);
+  });
+
+  it('reads the mark as true itself, never as a truthy value or a status', async () => {
+    for (const mark of [1, 'true', {}, false, null]) {
+      await request(rl.rateLimitE2EDevice, 'u-1', 409, mark);
+    }
+    expect(rewards).toEqual([]);
+    expect(store.get('rl:e2edev u-1')).toBe(5);
+  });
+
+  it('a request cut off before its response keeps its charge, marked or not', async () => {
+    const c = call('u-1');
+    await rl.rateLimitE2EDevice(c.req, c.res, vi.fn());
+    c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = true;
+    // the connection went away first: 'close' without 'finish'
+    c.aborted();
+    expect(rewards).toEqual([]);
+    expect(store.get('rl:e2edev u-1')).toBe(1);
+  });
+
+  it('refusals at the limit never run the hourly bucket out, and it then still counts what is not one', async () => {
+    for (let i = 0; i < 12; i++) expect(await request(rl.rateLimitE2EDevice, 'u-1', 409, true), `refusal ${i + 1}`).toBe(true);
+    expect(store.get('rl:e2edev u-1')).toBe(0);
+    for (let i = 0; i < 5; i++) expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(true);
+    expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(false);
+    // another account's bucket is its own
+    expect(await request(rl.rateLimitE2EDevice, 'u-2', 201)).toBe(true);
+  });
+
+  it('a request the hourly bucket refuses adds nothing to it', async () => {
+    for (let i = 0; i < 5; i++) expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(true);
+    rewards.length = 0;
+    // the store counts the refused consume; the middleware gives it back
+    for (let i = 0; i < 3; i++) {
+      const c = call('u-1');
+      const next = vi.fn();
+      await rl.rateLimitE2EDevice(c.req, c.res, next);
+      expect(next).not.toHaveBeenCalled();
+      expect(c.res.status).toHaveBeenCalledWith(429);
+      // nothing more is given back when that response is sent
+      c.finished(429);
+    }
+    expect(rewards).toEqual(['rl:e2edev u-1', 'rl:e2edev u-1', 'rl:e2edev u-1']);
+    expect(store.get('rl:e2edev u-1')).toBe(5);
+  });
+
+  it('refused registrations in flight at once leave the hourly bucket empty once all are answered', async () => {
+    // ten at once, all bound for the refusal at the device limit: five pass
+    // the bucket and wait, five are answered 429 by it
+    const inFlight: Array<ReturnType<typeof call>> = [];
+    let refused = 0;
+    for (let i = 0; i < 10; i++) {
+      const c = call('u-1');
+      const next = vi.fn();
+      await rl.rateLimitE2EDevice(c.req, c.res, next);
+      if (next.mock.calls.length === 1) inFlight.push(c);
+      else refused += 1;
+    }
+    expect(inFlight).toHaveLength(5);
+    expect(refused).toBe(5);
+    expect(store.get('rl:e2edev u-1')).toBe(5);
+    for (const c of inFlight) {
+      c.res.locals[rl.DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = true;
+      c.finished(409);
+    }
+    expect(store.get('rl:e2edev u-1')).toBe(0);
+    // the registration that follows the removal of a device has its hour
+    expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(true);
+  });
+
+  it('with a block set at run time, a request the hourly bucket refuses is kept as the store counted it', async () => {
+    // A store the override path can write to (hSet, hDel) and publish on
+    vi.mocked(getRedis).mockImplementation(() => ({ hSet: vi.fn(async () => 1), hDel: vi.fn(async () => 1) }) as unknown as ReturnType<typeof getRedis>);
+    const { getRedisPubSub } = await import('../../utils/redis');
+    // once for the update and once for the reset: nothing is left for a later test
+    const publisher = { pub: { publish: vi.fn(async () => 1) } } as unknown as ReturnType<typeof getRedisPubSub>;
+    vi.mocked(getRedisPubSub).mockReturnValueOnce(publisher).mockReturnValueOnce(publisher);
+    await rl.updateRateLimit('e2eDevice', { blockDuration: 600 });
+
+    for (let i = 0; i < 5; i++) expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(true);
+    for (let i = 0; i < 3; i++) expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(false);
+    // the counter stays past the limit, so the store starts its block once
+    expect(rewards).toEqual([]);
+    expect(store.get('rl:e2edev u-1')).toBe(8);
+    // a request that passed and was refused at the device limit is still given back
+    expect(await request(rl.rateLimitE2EDevice, 'u-2', 409, true)).toBe(true);
+    expect(rewards).toEqual(['rl:e2edev u-2']);
+
+    // the block taken away again: a refusal gives its point back as before
+    await rl.resetRateLimit('e2eDevice');
+    rewards.length = 0;
+    expect(await request(rl.rateLimitE2EDevice, 'u-1', 201)).toBe(false);
+    expect(rewards).toEqual(['rl:e2edev u-1']);
+    expect(store.get('rl:e2edev u-1')).toBe(8);
+  });
+
+  it('a refusal that does not say the counter is past the limit gives nothing back', async () => {
+    // a store that refuses without counting the consume: nothing was added,
+    // so nothing is given back (the counter would fall under what is charged)
+    for (const consumedPoints of [5, 4, 0]) {
+      vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new RateLimiterRes(0, 60_000, consumedPoints));
+      const c = call('u-1');
+      const next = vi.fn();
+      await rl.rateLimitE2EDevice(c.req, c.res, next);
+      expect(next).not.toHaveBeenCalled();
+      expect(c.res.status).toHaveBeenCalledWith(429);
+    }
+    expect(rewards).toEqual([]);
+    // one past the limit is the point this consume added
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new RateLimiterRes(0, 60_000, 6));
+    const past = call('u-1');
+    await rl.rateLimitE2EDevice(past.req, past.res, vi.fn());
+    expect(past.res.status).toHaveBeenCalledWith(429);
+    expect(rewards).toEqual(['rl:e2edev u-1']);
+  });
+
+  it('the attempts bucket gives nothing back, whatever the response says, and a revoke charge takes one point of its own bucket', async () => {
+    await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 409, true);
+    expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
+    expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
+    expect(rewards).toEqual([]);
+    expect(store.get('rl:e2edevtry u-1')).toBe(1);
+    expect(store.get('rl:e2erevoke u-1')).toBe(2);
+    expect(store.has('rl:e2edev u-1')).toBe(false);
+  });
+
+  it('a request the attempts bucket refuses keeps the count its consume added', async () => {
+    for (let i = 0; i < 30; i++) expect(await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 200)).toBe(true);
+    expect(await request(rl.rateLimitE2EDeviceAttempt, 'u-1', 200)).toBe(false);
+    expect(store.get('rl:e2edevtry u-1')).toBe(31);
+    expect(rewards).toEqual([]);
+  });
+
+  it('the revoke charge refuses with the limiters\' own 429 once its ten are spent, per account, and lets a request through when the store fails', async () => {
+    for (let i = 0; i < 10; i++) expect(await rl.chargeDeviceRevoke(call('u-1').req)).toBe(true);
+    await expect(rl.chargeDeviceRevoke(call('u-1').req)).rejects.toMatchObject({ statusCode: 429, retryAfterSeconds: 60 });
+    // another account's bucket is its own
+    expect(await rl.chargeDeviceRevoke(call('u-2').req)).toBe(true);
+    // a store that cannot answer charges nothing and refuses nothing
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new Error('store unreachable'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await rl.chargeDeviceRevoke(call('u-3').req)).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(rewards).toEqual([]);
+  });
+
+  it('an error that reaches the middleware lets the request through and is never given back', async () => {
+    vi.mocked(RateLimiterRedis.prototype.consume).mockRejectedValueOnce(new Error('store unreachable'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await request(rl.rateLimitE2EDevice, 'u-1', 409, true)).toBe(true);
+    expect(rewards).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 });

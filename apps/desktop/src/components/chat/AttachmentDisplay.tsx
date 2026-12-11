@@ -5,6 +5,7 @@ import { ImageLightbox } from './ImageLightbox';
 import { DeferredMedia, formatFileSize, describeError } from './DeferredMedia';
 import { toast } from '../../stores/toastStore';
 import { api } from '../../services/api';
+import { NO_REQUEST_TIMEOUT } from '../../services/apiTimeouts';
 import type { Attachment } from '@voxium/shared';
 
 function getFileIcon(mimeType: string) {
@@ -14,9 +15,10 @@ function getFileIcon(mimeType: string) {
   return FileText;
 }
 
-/** Fetch an attachment via the authenticated API (Authorization header only) */
+/** Fetch an attachment via the authenticated API (Authorization header only).
+ *  No bound on its time: that depends on the file and the link. */
 async function fetchBlob(s3Key: string): Promise<Blob> {
-  const response = await api.get(`/uploads/${s3Key}`, { responseType: 'blob' });
+  const response = await api.get(`/uploads/${s3Key}`, { responseType: 'blob', timeout: NO_REQUEST_TIMEOUT });
   return response.data as Blob;
 }
 

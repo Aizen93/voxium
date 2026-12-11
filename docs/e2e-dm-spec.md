@@ -262,6 +262,41 @@ device list: the stored device signature and the account cross-signature
 (§14.2) are kept, the device's inbox is kept, and the device-list version is not
 bumped (the answer carries the current one).
 
+#### Proof of the account password
+
+A signed-in session alone does not change which devices an account has. A
+registration that would **add** a device, or give an existing `deviceId`
+**new identity keys**, is accepted only with one of two proofs:
+
+- the account password in the body (`password`, an optional string). The
+  server checks it after the body is validated and before anything about the
+  device is decided, whatever the device state: a wrong one is refused with
+  400 `Password is incorrect` and nothing is written; an empty one is 400
+  `Password is required`;
+- or a session opened by a credential sign-in (the password, the two-factor
+  step, the sign-up completion, a password change or a sign-out of every other
+  session) at most `DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS` (900 seconds, the
+  life of a sign-in's first access token) ago, judged on the database's clock.
+  A session that an old refresh token, issued before sessions existed, was
+  upgraded into proves nothing, and neither does a token that names no
+  session.
+
+Without either proof the server answers 403
+`Your password is required to set up encryption on this device`
+(`DEVICE_PASSWORD_REQUIRED_MESSAGE`) and writes nothing. At the device limit
+the 409 of the limit is answered first. The same `deviceId` with the same
+identity keys needs no proof: it is what a retry and a second start send. So a
+device that registers right after its sign-in is never asked for the password;
+one that registers later (a revoked device starting again, an install whose
+local keys were lost, a first start long after the sign-in) is.
+
+A client that receives that 403 asks the person for the account password and
+sends it with **that one** registration request. It never stores it, never
+logs it and never sends it again on a later request by itself. Wrong passwords
+count against the same per-session budget as the other routes that ask a
+signed-in session for the account password (`rateLimitPasswordStepUp`); a
+registration that carries no password never spends it.
+
 ### 4.3 Bundle claim (`POST /api/v1/e2e/bundles/:userId/:deviceId`)
 
 Guards: requester must share a conversation with the target (limits pre-key
@@ -1122,6 +1157,18 @@ own others.
   device add or revoke, and any re-registration with new identity keys; a
   re-registration with the same identity keys changes nothing in the list and
   does not bump it (§4.2). `GET /e2e/devices/:userId` returns `{devices[], listVersion}`.
+- Adding a device or giving one new identity keys needs the account password
+  or a sign-in minutes old (§4.2). **Revoking** one of the account's devices
+  (`DELETE /e2e/devices/me/:deviceId`) needs the account password, always: the
+  body is `{ password }`. The server reads it first (missing or empty: 400
+  `Password is required`) and checks it against the account before anything
+  that depends on the device id, so a wrong password (400
+  `Password is incorrect`) is answered the same way, in the same time, for a
+  device that exists and one that does not. Only then is the device looked up
+  (404 `E2E device not found` when it is gone) and removed. Wrong passwords
+  spend the same per-session budget as registration (§4.2). A client asks for
+  the password in the confirmation of the revoke and sends it in that one
+  request's body.
 
 ### 12.2 Envelope
 

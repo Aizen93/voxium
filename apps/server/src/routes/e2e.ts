@@ -1,7 +1,11 @@
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { authenticate, requireVerifiedEmail, requireConsent } from '../middleware/auth';
 import {
+  DEVICE_REGISTRATION_NOT_COUNTED_LOCAL,
   rateLimitE2EDevice,
+  rateLimitE2EDeviceAttempt,
+  chargeDeviceRevoke,
+  rateLimitPasswordStepUp,
   rateLimitE2EKeys,
   rateLimitE2EBundle,
   rateLimitE2EStatus,
@@ -14,7 +18,14 @@ import { prisma } from '../utils/prisma';
 import { lockAccountRows } from '../utils/accountRowLocks';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, retryOnTransactionConflict } from '../utils/transactionRetry';
 import { acknowledgeKeyShares, claimAndDeleteKeyShares, leaseKeyShares } from '../utils/keyShareInbox';
-import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../utils/errors';
+import {
+  BadRequestError, ConflictError, DeviceLimitError, DevicePasswordRequiredError, ForbiddenError, NotFoundError,
+  PasswordStepUpError, TooManyRequestsError,
+} from '../utils/errors';
+import {
+  assertDeviceChangeProofHolds, checkStepUpPasswordInHandler, noteStepUp, optionalStepUpPassword,
+  requireAccountPassword, signedInRecently, stepUpPassword,
+} from '../services/stepUp';
 import {
   E2E_KEY_B64_RE,
   E2E_KEY_ID_B64_RE,
@@ -293,8 +304,31 @@ async function getMasterKeyInfo(userId: string): Promise<{ masterKey: string | n
 }
 
 // ─── Register / replace one of your devices ──────────────────────────────────
+//
+// A session alone does not change which devices an account has. A request
+// that would ADD a device row, or give an existing one new identity keys,
+// needs proof: the account password in the body, or a session opened by a
+// sign-in with the account's credentials at most
+// DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS ago (signedInRecently: a new install
+// signed in a moment ago is never asked twice). The same device id with the
+// same identity keys needs none: it is what a retry, a second start and the
+// key refresh of a device already there send. The proof is read BEFORE the
+// transaction (no hash work and no other read while the account row is
+// held); the transaction decides, on the device row it locked, whether the
+// request needed it.
+//
+// Two buckets, the wide one first: every request counts against
+// e2eDeviceAttempt, and against e2eDevice unless it is refused at the device
+// limit, for want of the proof, or for a wrong password (the catch below
+// marks those refusals, which wrote nothing, and the bucket gives the point
+// back). A client sends this request at every start that finds no device of
+// its own, so a device such a refusal answers sends it each time it is
+// opened: those requests must not spend the budget of the registration that
+// follows the removal of a device or the password. A password, when the
+// body carries one, is also charged to the step-up bucket, inside the handler
+// (checkStepUpPasswordInHandler); a request without one never touches it.
 
-e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response, next: NextFunction) => {
+e2eRouter.put('/devices', rateLimitE2EDeviceAttempt, rateLimitE2EDevice, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.user!.userId;
     const { deviceId, curve25519Key, ed25519Key, deviceSignature, oneTimeKeys, fallbackKey } = req.body ?? {};
@@ -331,6 +365,21 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
 
     validatePreKeyShape(fallbackKey, 'fallbackKey');
     verifyPreKeySignature(fallbackKey, userId, deviceId, curve25519Key, ed25519Key, 'fallbackKey');
+
+    // The proof, before the transaction. A password, when there is one, is
+    // checked whatever the device state (a wrong one is a 400 that reaches
+    // no transaction); without one, the caller's session is read. Either a
+    // failing check or a failing read throws: never taken as proof, never as
+    // its absence.
+    const password = optionalStepUpPassword(req, res);
+    if (password === null) return;
+    let proven: boolean;
+    if (password !== undefined) {
+      await checkStepUpPasswordInHandler(req, password);
+      proven = true;
+    } else {
+      proven = await signedInRecently(userId, req.user!.sid);
+    }
 
     // Re-registering a deviceId with new identity keys replaces its identity,
     // which invalidates every previously published one-time key (they belong
@@ -377,9 +426,10 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
     // deletes the key shares and master transfers addressed to the device,
     // rows another transaction can hold for long (an account deletion of a
     // sender, a secure-channel removal): waited for first, holding nothing
-    // (waitForReRegistrationRows), before each attempt's transaction.
+    // (waitForReRegistrationRows), before each attempt's transaction; not for
+    // a request without proof, whose identity change the transaction refuses.
     const result = await retryOnTransactionConflict(async () => {
-      await waitForReRegistrationRows(userId, deviceId, curve25519Key, ed25519Key);
+      if (proven) await waitForReRegistrationRows(userId, deviceId, curve25519Key, ed25519Key);
       return prisma.$transaction(async (tx) => {
         const locked = await lockAccountRows(tx, [{ id: userId, mode: 'update' }]);
         // Deleted since the request was authenticated
@@ -398,11 +448,25 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
         if (!existing) {
           const deviceCount = await tx.e2EDevice.count({ where: { userId } });
           if (deviceCount >= E2E_LIMITS.MAX_DEVICES) {
-            throw new ConflictError(`Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`);
+            throw new DeviceLimitError(`Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`);
           }
         }
         const identityChanged = !!existing &&
           (existing.curve25519Key !== curve25519Key || existing.ed25519Key !== ed25519Key);
+        // After the device-limit refusal (the clients key on its sentence):
+        // a new device or new identity keys, from a session that proved
+        // nothing, write nothing.
+        if ((!existing || identityChanged) && !proven) throw new DevicePasswordRequiredError();
+        // The proof was read before this transaction (nothing slow is done
+        // while the account row is held), so it is asserted again on this
+        // attempt, now that the row is locked: a password proves the account
+        // as the token was admitted, and a recent sign-in is read again on
+        // this transaction's client.
+        if (!existing || identityChanged) {
+          await assertDeviceChangeProofHolds(tx, {
+            userId, sid: req.user!.sid, admittedVersion: req.user!.tokenVersion, byPassword: password !== undefined,
+          });
+        }
         // The same device id with the SAME identity keys (a retry whose first
         // answer was lost, a second instance over the same vault, another
         // client): nothing a peer reads as this account's device list changes.
@@ -499,6 +563,19 @@ e2eRouter.put('/devices', rateLimitE2EDevice, async (req: Request, res: Response
       },
     });
   } catch (err) {
+    // The outcomes the hourly registration bucket does not keep charged: they
+    // wrote nothing, a client sends the first two again at every start, and
+    // the last two are the password's own refusals (a wrong one; the step-up
+    // bucket's 429, the only TooManyRequestsError this handler throws), which
+    // the step-up bucket bounds: counted here too, a person who mistyped the
+    // password would find the registration closed for the rest of the hour
+    // once the password is right.
+    if (
+      err instanceof DeviceLimitError || err instanceof DevicePasswordRequiredError
+      || err instanceof PasswordStepUpError || err instanceof TooManyRequestsError
+    ) {
+      res.locals[DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] = true;
+    }
     next(err);
   }
 });
@@ -561,13 +638,27 @@ e2eRouter.get('/devices/me', rateLimitE2EStatus, async (req: Request, res: Respo
 });
 
 // ─── Revoke one of your own devices ──────────────────────────────────────────
+//
+// The account password first (E2EDeviceRevokeRequest), as the session
+// sign-outs ask it: the step-up bucket shared with them
+// (rateLimitPasswordStepUp) keeps the charge of a wrong password only, and
+// the password is checked BEFORE anything that reads the device id, so the
+// answer and its time never tell whether a device exists. Then a bucket of
+// the revoke's own (e2eDeviceRevoke, chargeDeviceRevoke): removing a device
+// is the way out of the device limit, so no registration request spends it,
+// and neither does a revoke refused for its password (it is charged only
+// once the password was found right).
 
 e2eRouter.delete(
   '/devices/me/:deviceId',
-  rateLimitE2EDevice,
+  rateLimitPasswordStepUp,
   async (req: Request<{ deviceId: string }>, res: Response, next: NextFunction) => {
     try {
       const userId = req.user!.userId;
+      const password = stepUpPassword(req, res);
+      if (password === null) return;
+      await requireAccountPassword(userId, password);
+      await chargeDeviceRevoke(req);
       const deviceId = validateDeviceId(req.params.deviceId);
 
       // Takes the device row first, then the registry row
@@ -598,6 +689,7 @@ e2eRouter.delete(
 
       res.json({ success: true, data: { revoked: true, deviceId, listVersion } });
     } catch (err) {
+      noteStepUp(res, err);
       next(err);
     }
   }

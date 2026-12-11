@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import { createPortal, flushSync } from 'react-dom';
 import { ShieldCheck, ShieldAlert, Laptop2, Trash2, KeyRound, Copy, Check } from 'lucide-react';
 import { clsx } from 'clsx';
@@ -23,7 +24,9 @@ import { isE2ESessionEnded } from '../../services/e2e/session';
 import { shortDeviceId } from '../../utils/deviceId';
 import { copyToClipboard } from '../../utils/clipboard';
 import { formatDate } from '../../utils/formatDate';
-import { translateServerError, DEVICE_LIMIT_RE } from '../../utils/serverErrors';
+import { translateServerError, getTranslatedActionError, DEVICE_LIMIT_RE } from '../../utils/serverErrors';
+import { DeviceLimitDeviceList } from './DeviceLimitDeviceList';
+import { DeviceRevokeConfirm } from './DeviceRevokeConfirm';
 
 /**
  * Account-level encryption management: this account's devices, linking,
@@ -889,6 +892,7 @@ export function E2EDevicesSection() {
   const initializing = useE2EStore((s) => s.initializing);
   const startFailed = useE2EStore((s) => s.startFailed);
   const startServerMessage = useE2EStore((s) => s.startFailureServerMessage);
+  const startNeedsPassword = useE2EStore((s) => s.startNeedsPassword);
   const ownDevices = useE2EStore((s) => s.ownDevices);
   const loading = useE2EStore((s) => s.ownDevicesLoading);
   const ownDevicesError = useE2EStore((s) => s.ownDevicesError);
@@ -905,16 +909,41 @@ export function E2EDevicesSection() {
   // A start the person asked for again. While it runs the panel says encryption
   // is setting up (a start IS running); this only keeps the button mounted.
   const [retrying, setRetrying] = useState(false);
+  // The start the person asked for carried the account password: the field
+  // stays on screen (empty, read-only) while it runs.
+  const [retryWithPassword, setRetryWithPassword] = useState(false);
+  // The account password typed for the next start. Held only while the panel
+  // asks for it, emptied when a start is sent with it, handed to that one
+  // start as an argument and kept nowhere else.
+  const [startPassword, setStartPassword] = useState('');
+  const startPasswordId = useId();
   const retryingRef = useRef(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const revokeButtons = useRef(new Map<string, HTMLButtonElement>());
 
-  const handleRetryStart = async () => {
+  // The not-ready block's states. A failure is shown only once no start runs;
+  // the device limit wins over the password (a correct password at the limit
+  // is answered with the limit).
+  const failure = !retrying && startFailed && !initializing ? { serverMessage: startServerMessage } : null;
+  const deviceLimit = failure?.serverMessage != null && DEVICE_LIMIT_RE.test(failure.serverMessage);
+  const passwordMode =
+    !e2eReady && !deviceLimit && ((failure !== null && startNeedsPassword) || (retrying && retryWithPassword));
+
+  // A password typed and not sent goes when the panel stops asking for it.
+  useEffect(() => {
+    if (!passwordMode) setStartPassword('');
+  }, [passwordMode]);
+
+  const handleRetryStart = async (password?: string) => {
     if (!user?.id || retryingRef.current) return;
     retryingRef.current = true;
     setRetrying(true);
+    setRetryWithPassword(password !== undefined);
     try {
-      await useE2EStore.getState().initialize(user.id);
+      const store = useE2EStore.getState();
+      // from the panel: a refusal for want of the password is shown here, not as a notice
+      await store.initialize(user.id, password !== undefined ? { password, fromPanel: true } : { fromPanel: true });
     } catch (err) {
       console.warn('e2e: starting again failed:', err instanceof Error ? err.message : err);
     }
@@ -929,8 +958,26 @@ export function E2EDevicesSection() {
       (after.ready || !after.startFailed) &&
       (active === retryButtonRef.current || active === document.body || active === null);
     retryingRef.current = false;
-    flushSync(() => setRetrying(false));
+    flushSync(() => {
+      setRetrying(false);
+      setRetryWithPassword(false);
+    });
     if (takeFocus) headingRef.current?.focus();
+  };
+
+  // One click (or Enter in the field) is one start: with the password typed
+  // while the panel asks for it, else as "Try again". An empty field sends
+  // nothing: the server would only refuse it.
+  const handleStartRequest = () => {
+    if (retryingRef.current) return;
+    if (!passwordMode) {
+      void handleRetryStart();
+      return;
+    }
+    if (startPassword.length === 0) return;
+    const typed = startPassword;
+    setStartPassword('');
+    void handleRetryStart(typed);
   };
 
   const linkingMode = deviceLinkingMode({ thisDeviceUnsigned, canApprove });
@@ -975,19 +1022,30 @@ export function E2EDevicesSection() {
     }
   };
 
-  const handleRevoke = async (deviceId: string) => {
-    if (!user?.id) return;
+  /**
+   * One revoke with the password typed in the confirmation: null when it is
+   * done (the confirmation closes), else the sentence the confirmation shows
+   * while it stays open (a wrong password, a 429, any other refusal).
+   */
+  const handleRevoke = async (deviceId: string, password: string): Promise<string | null> => {
+    if (!user?.id) return t('e2e.revokeFailed');
     setBusyId(deviceId);
     try {
-      await useE2EStore.getState().revokeDevice(user.id, deviceId);
+      await useE2EStore.getState().revokeDevice(user.id, deviceId, password);
       toast.success(t('e2e.revoked'));
       setConfirmingId(null);
+      return null;
     } catch (err) {
-      console.warn('e2e: revoking device failed:', err instanceof Error ? err.message : err);
-      toast.error(t('e2e.revokeFailed'));
+      console.warn('e2e: revoking device failed:', err instanceof Error ? err.message : String(err));
+      return getTranslatedActionError(err, t, 'e2e.revokeFailed');
     } finally {
       setBusyId(null);
     }
+  };
+
+  const cancelRevoke = (deviceId: string) => {
+    flushSync(() => setConfirmingId(null));
+    revokeButtons.current.get(deviceId)?.focus();
   };
 
   const handleApprove = async (deviceId: string) => {
@@ -1043,48 +1101,92 @@ export function E2EDevicesSection() {
     // True in each state: a start running (or never recorded as failed) is
     // "still setting up"; a recorded failure says so, with the server's own
     // sentence when it answered one, and a button that is the only way to run
-    // the start again.
-    const failure = !retrying && startFailed && !initializing ? { serverMessage: startServerMessage } : null;
-    const deviceLimit = failure?.serverMessage != null && DEVICE_LIMIT_RE.test(failure.serverMessage);
+    // the start again. When the server asks the account password to set this
+    // device up, the block says so and the button sends the password typed
+    // beside it with that one start.
     const serverSentence = failure?.serverMessage ? translateServerError(failure.serverMessage, t) : null;
+    const askingPassword = failure !== null && passwordMode;
     return (
       <div className="border-t border-vox-border pt-5" data-testid="e2e-devices-section">
         {heading}
         <div role="status" data-testid="e2e-start-status" className="rounded-md bg-vox-bg-secondary p-2 text-xs text-vox-text-muted">
-          {failure ? (
+          {failure && askingPassword ? (
+            <>
+              {/* No answer at all: the attempt failed, and the password is still asked */}
+              {!failure.serverMessage && <p>{t('e2e.startFailed')}</p>}
+              <p>{t('e2e.startNeedsPassword')}</p>
+              {/* A wrong password, a 429: the server's own sentence, once */}
+              {serverSentence && failure.serverMessage !== DEVICE_PASSWORD_REQUIRED_MESSAGE && <p>{serverSentence}</p>}
+            </>
+          ) : failure ? (
             <>
               {!deviceLimit && <p>{t('e2e.startFailed')}</p>}
               {serverSentence && <p>{serverSentence}</p>}
               {deviceLimit && (
-                <p>
-                  {t('e2e.startFailedDeviceLimitWhere', {
-                    settings: t('settings.title'),
-                    security: t('settings.tabs.security'),
-                    devices: t('e2e.deviceManagerTitle'),
-                    revoke: t('e2e.revokeDevice'),
-                  })}
-                </p>
+                <>
+                  <p>
+                    {t('e2e.startFailedDeviceLimitWhere', {
+                      settings: t('settings.title'),
+                      security: t('settings.tabs.security'),
+                      devices: t('e2e.deviceManagerTitle'),
+                      revoke: t('e2e.revokeDevice'),
+                    })}
+                  </p>
+                  <p>{t('e2e.startFailedDeviceLimitBelow')}</p>
+                </>
               )}
             </>
           ) : (
             <p>{t('e2e.devicesNotReady')}</p>
           )}
         </div>
-        {(failure || retrying) && (
-          <button
-            ref={retryButtonRef}
-            type="button"
-            data-testid="e2e-start-retry"
-            aria-disabled={retrying ? true : undefined}
-            onClick={() => void handleRetryStart()}
-            className={clsx(
-              'mt-2 rounded-md bg-vox-bg-secondary px-3 py-1.5 text-xs font-medium text-vox-text-primary',
-              retrying ? 'cursor-not-allowed opacity-60' : 'hover:bg-vox-bg-tertiary'
-            )}
-          >
-            {t('errorBoundary.tryAgain')}
-          </button>
-        )}
+        {deviceLimit && <DeviceLimitDeviceList headingRef={headingRef} />}
+        {/* One form in every state, so the button stays the same element (and
+            keeps its focus) when the block starts or stops asking for the
+            password. */}
+        <form
+          onSubmit={(event: FormEvent) => {
+            event.preventDefault();
+            handleStartRequest();
+          }}
+        >
+          {passwordMode && (
+            <div className="mt-2">
+              <label htmlFor={startPasswordId} className="mb-1 block text-xs font-medium text-vox-text-secondary">
+                {t('e2e.accountPassword')}
+              </label>
+              <input
+                id={startPasswordId}
+                name="current-password"
+                type="password"
+                autoComplete="current-password"
+                value={startPassword}
+                onChange={(event) => setStartPassword(event.target.value)}
+                readOnly={retrying}
+                aria-disabled={retrying ? true : undefined}
+                data-testid="e2e-start-password"
+                className="w-full rounded-md border border-vox-border bg-vox-bg-secondary px-2 py-1.5 text-xs text-vox-text-primary focus:border-vox-accent-primary focus:outline-none"
+              />
+            </div>
+          )}
+          {(failure || retrying) && (
+            <button
+              ref={retryButtonRef}
+              type="button"
+              data-testid="e2e-start-retry"
+              aria-disabled={retrying || (passwordMode && startPassword.length === 0) ? true : undefined}
+              onClick={handleStartRequest}
+              className={clsx(
+                'mt-2 rounded-md bg-vox-bg-secondary px-3 py-1.5 text-xs font-medium text-vox-text-primary',
+                retrying || (passwordMode && startPassword.length === 0)
+                  ? 'cursor-not-allowed opacity-60'
+                  : 'hover:bg-vox-bg-tertiary'
+              )}
+            >
+              {passwordMode ? t('e2e.startWithPassword') : t('errorBoundary.tryAgain')}
+            </button>
+          )}
+        </form>
       </div>
     );
   }
@@ -1251,6 +1353,10 @@ export function E2EDevicesSection() {
                     )}
                     {!isCurrent && confirmingId !== device.deviceId && (
                       <button
+                        ref={(el) => {
+                          if (el) revokeButtons.current.set(device.deviceId, el);
+                          else revokeButtons.current.delete(device.deviceId);
+                        }}
                         onClick={() => setConfirmingId(device.deviceId)}
                         className="shrink-0 rounded-md p-1.5 text-vox-accent-danger hover:bg-vox-accent-danger/10"
                         title={t('e2e.revokeDevice')}
@@ -1262,24 +1368,11 @@ export function E2EDevicesSection() {
                   </div>
                 </div>
                 {confirmingId === device.deviceId && (
-                  <div className="mt-2 rounded-md bg-vox-accent-danger/10 p-2 text-xs text-vox-accent-danger">
-                    <p className="mb-2">{t('e2e.revokeConfirm')}</p>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        onClick={() => setConfirmingId(null)}
-                        className="rounded px-2 py-1 text-vox-text-secondary hover:bg-vox-bg-hover"
-                      >
-                        {t('common.cancel')}
-                      </button>
-                      <button
-                        onClick={() => handleRevoke(device.deviceId)}
-                        disabled={busyId === device.deviceId}
-                        className="rounded bg-vox-accent-danger px-2 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
-                      >
-                        {busyId === device.deviceId ? t('common.loading') : t('common.confirm')}
-                      </button>
-                    </div>
-                  </div>
+                  <DeviceRevokeConfirm
+                    confirmTestId="e2e-revoke-confirm-button"
+                    onCancel={() => cancelRevoke(device.deviceId)}
+                    onConfirm={(password) => handleRevoke(device.deviceId, password)}
+                  />
                 )}
               </div>
             );

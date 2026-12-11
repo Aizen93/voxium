@@ -33,6 +33,8 @@ import {
 } from '@voxium/shared';
 import type {
   E2EDeviceEntry,
+  E2EDeviceRegistration,
+  E2EDeviceRevokeRequest,
   E2EKeyBundle,
   E2EKeySharePayload,
   E2EOlmEnvelope,
@@ -1157,14 +1159,21 @@ export class E2EService {
    * vault would each mint a device id and an account and register both, and
    * the second registration replaces the identity the first one published.
    * A failed run clears the slot, so the next call tries again.
+   *
+   * `password`, the account password the person typed for this start, goes
+   * into the one registration request of the run this call starts, and
+   * nowhere else (never the vault, a log line or a later request); a call
+   * that joins a run already in flight hands it nowhere. The server asks for
+   * it when the registration would add this device or give it new keys and
+   * the session was not signed in to minutes ago.
    */
-  initialize(): Promise<void> {
+  initialize(opts: { password?: string } = {}): Promise<void> {
     // disposed first: until the teardown runs (a claim can hold it back) the
     // service still reads as initialized
     if (this.disposed) return Promise.reject(new E2EServiceDisposedError());
     if (this.initialized) return Promise.resolve();
     if (!this.initInFlight) {
-      this.initInFlight = this.initializeOnce()
+      this.initInFlight = this.initializeOnce(opts.password)
         .catch((err: unknown) => {
           // Whatever stopped a run that a dispose overtook (a closed vault, a
           // refused request), the caller is told it was the dispose; what it
@@ -1182,7 +1191,7 @@ export class E2EService {
     return this.initInFlight;
   }
 
-  private async initializeOnce(): Promise<void> {
+  private async initializeOnce(password?: string): Promise<void> {
     await initEngine(this.wasmInput);
     this.assertLive();
     // Only the page that owns the vault starts a service on it: refused
@@ -1250,7 +1259,7 @@ export class E2EService {
     await this.rotateOutboundSessionsOnce();
     this.assertLive();
 
-    const registeredNow = await this.ensureRegistered();
+    const registeredNow = await this.ensureRegistered(password);
     this.assertLive();
     // Cross-signing bootstrap (spec §14, D5). Never fatal: a device that cannot
     // publish or hold a master key still encrypts — it is only "unsigned".
@@ -1497,9 +1506,10 @@ export class E2EService {
    * Publish THIS device if the server doesn't have it (or has different keys
    * for it). Other devices of the account are untouched — the server keys the
    * slot on (userId, deviceId). Answers whether it uploaded a registration
-   * (whose fallback key is then the one the server holds).
+   * (whose fallback key is then the one the server holds). `password`, when
+   * the person typed one for this start, rides in that upload alone.
    */
-  private async ensureRegistered(): Promise<boolean> {
+  private async ensureRegistered(password?: string): Promise<boolean> {
     // `account` is held across the awaits below; assertLive() after each one is
     // what keeps a dispose landing meanwhile from reaching a freed handle.
     const account = this.requireAccount();
@@ -1553,7 +1563,7 @@ export class E2EService {
     await this.persistAccount();
     this.assertLive();
 
-    await this.api.put('/e2e/devices', {
+    const registration: E2EDeviceRegistration = {
       deviceId: this.deviceId,
       curve25519Key: account.curve25519Key(),
       ed25519Key: account.ed25519Key(),
@@ -1562,7 +1572,9 @@ export class E2EService {
       ),
       oneTimeKeys: otks.map((k) => this.signedPreKey(account, k)),
       fallbackKey: this.signedPreKey(account, fallback),
-    });
+      ...(password !== undefined ? { password } : {}),
+    };
+    await this.api.put('/e2e/devices', registration);
     // Disposed during the upload: the keys are on the server, but the account
     // that would mark them published is freed, so the pickle saved above still
     // lists them as unpublished. The next start finds the slot registered with
@@ -5696,12 +5708,14 @@ export class E2EService {
   /**
    * Revoke one of our other devices. Every outbound group session is dropped
    * afterwards so the next send re-keys — the revoked device must not be able
-   * to read anything sent from now on.
+   * to read anything sent from now on. The server asks the account password
+   * for it, sent in this one request's body and kept nowhere.
    */
-  async revokeDevice(deviceId: string): Promise<void> {
+  async revokeDevice(deviceId: string, password: string): Promise<void> {
     if (deviceId === this.deviceId) throw new Error('Cannot revoke the device you are using');
     return this.enqueue(async () => {
-      await this.api.delete(`/e2e/devices/me/${encodeURIComponent(deviceId)}`);
+      const body: E2EDeviceRevokeRequest = { password };
+      await this.api.delete(`/e2e/devices/me/${encodeURIComponent(deviceId)}`, { data: body });
       const key = shareKey(this.userId, deviceId);
       this.olmSessions.get(key)?.free();
       this.olmSessions.delete(key);

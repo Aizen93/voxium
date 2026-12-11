@@ -24,12 +24,15 @@ const OLD_E2E_WORDING = /server settings|create (?:a |or join a )?server|join se
 const MACHINE_SENSE = new Set([
   'serverErrors.voiceServerUnavailable', // the SFU
   'serverErrors.voiceServerRestarted',
+  'common.requestTimedOut', // the machine that did not answer
   'serverErrors.internalServerError', // the machine answering
   'serverErrors.e2eUnknownDevice', // the machine answering
   'landing.why.ownDataDesc', // "self-host or use our servers"
   'secureVoice.createHint', // "the server only ever relays sound"
   'secureChannel.pinnedDowngrade', // "the server now lists it"
   'webhooks.reveal.invalidUrl', // "the server sent a malformed URL"
+  'e2e.deviceLimitListNote', // "the devices the server lists for your account"
+  'e2e.deviceLimitListEmpty', // "the server lists no devices"
 ]);
 
 function leaves(node: unknown, prefix = ''): Array<[string, string]> {

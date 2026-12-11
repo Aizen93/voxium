@@ -26,7 +26,15 @@ vi.mock('../../middleware/auth', () => ({
 vi.mock('../../middleware/rateLimiter', () => {
   const passthrough = (_req: any, _res: any, next: any) => next();
   return {
-    rateLimitE2EDevice: passthrough,
+    // spied on: the registration and the revoke must not share a budget
+    rateLimitE2EDevice: vi.fn(passthrough),
+    rateLimitE2EDeviceAttempt: vi.fn(passthrough),
+    // spied on: the revoke's own bucket is charged in the handler, after the password
+    chargeDeviceRevoke: vi.fn(async () => true),
+    // spied on: the revoke asks the account password behind the step-up bucket
+    rateLimitPasswordStepUp: vi.fn(passthrough),
+    DEVICE_REGISTRATION_NOT_COUNTED_LOCAL: 'deviceRegistrationNotCounted',
+    STEP_UP_REFUSED_LOCAL: 'stepUpRefused',
     rateLimitE2EKeys: passthrough,
     rateLimitE2EBundle: passthrough,
     rateLimitE2EStatus: passthrough,
@@ -37,6 +45,23 @@ vi.mock('../../middleware/rateLimiter', () => {
     rateLimitE2EApprove: passthrough,
   };
 });
+
+// The proof a device change needs (services/stepUp.ts): this file tests what
+// the routes do with each answer, so the password check and the session read
+// answer what a test sets (proof given, by default). What they read and how
+// the buckets count them is in e2eDeviceBudget.test.ts, on the real module.
+const stepUp = vi.hoisted(() => ({
+  signedInRecently: vi.fn(),
+  requireAccountPassword: vi.fn(),
+  checkStepUpPasswordInHandler: vi.fn(),
+  assertDeviceChangeProofHolds: vi.fn(),
+}));
+vi.mock('../../services/stepUp', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../services/stepUp')>()),
+  ...stepUp,
+}));
+/** What every revoke of this file sends: the account password. */
+const REVOKE_BODY = { password: 'correct horse battery staple' };
 
 vi.mock('../../utils/prisma', () => ({
   prisma: {
@@ -100,7 +125,17 @@ vi.mock('../../utils/prisma', () => ({
 import { prisma } from '../../utils/prisma';
 import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';
-import { rateLimitE2EShareAck, rateLimitE2EShares } from '../../middleware/rateLimiter';
+import {
+  DEVICE_REGISTRATION_NOT_COUNTED_LOCAL,
+  rateLimitE2EDevice,
+  rateLimitE2EDeviceAttempt,
+  chargeDeviceRevoke,
+  rateLimitE2EShareAck,
+  rateLimitE2EShares,
+  rateLimitPasswordStepUp,
+} from '../../middleware/rateLimiter';
+import { DevicePasswordRequiredError, PasswordStepUpError, TooManyRequestsError } from '../../utils/errors';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, TRANSACTION_CONFLICT_RETRIES } from '../../utils/transactionRetry';
 import { lazyStatement } from '../helpers/lazyStatement';
 
@@ -257,6 +292,11 @@ beforeEach(() => {
   vi.mocked(prisma.$queryRaw).mockImplementation(defaultQueryRaw as any);
   vi.mocked(prisma.e2EDeviceRegistry.upsert).mockResolvedValue({ userId: 'user-1', version: 3 } as any);
   vi.mocked(prisma.e2EDeviceRegistry.findUnique).mockResolvedValue({ version: 7 } as any);
+  stepUp.signedInRecently.mockResolvedValue(true);
+  stepUp.requireAccountPassword.mockResolvedValue(undefined);
+  stepUp.checkStepUpPasswordInHandler.mockResolvedValue(undefined);
+  stepUp.assertDeviceChangeProofHolds.mockResolvedValue(undefined);
+  vi.mocked(chargeDeviceRevoke).mockResolvedValue(true);
 });
 
 // ─── PUT /devices ────────────────────────────────────────────────────────────
@@ -773,7 +813,7 @@ describe('E2E routes — PUT /devices', () => {
       expect(registered.status).toBe(201);
       expect(prisma.e2EDeviceRegistry.upsert).not.toHaveBeenCalled();
 
-      const revoked = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+      const revoked = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
       expect(revoked.status).toBe(200);
       expect(prisma.e2EDevice.delete).toHaveBeenCalledWith({ where: { id: 'dev-1' } });
@@ -971,7 +1011,7 @@ describe('E2E routes — a revoke, a master-key publication and a device approva
       arrange: () => {
         storedDevice({ id: 'row-a' });
       },
-      send: () => request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`),
+      send: () => request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY),
       // the locked device read inside the transaction: the check made again on each attempt
       reads: () => vi.mocked(prisma.$queryRaw).mock.calls.filter((c) => rawSql(c) === DEVICE_ROW_LOCK_SQL).length,
       label: `[E2E] The revoke of device ${DEVICE_A} for user-1`,
@@ -1044,7 +1084,7 @@ describe('E2E routes — a revoke, a master-key publication and a device approva
     }) as any);
     vi.mocked(prisma.e2EDevice.delete).mockRejectedValueOnce(deadlock());
 
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
     expect(res.status).toBe(404);
     expect(res.body.error).toBe('E2E device not found');
@@ -1067,7 +1107,7 @@ describe('E2E routes — a device an account deletion removes while a revoke, an
       lazyStatement(ran, rawSql(call) === DEVICE_ROW_LOCK_SQL ? 'lock device' : rawSql(call), [])) as any);
     vi.mocked(prisma.e2EDevice.delete).mockImplementation((() => lazyStatement(ran, 'delete device', {})) as any);
 
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
     expect(res.status).toBe(404);
     expect(res.body.error).toBe('E2E device not found');
@@ -1080,7 +1120,7 @@ describe('E2E routes — a device an account deletion removes while a revoke, an
     vi.mocked(prisma.$queryRaw).mockImplementation(((...call: unknown[]) =>
       lazyStatement(ran, 'lock device', [{ id: 'row-a', curve25519_key: 'c', ed25519_key: 'e' }])) as any);
     vi.mocked(prisma.e2EDeviceRegistry.upsert).mockImplementation((() => lazyStatement(ran, 'bump', { version: 4 })) as any);
-    expect((await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`)).status).toBe(200);
+    expect((await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY)).status).toBe(200);
     expect(ran).toEqual(['lock device', 'delete device', 'bump']);
   });
 
@@ -1265,6 +1305,313 @@ describe('E2E routes — device lists', () => {
   });
 });
 
+// ─── The device budgets: which bucket each route is behind ──────────────────
+// (what the buckets then do is in e2eDeviceBudget.test.ts, on the real limiter)
+
+describe('E2E routes — the device budgets', () => {
+  beforeEach(() => {
+    storedDevice(null);
+  });
+
+  it('a registration is behind the attempts bucket and then the hourly one, never the revoke\'s', async () => {
+    const device = makeTestDevice('user-1', DEVICE_A);
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+
+    const res = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(device));
+
+    expect(res.status).toBe(201);
+    expect(rateLimitE2EDeviceAttempt).toHaveBeenCalledTimes(1);
+    expect(rateLimitE2EDevice).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(rateLimitE2EDeviceAttempt).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(rateLimitE2EDevice).mock.invocationCallOrder[0]);
+    expect(chargeDeviceRevoke).not.toHaveBeenCalled();
+  });
+
+  it('a revoke is behind the step-up bucket; its own bucket is charged after the password check, and no registration bucket', async () => {
+    storedDevice({ id: 'row-a' });
+
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
+
+    expect(res.status).toBe(200);
+    expect(rateLimitPasswordStepUp).toHaveBeenCalledTimes(1);
+    expect(chargeDeviceRevoke).toHaveBeenCalledTimes(1);
+    const order = (fn: unknown) => vi.mocked(fn as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
+    expect(order(rateLimitPasswordStepUp)).toBeLessThan(order(stepUp.requireAccountPassword));
+    expect(order(stepUp.requireAccountPassword)).toBeLessThan(order(chargeDeviceRevoke));
+    expect(rateLimitE2EDevice).not.toHaveBeenCalled();
+    expect(rateLimitE2EDeviceAttempt).not.toHaveBeenCalled();
+  });
+
+  it('a revoke refused for its password never charges the revoke\'s own bucket', async () => {
+    storedDevice({ id: 'row-a' });
+
+    const missing = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    expect(missing.status).toBe(400);
+    stepUp.requireAccountPassword.mockRejectedValueOnce(new PasswordStepUpError());
+    const wrong = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
+    expect(wrong.status).toBe(400);
+
+    expect(chargeDeviceRevoke).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.delete).not.toHaveBeenCalled();
+  });
+
+  it('a spent revoke bucket answers the limiters\' 429 before the device is read, and nothing is deleted', async () => {
+    storedDevice({ id: 'row-a' });
+    vi.mocked(chargeDeviceRevoke).mockRejectedValueOnce(new TooManyRequestsError(120));
+
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
+
+    expect(res.status).toBe(429);
+    expect(res.headers['retry-after']).toBe('120');
+    expect(res.body).toEqual({ success: false, error: 'Too many requests. Please try again later.' });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.delete).not.toHaveBeenCalled();
+  });
+
+  it('the proof is asserted again inside the transaction, only for a write that needs it, with what the request proved', async () => {
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+
+    // a new device, proven by a recent sign-in
+    const fresh = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+    expect(fresh.status).toBe(201);
+    expect(stepUp.assertDeviceChangeProofHolds).toHaveBeenCalledTimes(1);
+    expect(stepUp.assertDeviceChangeProofHolds.mock.calls[0][1]).toEqual({ userId: 'user-1', sid: undefined, admittedVersion: 0, byPassword: false });
+
+    // a new device, proven by the password
+    stepUp.assertDeviceChangeProofHolds.mockClear();
+    const withPassword = await request(createApp()).put('/api/v1/e2e/devices')
+      .send({ ...validRegistration(makeTestDevice('user-1', DEVICE_A)), password: 'the account password' });
+    expect(withPassword.status).toBe(201);
+    expect(stepUp.assertDeviceChangeProofHolds.mock.calls[0][1]).toMatchObject({ byPassword: true, admittedVersion: 0 });
+
+    // a refusal there writes nothing
+    stepUp.assertDeviceChangeProofHolds.mockClear();
+    vi.mocked(prisma.e2EDevice.upsert).mockClear();
+    stepUp.assertDeviceChangeProofHolds.mockRejectedValueOnce(new DevicePasswordRequiredError());
+    const refused = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+    expect(refused.status).toBe(403);
+    expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
+  });
+
+  it('the same device id with the same identity keys is not asked for the proof again', async () => {
+    const device = makeTestDevice('user-1', DEVICE_A);
+    const body = validRegistration(device);
+    storedDevice({ id: 'row-a', curve25519Key: body.curve25519Key, ed25519Key: body.ed25519Key });
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'row-a', updatedAt: new Date('2026-07-11') } as any);
+    stepUp.signedInRecently.mockResolvedValue(false);
+
+    const res = await request(createApp()).put('/api/v1/e2e/devices').send(body);
+
+    expect(res.status).toBe(201);
+    expect(stepUp.assertDeviceChangeProofHolds).not.toHaveBeenCalled();
+  });
+
+  it('a registration never runs the step-up middleware (a password is charged inside the handler, when sent)', async () => {
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+
+    await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+    await request(createApp()).put('/api/v1/e2e/devices')
+      .send({ ...validRegistration(makeTestDevice('user-1', DEVICE_B)), password: 'pw' });
+
+    expect(rateLimitPasswordStepUp).not.toHaveBeenCalled();
+    expect(stepUp.checkStepUpPasswordInHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the response for the hourly bucket only for the refusals that wrote nothing: the device limit, the missing proof, a wrong password', async () => {
+    const outcomes: unknown[] = [];
+    /** Records, as the response finishes, what the hourly bucket would read. */
+    const watch = (label: string) => vi.mocked(rateLimitE2EDevice).mockImplementationOnce(((_req: any, res: any, next: any) => {
+      res.on('finish', () => outcomes.push([label, res.statusCode, res.locals[DEVICE_REGISTRATION_NOT_COUNTED_LOCAL]]));
+      next();
+    }) as any);
+    const send = (body: object) => request(createApp()).put('/api/v1/e2e/devices').send(body);
+
+    watch('at the limit');
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(E2E_LIMITS.MAX_DEVICES);
+    const refused = await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+    // the status and the sentence the clients match, unchanged
+    expect(refused.status).toBe(409);
+    expect(refused.body).toEqual({
+      success: false,
+      error: `Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`,
+    });
+
+    watch('registered');
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    watch('malformed');
+    await send({ deviceId: 'x' });
+
+    watch('account gone');
+    vi.mocked(prisma.$queryRaw).mockImplementation((() => Promise.resolve([])) as any);
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    watch('database failure');
+    vi.mocked(prisma.$queryRaw).mockImplementation(defaultQueryRaw as any);
+    vi.mocked(prisma.e2EDevice.count).mockRejectedValueOnce(new Error('connection lost'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+
+    watch('no proof');
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    stepUp.signedInRecently.mockResolvedValueOnce(false);
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+
+    watch('wrong password');
+    stepUp.checkStepUpPasswordInHandler.mockRejectedValueOnce(new PasswordStepUpError());
+    await send({ ...validRegistration(makeTestDevice('user-1', DEVICE_B)), password: 'not it' });
+
+    watch('password bucket spent');
+    stepUp.checkStepUpPasswordInHandler.mockRejectedValueOnce(new TooManyRequestsError(900));
+    const spent = await send({ ...validRegistration(makeTestDevice('user-1', DEVICE_B)), password: 'pw' });
+    expect(spent.headers['retry-after']).toBe('900');
+
+    watch('session read failed');
+    stepUp.signedInRecently.mockRejectedValueOnce(new Error('connection lost'));
+    await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+    error.mockRestore();
+
+    expect(outcomes).toEqual([
+      ['at the limit', 409, true],
+      ['registered', 201, undefined],
+      ['malformed', 400, undefined],
+      ['account gone', 404, undefined],
+      ['database failure', 500, undefined],
+      ['no proof', 403, true],
+      ['wrong password', 400, true],
+      ['password bucket spent', 429, true],
+      ['session read failed', 500, undefined],
+    ]);
+  });
+});
+
+// ─── The proof a registration that changes the device list needs ────────────
+
+describe('E2E routes — PUT /devices needs the password or a recent sign-in to add a device or change its keys', () => {
+  beforeEach(() => {
+    storedDevice(null);
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+    vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-07-11') } as any);
+  });
+  const send = (body: object) => request(createApp()).put('/api/v1/e2e/devices').send(body);
+
+  it('a NEW device from a session that proves nothing is 403 with the sentence the clients match, and writes nothing', async () => {
+    stepUp.signedInRecently.mockResolvedValue(false);
+
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ success: false, error: DEVICE_PASSWORD_REQUIRED_MESSAGE });
+    expect(DEVICE_PASSWORD_REQUIRED_MESSAGE).toBe('Your password is required to set up encryption on this device');
+    expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
+    expect(prisma.e2EOneTimeKey.createMany).not.toHaveBeenCalled();
+    expect(prisma.e2EDeviceRegistry.upsert).not.toHaveBeenCalled();
+    // the session was read before the transaction opened, never under its locks
+    expect(stepUp.signedInRecently).toHaveBeenCalledWith('user-1', undefined);
+    expect(vi.mocked(stepUp.signedInRecently).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(prisma.$transaction).mock.invocationCallOrder[0]);
+  });
+
+  it('NEW identity keys for a known device id from a session that proves nothing are 403, purge nothing and wait for nothing', async () => {
+    stepUp.signedInRecently.mockResolvedValue(false);
+    storedDevice({ id: 'dev-1', curve25519Key: 'an-older-curve-key', ed25519Key: 'an-older-ed-key' });
+
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe(DEVICE_PASSWORD_REQUIRED_MESSAGE);
+    // the rows a re-keying purges are not waited for: it is refused anyway
+    expect(vi.mocked(prisma.$queryRaw).mock.calls.map(rawSql)).toEqual([ACCOUNT_LOCK_SQL, DEVICE_ROW_LOCK_SQL]);
+    expect(prisma.e2EKeyShare.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.e2EMasterTransfer.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
+    expect(prisma.e2EDeviceRegistry.upsert).not.toHaveBeenCalled();
+  });
+
+  it('the SAME device id with the SAME identity keys needs no proof (a retry, a second start, a key refresh)', async () => {
+    stepUp.signedInRecently.mockResolvedValue(false);
+    const device = makeTestDevice('user-1', DEVICE_A);
+    storedDevice({ id: 'dev-1', curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key });
+
+    const res = await send(validRegistration(device));
+
+    expect(res.status).toBe(201);
+    expect(prisma.e2EDevice.upsert).toHaveBeenCalledTimes(1);
+    expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+  });
+
+  it('at the device limit the limit\'s 409 comes first, whatever the proof', async () => {
+    stepUp.signedInRecently.mockResolvedValue(false);
+    vi.mocked(prisma.e2EDevice.count).mockResolvedValue(E2E_LIMITS.MAX_DEVICES);
+
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_B)));
+
+    expect(res.status).toBe(409);
+    expect(res.body.error).toBe(`Device limit reached (${E2E_LIMITS.MAX_DEVICES}) — revoke a device first`);
+  });
+
+  it('a recent sign-in is proof: a new device registers without a password', async () => {
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    expect(res.status).toBe(201);
+    expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+  });
+
+  it('a password is proof once checked, and then the session is not read', async () => {
+    stepUp.signedInRecently.mockResolvedValue(false);
+
+    const res = await send({ ...validRegistration(makeTestDevice('user-1', DEVICE_A)), password: 'correct' });
+
+    expect(res.status).toBe(201);
+    expect(stepUp.checkStepUpPasswordInHandler).toHaveBeenCalledWith(expect.anything(), 'correct');
+    expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+    expect(vi.mocked(stepUp.checkStepUpPasswordInHandler).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(prisma.$transaction).mock.invocationCallOrder[0]);
+  });
+
+  it('a wrong password is its 400 before any transaction, even for a device that needs no proof', async () => {
+    const device = makeTestDevice('user-1', DEVICE_A);
+    storedDevice({ id: 'dev-1', curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key });
+    stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new PasswordStepUpError());
+
+    const res = await send({ ...validRegistration(device), password: 'not it' });
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({ success: false, error: 'Password is incorrect' });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a password that is not a non-empty string is 400 "Password is required"; null reads as no password', async () => {
+    for (const password of ['', 42, ['pw'], { pw: 1 }, true]) {
+      const res = await send({ ...validRegistration(makeTestDevice('user-1', DEVICE_A)), password });
+      expect(res.status, JSON.stringify(password)).toBe(400);
+      expect(res.body.error).toBe('Password is required');
+    }
+    expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+
+    const res = await send({ ...validRegistration(makeTestDevice('user-1', DEVICE_A)), password: null });
+    expect(res.status).toBe(201);
+    expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+  });
+
+  it('a session read that fails is a 500, never taken as proof nor as its absence', async () => {
+    stepUp.signedInRecently.mockRejectedValue(new Error('connection lost'));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+    error.mockRestore();
+
+    expect(res.status).toBe(500);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+});
+
 // ─── DELETE /devices/me/:deviceId ───────────────────────────────────────────
 
 describe('E2E routes — device revocation', () => {
@@ -1272,7 +1619,7 @@ describe('E2E routes — device revocation', () => {
     storedDevice({ id: 'row-a' });
     vi.mocked(prisma.e2EDeviceRegistry.upsert).mockResolvedValue({ version: 9 } as any);
 
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
     expect(res.status).toBe(200);
     expect(res.body.data).toEqual({ revoked: true, deviceId: DEVICE_A, listVersion: 9 });
@@ -1293,17 +1640,78 @@ describe('E2E routes — device revocation', () => {
 
   it('404s for a device the caller does not own, touching nothing', async () => {
     storedDevice(null);
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_B}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_B}`).send(REVOKE_BODY);
     expect(res.status).toBe(404);
     expect(prisma.e2EDevice.delete).not.toHaveBeenCalled();
     expect(prisma.e2EKeyShare.deleteMany).not.toHaveBeenCalled();
     expect(prisma.e2EDeviceRegistry.upsert).not.toHaveBeenCalled();
   });
 
-  it('rejects a malformed deviceId', async () => {
-    const res = await request(createApp()).delete('/api/v1/e2e/devices/me/nope');
+  it('rejects a malformed deviceId (after the password)', async () => {
+    const res = await request(createApp()).delete('/api/v1/e2e/devices/me/nope').send(REVOKE_BODY);
     expect(res.status).toBe(400);
+    expect(stepUp.requireAccountPassword).toHaveBeenCalledWith('user-1', REVOKE_BODY.password);
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a body without a password, or with one that is not a non-empty string, is 400 "Password is required", before anything else', async () => {
+    storedDevice({ id: 'row-a' });
+    for (const body of [undefined, {}, { password: '' }, { password: 7 }, { password: null }, { password: ['pw'] }]) {
+      const req = request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+      const res = await (body === undefined ? req : req.send(body));
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.body).toEqual({ success: false, error: 'Password is required' });
+    }
+    // the same for a malformed id: nothing about the device is judged first
+    const malformed = await request(createApp()).delete('/api/v1/e2e/devices/me/nope');
+    expect(malformed.body.error).toBe('Password is required');
+    expect(stepUp.requireAccountPassword).not.toHaveBeenCalled();
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a wrong password is 400 "Password is incorrect" for a device that exists, one that does not and a malformed id alike, reading nothing of the device', async () => {
+    stepUp.requireAccountPassword.mockRejectedValue(new PasswordStepUpError());
+    const answers: unknown[] = [];
+    for (const [id, row] of [[DEVICE_A, { id: 'row-a' }], [DEVICE_B, null], ['nope', null]] as const) {
+      storedDevice(row);
+      const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${id}`).send({ password: 'not it' });
+      answers.push([res.status, res.body]);
+    }
+    expect(answers).toEqual(Array(3).fill([400, { success: false, error: 'Password is incorrect' }]));
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.delete).not.toHaveBeenCalled();
+  });
+
+  it('marks a wrong password for the step-up bucket, and nothing else', async () => {
+    const marks: unknown[] = [];
+    const watch = () => vi.mocked(rateLimitPasswordStepUp).mockImplementationOnce(((_req: any, res: any, next: any) => {
+      res.on('finish', () => marks.push([res.statusCode, res.locals.stepUpRefused]));
+      next();
+    }) as any);
+    const revoke = (body: object) => request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(body);
+
+    storedDevice({ id: 'row-a' });
+    watch();
+    await revoke(REVOKE_BODY);
+    watch();
+    await revoke({});
+    watch();
+    stepUp.requireAccountPassword.mockRejectedValueOnce(new PasswordStepUpError());
+    await revoke({ password: 'not it' });
+    watch();
+    storedDevice(null);
+    await revoke(REVOKE_BODY);
+
+    expect(marks).toEqual([[200, undefined], [400, undefined], [400, true], [404, undefined]]);
+  });
+
+  it('checks the password before the device row is locked', async () => {
+    storedDevice({ id: 'row-a' });
+    await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
+    expect(vi.mocked(stepUp.requireAccountPassword).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(prisma.$transaction).mock.invocationCallOrder[0]);
   });
 });
 
@@ -3454,7 +3862,7 @@ describe('E2E routes — key backup is outside the device lifecycle', () => {
     const store = seedBackups([backupRow('user-1', BACKUP_BLOB)]);
     storedDevice({ id: 'row-a' });
 
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
     expect(res.status).toBe(200);
     expect(prisma.e2EKeyBackup.deleteMany).not.toHaveBeenCalled();
@@ -4536,7 +4944,7 @@ describe('E2E routes — message-key backup is outside the device lifecycle', ()
     const store = seedMessageKeys([mkRow(1, 'user-1')]);
     storedDevice({ id: 'row-a' });
 
-    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`);
+    const res = await request(createApp()).delete(`/api/v1/e2e/devices/me/${DEVICE_A}`).send(REVOKE_BODY);
 
     expect(res.status).toBe(200);
     expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();

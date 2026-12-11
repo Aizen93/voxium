@@ -89,6 +89,7 @@ import { useAuthStore } from '../../stores/authStore';
 import { connectSocket, disconnectSocket } from '../../services/socket';
 import { handleSessionLost, setSessionLostNavigation } from '../../services/session';
 import { ACCOUNT_DELETION_WAIT_MS, accountDeletionInFlight } from '../../services/accountDeletion';
+import { API_LONG_WORK_TIMEOUT_MS } from '../../services/apiTimeouts';
 import { E2EVault, vaultDbName } from '../../services/e2e/vault';
 import { pinSecure, securePinStorageKey } from '../../utils/securePins';
 
@@ -197,6 +198,9 @@ describe('a force:logout during an account deletion of this client', () => {
 
     const deletion = useAuthStore.getState().deleteAccount('password123');
     expect(accountDeletionInFlight()).toBe(true);
+    // the request waits for its answer under the deletion's own bound (the
+    // clean-up below runs only on that answer), not under a write's default
+    expect(api.delete).toHaveBeenCalledWith('/auth/account', { data: { password: 'password123' }, timeout: 600_000 });
     // the server's first one, before its transaction
     forceLogout({ reason: 'Your account has been deleted' });
     await settle();
@@ -287,6 +291,39 @@ describe('a force:logout during an account deletion of this client', () => {
     expect(storage.clearTrustedDeviceToken).not.toHaveBeenCalled();
   });
 
+  it('the wait is as long as the deletion request itself can run, and the clean-up after it', () => {
+    // the request's own bound ends a deletion that never answers; the page
+    // change is what would cut the clean-up off, so it must not come sooner
+    expect(ACCOUNT_DELETION_WAIT_MS).toBeGreaterThan(API_LONG_WORK_TIMEOUT_MS);
+  });
+
+  it('a deletion answered minutes after the first force:logout still runs its clean-up before the page changes', async () => {
+    const answer = deferred<{ data: object }>();
+    api.delete.mockReturnValueOnce(answer.promise);
+    vi.useFakeTimers();
+    const deletion = useAuthStore.getState().deleteAccount('password123');
+    try {
+      // the server's first one, before it reads the account's files and deletes
+      forceLogout({ reason: 'Your account has been deleted' });
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(0);
+      // three and a half minutes on: the page has not moved
+      await vi.advanceTimersByTimeAsync(210_000);
+      expect(window.location.href).toBe('');
+      expect(keys.remove).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    answer.resolve({ data: {} });
+    await deletion;
+    await settle();
+    expect(keys.remove).toHaveBeenCalledWith('alice');
+    expect(window.location.href).toBe('/login?reason=deleted');
+    expect(events.indexOf('vault key removed')).toBeGreaterThan(-1);
+    expect(warn).not.toHaveBeenCalled();
+    expect(accountDeletionInFlight()).toBe(false);
+  });
+
   it(`gives up waiting after ${ACCOUNT_DELETION_WAIT_MS / 1000} s, with one warning`, async () => {
     const answer = deferred<{ data: object }>();
     api.delete.mockReturnValueOnce(answer.promise);
@@ -303,7 +340,7 @@ describe('a force:logout during an account deletion of this client', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(window.location.href).toBe('/login?reason=deleted');
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith('[Account] The account deletion did not finish its local clean-up in time — leaving the page');
+      expect(warn).toHaveBeenCalledWith('[Account] The account deletion had not finished its local clean-up when the wait for it ran out');
     } finally {
       vi.useRealTimers();
       // the request, answered at last, ends the deletion it belongs to
@@ -349,6 +386,36 @@ describe('a session started while an account deletion of this client is in fligh
     expect(events.slice(stored)).not.toContain('trusted-device token cleared');
     expect(useAuthStore.getState().user).toEqual(bob);
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
+  });
+
+  it('a sign-in made during a slow deletion posts nothing for as long as the page waits, and posts once the deletion has ended', async () => {
+    // one wait for both: a session started while the deletion still runs
+    // would be signed out in memory by the deletion's clean-up when its
+    // answer arrives
+    const answer = deferred<{ data: object }>();
+    api.delete.mockReturnValueOnce(answer.promise);
+    api.post.mockResolvedValueOnce(bobSignedIn);
+    vi.useFakeTimers();
+    const deletion = useAuthStore.getState().deleteAccount('password123');
+    const signIn = useAuthStore.getState().login('bob@example.org', 'password456');
+    try {
+      // three and a half minutes on, the deletion still out
+      await vi.advanceTimersByTimeAsync(210_000);
+      expect(api.post).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+    answer.resolve({ data: {} });
+    await deletion;
+    await signIn;
+    await settle();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(api.post).toHaveBeenCalledWith('/auth/login', expect.objectContaining({ email: 'bob@example.org' }));
+    // the deleted account's clean-up ran before the new session was stored, and took nothing of it
+    const stored = events.indexOf('tokens set (access-bob)');
+    expect(stored).toBeGreaterThan(events.indexOf('vault key removed'));
+    expect(events.slice(stored)).not.toContain('tokens cleared');
+    expect(useAuthStore.getState().user).toEqual(bob);
   });
 
   it('the two-factor step, both sign-up steps, a password change and a session restore wait too', async () => {
@@ -434,5 +501,13 @@ describe('a lost session during an account deletion of this client', () => {
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(events.at(-1)).toBe('navigated to /login');
     expect(events.indexOf('vault key removed')).toBeLessThan(events.indexOf('navigated to /login'));
+  });
+});
+
+describe('asking for the verification mail again', () => {
+  it("waits under the long bound: the route answers once the mail is handed over, and a second request would replace the first mail's link", async () => {
+    api.post.mockResolvedValueOnce({ data: { success: true } });
+    await useAuthStore.getState().resendVerification();
+    expect(api.post).toHaveBeenCalledWith('/auth/resend-verification', undefined, { timeout: 600_000 });
   });
 });

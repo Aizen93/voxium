@@ -571,7 +571,7 @@ describe('IntegrationsTab — rotate, enable/disable, delete', () => {
     expect(dialog.textContent).toContain('webhooks.delete.body{"name":"CI"}');
     expect((q('[data-testid="webhook-delete-purge"]') as HTMLInputElement).checked).toBe(false);
     await click(q('[data-testid="webhook-delete-dialog-confirm"]'));
-    expect(mockDelete).toHaveBeenCalledWith('/servers/srv-1/webhooks/wh-1', undefined);
+    expect(mockDelete).toHaveBeenCalledWith('/servers/srv-1/webhooks/wh-1', { timeout: 600_000 });
     expect(toastSuccess).toHaveBeenCalledWith('webhooks.delete.deleted{"name":"CI"}');
     expect(q('[data-testid="webhook-delete-dialog"]')).toBeNull();
     expect(listCalls()).toBe(2);
@@ -583,7 +583,7 @@ describe('IntegrationsTab — rotate, enable/disable, delete', () => {
     await click(inRow('wh-1', 'webhook-delete'));
     await click(q('[data-testid="webhook-delete-purge"]'));
     await click(q('[data-testid="webhook-delete-dialog-confirm"]'));
-    expect(mockDelete).toHaveBeenCalledWith('/servers/srv-1/webhooks/wh-1', { params: { purge: '1' } });
+    expect(mockDelete).toHaveBeenCalledWith('/servers/srv-1/webhooks/wh-1', { params: { purge: '1' }, timeout: 600_000 });
     expect(toastSuccess).toHaveBeenCalledWith('webhooks.delete.deletedMessages{"count":4,"name":"CI"}');
   });
 

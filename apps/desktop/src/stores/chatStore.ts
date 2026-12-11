@@ -70,9 +70,10 @@ export function isSameView(a: ChatViewScope | null, b: ChatViewScope | null): bo
  * back, an older version stays older), so the bound only caps memory: an
  * entry serves a gate call or a page request that began before its event and
  * ends after it, and every change of view drops them all (startView). A
- * call that outlives it (a long key-share claim, a request on a stalled
- * network: the API sets no timeout) can show the row as it was then, until
- * the next fetch.
+ * call that outlives it (a long key-share claim) can show the row as it was
+ * then, until the next fetch. A page request does not: a read ends within
+ * the API client's bound for one (services/apiTimeouts.ts), and with a token
+ * renewal before it and one more send after a 401 it still ends sooner.
  */
 export const RECENT_CHANGE_MAX_AGE_MS = 5 * 60_000;
 /** Such entries at most (deletes and versions together); the oldest goes first beyond. */

@@ -39,7 +39,16 @@ vi.mock('../../utils/prisma', () => ({
   },
 }));
 
+// A channel's message is reported only by someone who can view the channel:
+// the route asks the permission calculator, which is what these tests answer
+// for (its own rules have their own suite).
+vi.mock('../../utils/permissionCalculator', () => ({
+  hasChannelPermission: vi.fn(),
+}));
+
+import { Permissions } from '@voxium/shared';
 import { prisma } from '../../utils/prisma';
+import { hasChannelPermission } from '../../utils/permissionCalculator';
 import { reportsRouter } from '../../routes/reports';
 import { errorHandler } from '../../middleware/errorHandler';
 
@@ -80,17 +89,19 @@ describe('Report Routes — input validation', () => {
     expect(res.body.error).toMatch(/reportedUserId/i);
   });
 
-  it('returns 400 when messageId is not a string for message reports', async () => {
-    vi.mocked(prisma.user.findUnique).mockResolvedValueOnce({ id: 'user-2' } as any);
-    vi.mocked(prisma.report.findFirst).mockResolvedValueOnce(null);
+  it('returns 400 when messageId is not a string for message reports, before any statement is given the value', async () => {
+    // a number, a filter-shaped object, an array, an empty string, none at all
+    for (const messageId of [99999, { not: 'x' }, ['msg-1'], '', undefined, null]) {
+      const res = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-2', messageId, reason: 'Offensive message content here' });
 
-    const app = createApp();
-    const res = await request(app)
-      .post('/api/v1/reports')
-      .send({ type: 'message', reportedUserId: 'user-2', messageId: 99999, reason: 'Offensive message content here' });
-
-    expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/messageId/i);
+      expect(res.status, JSON.stringify(messageId)).toBe(400);
+      expect(res.body.error).toBe('messageId is required for message reports');
+    }
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    expect(prisma.report.findFirst).not.toHaveBeenCalled();
+    expect(prisma.message.findUnique).not.toHaveBeenCalled();
   });
 
   it('returns 400 with invalid report type', async () => {
@@ -158,17 +169,91 @@ describe('Report Routes — E2E message reports', () => {
       expect(res.status).toBe(201);
     });
 
-    it('a reporter who is not a participant (a NULL side admits nobody) keeps the 403 it always got', async () => {
+    it('a reporter who is not a participant (a NULL side admits nobody) is answered like a missing message', async () => {
+      mockHappyPath(baseDMMessage);
+      vi.mocked(prisma.message.findUnique).mockResolvedValueOnce(null as any);
+      const missing = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: 'Harassment in this DM' });
+      expect(missing.status).toBe(404);
+
       for (const sides of [{ user1Id: 'user-3', user2Id: 'user-2' }, { user1Id: null as any, user2Id: 'user-2' }]) {
         mockHappyPath(baseDMMessage);
         vi.mocked(prisma.conversation.findUnique).mockResolvedValue(conversationView([], sides) as any);
         const res = await request(createApp())
           .post('/api/v1/reports')
           .send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: 'Harassment in this DM' });
-        expect(res.status).toBe(403);
-        expect(res.body.error).toBe('You do not have access to this message');
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual(missing.body);
+        expect(res.body.error).toBe('Message not found');
       }
       expect(prisma.report.create).not.toHaveBeenCalled();
+    });
+
+    it('a conversation that no longer exists answers the same, and so does a wrong author named by someone outside it', async () => {
+      mockHappyPath(baseDMMessage);
+      vi.mocked(prisma.conversation.findUnique).mockResolvedValue(null as any);
+      const gone = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: 'Harassment in this DM' });
+      expect(gone.status).toBe(404);
+      expect(gone.body.error).toBe('Message not found');
+
+      // the author is 'user-2': someone outside the conversation who names
+      // another account learns nothing about who wrote the message
+      mockHappyPath(baseDMMessage);
+      vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user-9', username: 'zed' } as any);
+      vi.mocked(prisma.conversation.findUnique).mockResolvedValue(conversationView([], { user1Id: 'user-3', user2Id: 'user-2' }) as any);
+      const outsider = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-9', messageId: 'msg-1', reason: 'Harassment in this DM' });
+      expect(outsider.status).toBe(404);
+      expect(outsider.body).toEqual(gone.body);
+      expect(prisma.report.create).not.toHaveBeenCalled();
+    });
+
+    it('a participant who names the wrong author of a message at or below their floor gets the missing message, not the author answer', async () => {
+      mockHappyPath({ ...baseDMMessage, createdAt: floor });
+      vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user-9', username: 'zed' } as any);
+      vi.mocked(prisma.conversation.findUnique).mockResolvedValue(conversationView([{ userId: 'user-1', hiddenAt: null, clearedAt: floor }]) as any);
+
+      const res = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-9', messageId: 'msg-1', reason: 'Harassment in this DM' });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+    });
+
+    it('a pending report of theirs on a message they cleared is not answered: the missing message, and the look never runs', async () => {
+      mockHappyPath({ ...baseDMMessage, createdAt: floor });
+      vi.mocked(prisma.report.findFirst).mockResolvedValue({ id: 'rep-1' } as any);
+      vi.mocked(prisma.conversation.findUnique).mockResolvedValue(conversationView([{ userId: 'user-1', hiddenAt: null, clearedAt: floor }]) as any);
+
+      const res = await request(createApp())
+        .post('/api/v1/reports')
+        .send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: 'Harassment in this DM' });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+      expect(prisma.report.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('a conversation read that fails is the 500 it is, never the answer of a missing message', async () => {
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      mockHappyPath(baseDMMessage);
+      vi.mocked(prisma.conversation.findUnique).mockRejectedValue(new Error('connection lost'));
+      try {
+        const res = await request(createApp())
+          .post('/api/v1/reports')
+          .send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: 'Harassment in this DM' });
+
+        expect(res.status).toBe(500);
+        expect(res.body.error).not.toBe('Message not found');
+        expect(prisma.report.create).not.toHaveBeenCalled();
+      } finally {
+        errSpy.mockRestore();
+      }
     });
   });
 
@@ -286,15 +371,17 @@ describe('Report Routes — E2E message reports', () => {
 
     expect(res.status).toBe(404);
     expect(prisma.report.create).not.toHaveBeenCalled();
-    // Refused BEFORE any membership lookup: the answer — and its cost — is the
-    // same for a member, a non-member, and a message that does not exist
+    // Refused BEFORE any membership or permission lookup: the answer — and its
+    // cost — is the same for a member, a non-member, and a message that does
+    // not exist
     expect(prisma.channelMember.findUnique).not.toHaveBeenCalled();
     expect(prisma.serverMember.findUnique).not.toHaveBeenCalled();
+    expect(hasChannelPermission).not.toHaveBeenCalled();
   });
 
   it('a server member who is NOT a channel member gets 404 — not an oracle', async () => {
     mockHappyPath(baseSecureMessage);
-    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
     vi.mocked(prisma.channelMember.findUnique).mockResolvedValue(null);
 
     const app = createApp();
@@ -309,6 +396,154 @@ describe('Report Routes — E2E message reports', () => {
 
     expect(res.status).toBe(404);
     expect(prisma.report.create).not.toHaveBeenCalled();
+  });
+});
+
+// ─── A channel's message is reported only by someone who can view it ───────
+// The rule: a message its reporter cannot see answers exactly like a message
+// that does not exist, and nothing else about it is answered first (who wrote
+// it). In a channel that is VIEW_CHANNEL there, which a member of the space
+// can lack and nobody outside the space holds.
+
+describe('Report Routes — only a message its reporter can see', () => {
+  const REASON = 'Harassing other members in the channel';
+  const MESSAGE = {
+    id: 'msg-1', content: 'hi', encrypted: false, channelId: 'ch-1', conversationId: null, authorId: 'user-2',
+    createdAt: new Date('2026-11-11T10:00:00.000Z'), channel: { serverId: 'srv-1', secure: false },
+  };
+  const send = (reportedUserId = 'user-2') => request(createApp())
+    .post('/api/v1/reports')
+    .send({ type: 'message', reportedUserId, messageId: 'msg-1', reason: REASON });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(prisma.report.count).mockResolvedValue(1 as any);
+    vi.mocked(prisma.report.findFirst).mockResolvedValue(null as any);
+    vi.mocked(prisma.report.create).mockResolvedValue({ id: 'report-1' } as any);
+    vi.mocked(prisma.user.findUnique).mockImplementation((async ({ where }: any) => ({ id: where.id, username: `name-of-${where.id}` })) as any);
+    vi.mocked(prisma.message.findUnique).mockResolvedValue(MESSAGE as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+  });
+
+  it('asks for VIEW_CHANNEL in the message\'s own channel and space, for the reporter', async () => {
+    const res = await send();
+
+    expect(res.status).toBe(201);
+    expect(hasChannelPermission).toHaveBeenCalledTimes(1);
+    expect(hasChannelPermission).toHaveBeenCalledWith('user-1', 'ch-1', 'srv-1', Permissions.VIEW_CHANNEL);
+    expect(prisma.report.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ messageId: 'msg-1', channelId: 'ch-1', serverId: 'srv-1', messageContent: 'hi', contentSource: 'server' }),
+    });
+  });
+
+  it('a reporter who cannot view the channel gets the answer of a missing message, word for word, and no report is filed', async () => {
+    vi.mocked(prisma.message.findUnique).mockResolvedValueOnce(null as any);
+    const missing = await send();
+    expect(missing.status).toBe(404);
+    expect(hasChannelPermission).not.toHaveBeenCalled();
+
+    vi.mocked(hasChannelPermission).mockResolvedValue(false);
+    const unseen = await send();
+
+    expect(unseen.status).toBe(404);
+    expect(unseen.body).toEqual(missing.body);
+    expect(unseen.body.error).toBe('Message not found');
+    expect(prisma.report.create).not.toHaveBeenCalled();
+    expect(prisma.report.count).not.toHaveBeenCalled();
+    expect(mockEmit).not.toHaveBeenCalled();
+  });
+
+  it('who wrote a message is answered only to someone who can see it', async () => {
+    // the author is 'user-2'; the report names 'user-9'
+    vi.mocked(hasChannelPermission).mockResolvedValue(false);
+    const unseen = await send('user-9');
+    expect(unseen.status).toBe(404);
+    expect(unseen.body.error).toBe('Message not found');
+
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    const seen = await send('user-9');
+    expect(seen.status).toBe(400);
+    expect(seen.body.error).toBe('Reported user does not match message author');
+
+    expect(prisma.report.create).not.toHaveBeenCalled();
+  });
+
+  it('whether a report of theirs is pending is answered only to someone who can see the message', async () => {
+    const DUPLICATE = 'You already have a pending report against this target';
+    vi.mocked(prisma.report.findFirst).mockResolvedValue({ id: 'rep-1' } as any);
+
+    // a reporter who has since lost the view: the missing message, and the look never runs
+    vi.mocked(hasChannelPermission).mockResolvedValue(false);
+    const unseen = await send();
+    expect(unseen.status).toBe(404);
+    expect(unseen.body.error).toBe('Message not found');
+    expect(prisma.report.findFirst).not.toHaveBeenCalled();
+
+    // one who sees it: the look, by reporter, account, message and pending
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
+    const seen = await send();
+    expect(seen.status).toBe(400);
+    expect(seen.body.error).toBe(DUPLICATE);
+    expect(prisma.report.findFirst).toHaveBeenCalledTimes(1);
+    expect(prisma.report.findFirst).toHaveBeenCalledWith({
+      where: { reporterId: 'user-1', reportedUserId: 'user-2', messageId: 'msg-1', status: 'pending' },
+      select: { id: true },
+    });
+
+    expect(prisma.report.create).not.toHaveBeenCalled();
+  });
+
+  it('the pending look comes after the author comparison: a wrong author is answered first', async () => {
+    vi.mocked(prisma.report.findFirst).mockResolvedValue({ id: 'rep-1' } as any);
+
+    const res = await send('user-9');
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Reported user does not match message author');
+    expect(prisma.report.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('a user report still looks for its own pending report first, by reporter and account', async () => {
+    vi.mocked(prisma.report.findFirst).mockResolvedValue({ id: 'rep-1' } as any);
+
+    const res = await request(createApp()).post('/api/v1/reports').send({ type: 'user', reportedUserId: 'user-2', reason: REASON });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('You already have a pending report against this target');
+    expect(prisma.report.findFirst).toHaveBeenCalledWith({
+      where: { reporterId: 'user-1', reportedUserId: 'user-2', status: 'pending', type: 'user' },
+      select: { id: true },
+    });
+    expect(prisma.message.findUnique).not.toHaveBeenCalled();
+    expect(prisma.report.create).not.toHaveBeenCalled();
+  });
+
+  it('a row that belongs to no channel and no conversation is nobody\'s to report', async () => {
+    for (const row of [
+      { ...MESSAGE, channelId: null, channel: null },
+      { ...MESSAGE, channelId: 'ch-1', channel: null },
+    ]) {
+      vi.mocked(prisma.message.findUnique).mockResolvedValue(row as any);
+      const res = await send();
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Message not found');
+    }
+    expect(hasChannelPermission).not.toHaveBeenCalled();
+    expect(prisma.report.create).not.toHaveBeenCalled();
+  });
+
+  it('a permission read that fails is the 500 it is, never the answer of a missing message', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(hasChannelPermission).mockRejectedValue(new Error('connection lost'));
+    try {
+      const res = await send();
+
+      expect(res.status).toBe(500);
+      expect(res.body.error).not.toBe('Message not found');
+      expect(prisma.report.create).not.toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
@@ -336,7 +571,7 @@ describe('Report Routes — webhook-posted messages', () => {
       webhookName: 'CI',
       channel: { serverId: 'srv-1', secure: false },
     } as any);
-    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
 
     const res = await request(createApp())
       .post('/api/v1/reports')
@@ -527,7 +762,7 @@ describe('Report Routes — the duplicate the look cannot see', () => {
       id: 'msg-1', content: 'hi', encrypted: false, channelId: 'ch-1', conversationId: null, authorId: 'user-2',
       channel: { serverId: 'srv-1', secure: false },
     } as any);
-    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
     const send = () => request(createApp()).post('/api/v1/reports').send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: REASON });
 
     const [a, b] = await Promise.all([send(), send()]);
@@ -628,7 +863,7 @@ describe('Report Routes — a message deleted between the look and the insert', 
     vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user-2', username: 'bob' } as any);
     vi.mocked(prisma.report.findFirst).mockResolvedValue(null as any);
     vi.mocked(prisma.message.findUnique).mockResolvedValue(MESSAGE as any);
-    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
   });
 
   it('the report\'s key to the message refused: the answer of a missing message, word for word, and nothing announced', async () => {
@@ -711,7 +946,7 @@ describe('Report Routes — the reported username is written at filing', () => {
       id: 'msg-1', content: 'hi', encrypted: false, channelId: 'ch-1', conversationId: null, authorId: 'user-2',
       createdAt: new Date('2026-11-11T10:00:00.000Z'), channel: { serverId: 'srv-1', secure: false },
     } as any);
-    vi.mocked(prisma.serverMember.findUnique).mockResolvedValue({ userId: 'user-1' } as any);
+    vi.mocked(hasChannelPermission).mockResolvedValue(true);
 
     const res = await request(createApp()).post('/api/v1/reports').send({ type: 'message', reportedUserId: 'user-2', messageId: 'msg-1', reason: REASON });
 

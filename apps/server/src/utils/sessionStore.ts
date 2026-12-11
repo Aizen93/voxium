@@ -1,7 +1,8 @@
 import type { PrismaClient } from '../generated/prisma/client';
 
-// The statements of the sign-in sessions (services/sessionService.ts, the one
-// caller), kept apart from the service so the proof against a real
+// The statements of the sign-in sessions (services/sessionService.ts, and
+// services/stepUp.ts for the one read of isRecentCredentialSession, which
+// changes nothing), kept apart from the service so the proof against a real
 // PostgreSQL runs exactly these. Every timestamp is written and compared on
 // the database's clock, in UTC like the tables' other timestamp columns
 // (`now() AT TIME ZONE 'UTC'`, then truncated to the column's milliseconds),
@@ -289,6 +290,46 @@ export async function deleteOtherSessions(
     USING (SELECT (now() AT TIME ZONE 'UTC')::timestamp(3) AS now) t
     WHERE s.user_id = ${userId} AND s.id <> ${keepId}
     RETURNING s.id, (s.token_version = ${liveVersion}::integer AND s.expires_at > t.now) AS live`;
+}
+
+/**
+ * Whether session `sid` of `userId` was opened by a sign-in with the
+ * account's credentials at most `windowSeconds` ago, on the database's clock
+ * (the device registration's proof, services/stepUp.ts). Each condition:
+ *  - the row is the caller's (`id` AND `user_id`);
+ *  - it holds the account's current token version (a password change, a
+ *    reset or a ban since then ended it);
+ *  - it has not expired;
+ *  - its `created_at`, written by insertSession on this same clock, is not
+ *    ahead of now and no more than the window behind it (a time ahead of the
+ *    clock is never recent);
+ *  - no redemption record names it: a session an old refresh token was
+ *    upgraded into (sessionService's refreshLegacy) was opened without a
+ *    password. The record outlives the window: it is deleted only
+ *    SWEEP_MARGIN_SECONDS past the old token's own expiry, which is never
+ *    before the upgrade, and that margin is longer than any window passed
+ *    here (sessionStore.test.ts holds the two numbers).
+ * Every other writer of a session row (insertSession) runs only after the
+ * account's credentials were checked.
+ */
+export async function isRecentCredentialSession(
+  db: SessionDb,
+  sid: string,
+  userId: string,
+  windowSeconds: number,
+): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT s.id
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    CROSS JOIN (SELECT (now() AT TIME ZONE 'UTC')::timestamp(3) AS now) t
+    WHERE s.id = ${sid} AND s.user_id = ${userId}
+      AND s.token_version = u.token_version
+      AND s.expires_at > t.now
+      AND s.created_at <= t.now
+      AND s.created_at >= t.now - make_interval(secs => ${windowSeconds}::float8)
+      AND NOT EXISTS (SELECT 1 FROM legacy_refresh_redemptions r WHERE r.session_id = s.id)`;
+  return rows.length === 1;
 }
 
 // ─── Refresh tokens issued before sessions ───────────────────────────────────

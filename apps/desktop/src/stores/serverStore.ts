@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import axios from 'axios';
 import { api } from '../services/api';
+import { API_LONG_WORK_TIMEOUT_MS } from '../services/apiTimeouts';
 import { processImage, ASSET_UPLOAD_CONTENT_TYPE } from '../utils/imageProcessing';
 import { toast } from './toastStore';
 import i18n from '../i18n';
@@ -629,7 +630,8 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
 
   deleteChannel: async (serverId: string, channelId: string) => {
-    await api.delete(`/servers/${serverId}/channels/${channelId}`);
+    // The long bound: the delete runs over every message the channel holds
+    await api.delete(`/servers/${serverId}/channels/${channelId}`, { timeout: API_LONG_WORK_TIMEOUT_MS });
   },
 
   createInvite: async (serverId: string) => {
@@ -1150,7 +1152,8 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
 
   deleteServer: async (serverId: string) => {
-    await api.delete(`/servers/${serverId}`);
+    // The long bound: the delete runs over everything the space holds
+    await api.delete(`/servers/${serverId}`, { timeout: API_LONG_WORK_TIMEOUT_MS });
     // No local state update — socket event is source of truth
   },
 

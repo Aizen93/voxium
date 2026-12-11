@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { AxiosError, type AxiosResponse } from 'axios';
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 
 // The store between the crypto service and the badge. Everything here is state
 // the user reads as a security signal, and most of it is computed at moments
@@ -104,6 +104,10 @@ vi.mock('../../services/e2e/e2eService', async () => {
 });
 
 import { useE2EStore, stopE2EDeviceListWatch, E2ELinkingCodeUnknownError } from '../../stores/e2eStore';
+import { useToastStore } from '../../stores/toastStore';
+import { _resetDevicePasswordNoticeForTests } from '../../services/devicePasswordNotice';
+import i18n from '../../i18n';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import {
   E2EIdentityChangedError,
   E2EKeyBackupUnconfirmedError,
@@ -540,9 +544,10 @@ describe('e2eStore own-device actions', () => {
     withStatus([], [], false);
     useE2EStore.setState({ ownUnsignedDevices: ['laptop'], ownDeviceWarnings: ['laptop'] });
 
-    await useE2EStore.getState().revokeDevice(USER, 'laptop');
+    await useE2EStore.getState().revokeDevice(USER, 'laptop', 'the password');
 
-    expect(service.revokeDevice).toHaveBeenCalledWith('laptop');
+    // the password typed in the confirmation goes to the service's one request
+    expect(service.revokeDevice).toHaveBeenCalledWith('laptop', 'the password');
     expect(useE2EStore.getState().ownUnsignedDevices).toEqual([]);
   });
 
@@ -1203,7 +1208,7 @@ describe('e2eStore actions across a logout', () => {
     { action: 'acknowledgeOwnDevices', held: () => service.acknowledgeDeviceList, run: () => store().acknowledgeOwnDevices(USER, ['laptop']) },
     { action: 'markAccountVerified', held: () => service.markIdentityVerified, run: () => store().markAccountVerified(USER, PEER) },
     { action: 'loadOwnDevices', held: () => service.listOwnDevices, run: () => store().loadOwnDevices(USER) },
-    { action: 'revokeDevice', held: () => service.revokeDevice, run: () => store().revokeDevice(USER, 'laptop') },
+    { action: 'revokeDevice', held: () => service.revokeDevice, run: () => store().revokeDevice(USER, 'laptop', 'the password') },
     { action: 'approveDevice', held: () => service.approveDevice, run: () => store().approveDevice(USER, 'laptop') },
     { action: 'approveLinkedDevice', held: () => service.approveDevice, run: () => store().approveLinkedDevice(USER, 'laptop') },
     { action: 'resetAccountIdentity', held: () => service.resetAccountIdentity, run: () => store().resetAccountIdentity(USER) },
@@ -1214,7 +1219,7 @@ describe('e2eStore actions across a logout', () => {
     // the same actions overtaken at a LATER await, after their first one returned
     { action: 'refreshDeviceList, at its last read', held: () => service.isAccountVerified, run: () => store().refreshDeviceList(USER, PEER) },
     { action: 'acknowledgeOwnDevices, at the status read', held: () => service.deviceListStatus, run: () => store().acknowledgeOwnDevices(USER, ['laptop']) },
-    { action: 'revokeDevice, at the status read', held: () => service.deviceListStatus, run: () => store().revokeDevice(USER, 'laptop') },
+    { action: 'revokeDevice, at the status read', held: () => service.deviceListStatus, run: () => store().revokeDevice(USER, 'laptop', 'the password') },
     { action: 'approveDevice, at the device reload', held: () => service.listOwnDevices, run: () => store().approveDevice(USER, 'laptop') },
     { action: 'resetAccountIdentity, at the backup read', held: () => service.keyBackupInfo, run: () => store().resetAccountIdentity(USER) },
     { action: 'restoreKeyBackup, at the status read', held: () => service.deviceListStatus, run: () => store().restoreKeyBackup(USER, RECOVERY_KEY) },
@@ -1435,5 +1440,175 @@ describe('e2eStore start failure record', () => {
     resetAccountStores();
     expect(useE2EStore.getState().startFailed).toBe(false);
     expect(useE2EStore.getState().startFailureServerMessage).toBeNull();
+  });
+});
+
+describe('e2eStore start that needs the account password', () => {
+  // as axios hands a refusal over: the error holds the request it answers,
+  // the registration's body with the password included
+  const refused = (status: number, data: unknown) => {
+    const config = { data: JSON.stringify({ deviceId: 'd', password: PASSWORD }) } as InternalAxiosRequestConfig;
+    return new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', config, undefined, {
+      status,
+      data,
+      config,
+    } as AxiosResponse);
+  };
+  const LIMIT = 'Device limit reached (5) — revoke a device first';
+  const PASSWORD = 'typed-for-this-start-91c2';
+  const state = () => useE2EStore.getState();
+  const toasts = () => useToastStore.getState().toasts;
+  const dataOf = () =>
+    Object.fromEntries(Object.entries(useE2EStore.getState()).filter(([, value]) => typeof value !== 'function'));
+  const notice = () =>
+    i18n.t('e2e.devicePasswordNotice', {
+      settings: i18n.t('settings.title'),
+      security: i18n.t('settings.tabs.security'),
+      devices: i18n.t('e2e.deviceManagerTitle'),
+    });
+
+  beforeEach(() => {
+    _resetDevicePasswordNoticeForTests();
+    useToastStore.setState({ toasts: [] });
+  });
+
+  it('a start without a password hands the service none', async () => {
+    await state().initialize(USER);
+    expect(service.initialize.mock.calls).toEqual([[]]);
+  });
+
+  it('a start with the password hands it to that start alone; the next start sends none and the store keeps none', async () => {
+    service.initialize.mockRejectedValueOnce(refused(400, { error: 'Password is incorrect' }));
+    await state().initialize(USER, { password: PASSWORD });
+    await state().initialize(USER);
+    expect(service.initialize.mock.calls).toEqual([[{ password: PASSWORD }], []]);
+    expect(JSON.stringify(dataOf())).not.toContain(PASSWORD);
+  });
+
+  it('records a refusal for want of the password and asks for it', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(state().startFailed).toBe(true);
+    expect(state().startFailureServerMessage).toBe(DEVICE_PASSWORD_REQUIRED_MESSAGE);
+    expect(state().startNeedsPassword).toBe(true);
+  });
+
+  it('tells once per signed-in account and page load, naming where to go, and for no other failure', async () => {
+    service.initialize.mockRejectedValueOnce(refused(409, { error: LIMIT }));
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(0);
+
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(1);
+    expect(toasts()[0]).toMatchObject({ type: 'info', message: notice() });
+    expect(notice()).not.toBe('e2e.devicePasswordNotice');
+
+    // the same account again (a voice join, a later start): not again
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(1);
+
+    // another account signed in on the same page is told once too
+    useE2EStore.setState(pristine, true);
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize('carol');
+    expect(toasts()).toHaveLength(2);
+  });
+
+  it('a start asked from the settings panel shows no notice (the panel shows the state), and the account then counts as told', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER, { fromPanel: true });
+    expect(state().startNeedsPassword).toBe(true);
+    expect(toasts()).toHaveLength(0);
+
+    // a later start elsewhere (a voice join) says nothing either: the person was where the notice sends them
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(toasts()).toHaveLength(0);
+  });
+
+  it.each([
+    ['a wrong password', refused(400, { error: 'Password is incorrect' })],
+    ['a 429', refused(429, { error: 'Too many requests. Please try again later.' })],
+    ['no answer', new AxiosError('Network Error', 'ERR_NETWORK')],
+  ])('a start WITH the password that ends in %s keeps asking for it', async (_name, err) => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    service.initialize.mockRejectedValueOnce(err);
+    await state().initialize(USER, { password: PASSWORD });
+    expect(state().startFailed).toBe(true);
+    expect(state().startNeedsPassword).toBe(true);
+  });
+
+  it('a start WITHOUT a password that fails another way stops asking', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    service.initialize.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'));
+    await state().initialize(USER);
+    expect(state().startNeedsPassword).toBe(false);
+  });
+
+  it('a start with a password that was not asked for does not start asking on another failure', async () => {
+    service.initialize.mockRejectedValueOnce(refused(400, { error: 'Password is incorrect' }));
+    await state().initialize(USER, { password: PASSWORD });
+    expect(state().startNeedsPassword).toBe(false);
+  });
+
+  it('keeps asking while a start runs, and stops once a start succeeds', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    let finish!: () => void;
+    service.initialize.mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)));
+    const pending = state().initialize(USER, { password: PASSWORD });
+    expect(state().initializing).toBe(true);
+    expect(state().startNeedsPassword).toBe(true);
+    finish();
+    await pending;
+    expect(state().ready).toBe(true);
+    expect(state().startNeedsPassword).toBe(false);
+  });
+
+  it('stops asking when the tab does not own the vault, and at the logout reset', async () => {
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    const notOwned = new Error('another tab owns the vault');
+    notOwned.name = 'E2EVaultNotOwnedError';
+    service.initialize.mockRejectedValueOnce(notOwned);
+    await state().initialize(USER);
+    expect(state().startNeedsPassword).toBe(false);
+
+    service.initialize.mockRejectedValueOnce(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await state().initialize(USER);
+    expect(state().startNeedsPassword).toBe(true);
+    const { resetAccountStores } = await import('../../stores/resetStores');
+    resetAccountStores();
+    expect(state().startNeedsPassword).toBe(false);
+  });
+
+  it('records nothing, and tells nothing, for a start that a logout overtook', async () => {
+    let fail!: (err: unknown) => void;
+    service.initialize.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (fail = reject)));
+    const pending = state().initialize(USER);
+    stopE2EDeviceListWatch();
+    useE2EStore.setState(pristine, true);
+    fail(refused(403, { error: DEVICE_PASSWORD_REQUIRED_MESSAGE }));
+    await pending;
+    expect(state().startNeedsPassword).toBe(false);
+    expect(toasts()).toHaveLength(0);
+  });
+
+  it('never writes the password to the console', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {})
+    );
+    try {
+      service.initialize.mockRejectedValueOnce(refused(400, { error: 'Password is incorrect' }));
+      await state().initialize(USER, { password: PASSWORD });
+      expect(spies.some((spy) => spy.mock.calls.length > 0)).toBe(true);
+      expect(JSON.stringify(spies.map((spy) => spy.mock.calls))).not.toContain(PASSWORD);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 });

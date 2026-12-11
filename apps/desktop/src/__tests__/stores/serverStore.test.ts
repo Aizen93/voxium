@@ -1289,3 +1289,25 @@ describe('serverStore — the order of the space\'s roles', () => {
     }
   });
 });
+
+// A delete that runs over every message a space or a channel holds takes as
+// long as there is to delete: its request waits under the API client's long
+// bound, not under a write's default (services/apiTimeouts.ts).
+describe("serverStore — deletes whose length is the data's", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    (api.delete as unknown as Mock).mockResolvedValue({ data: { success: true } });
+  });
+
+  it('deleting a space waits under the long bound', async () => {
+    await useServerStore.getState().deleteServer('srv-1');
+    expect(api.delete).toHaveBeenCalledTimes(1);
+    expect(api.delete).toHaveBeenCalledWith('/servers/srv-1', { timeout: 600_000 });
+  });
+
+  it('deleting a channel waits under the long bound', async () => {
+    await useServerStore.getState().deleteChannel('srv-1', 'ch-1');
+    expect(api.delete).toHaveBeenCalledTimes(1);
+    expect(api.delete).toHaveBeenCalledWith('/servers/srv-1/channels/ch-1', { timeout: 600_000 });
+  });
+});

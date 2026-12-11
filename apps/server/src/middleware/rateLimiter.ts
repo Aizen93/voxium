@@ -7,6 +7,7 @@ import { RateLimiterRedis, RateLimiterMemory, RateLimiterRes } from 'rate-limite
 import { getRedis, getRedisPubSub, getRedisConfigSub } from '../utils/redis';
 import { hasAccessTokenShape } from '../utils/tokenShapes';
 import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
+import { TooManyRequestsError } from '../utils/errors';
 
 // ─── Rate limit configuration registry ──────────────────────────────────────
 
@@ -161,7 +162,7 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // session (signing in is not affected). Never the account alone: a bucket
   // any one session can fill is a lock that session holds on every other
   // session of the account.
-  sessionRevoke:  { keyPrefix: 'rl:sessrvk',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs and password change (per session)' },
+  sessionRevoke:  { keyPrefix: 'rl:sessrvk',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device changes (per session)' },
   consent:        { keyPrefix: 'rl:consent',  points: 10,  duration: 60,  blockDuration: 0,   keyType: 'userId',   label: 'Accept legal documents' },
   deleteAccount:  { keyPrefix: 'rl:delacct',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Delete own account' },
   totp:           { keyPrefix: 'rl:totp',     points: 10,  duration: 60,  blockDuration: 300, keyType: 'userId', label: 'TOTP Management' },
@@ -255,7 +256,36 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // E2E key distribution: registration is rare (per install / key reset);
   // bundle claims consume the TARGET user's one-time keys, so they get a
   // tighter budget than plain reads to slow deliberate prekey draining.
-  e2eDevice:      { keyPrefix: 'rl:e2edev',    points: 5,   duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Device Register' },
+  //
+  // Three device buckets that must stay apart. e2eDevice counts the
+  // registrations that were NOT refused at the device limit nor for want of
+  // the account password (missing, wrong, or its own bucket spent): those
+  // wrote nothing and get their point back (rateLimitE2EDevice), because a
+  // client sends a registration at every start that finds no device of its
+  // own, so a device the limit or the missing password refuses would
+  // otherwise spend the hour's budget just by being opened. A request
+  // e2eDevice itself answers 429 gives back the point its refused consume
+  // added (refundRejected): several refused registrations in flight at once
+  // would otherwise leave the counter full after each got its own point
+  // back. e2eDeviceAttempt is
+  // mounted in front of it and counts EVERY registration request, so the
+  // refused ones keep a bound of their own (each takes the account row lock):
+  // far above what a person does, over a short window; a wrong password is
+  // bounded by the step-up bucket too (sessionRevoke, charged in the handler
+  // only when a password is sent). e2eDeviceRevoke is the revoke's alone:
+  // removing a device is the way out of the device limit, and no number of
+  // registration requests may spend it. It is charged inside the handler,
+  // once the account password was found right (chargeDeviceRevoke): a
+  // request refused for its password (missing, wrong, or the step-up bucket
+  // spent) removed nothing and spends none of it, so a person's own wrong
+  // passwords never close the way out for the account's other sessions. Its
+  // default is the devices an account can hold (E2E_LIMITS.MAX_DEVICES) plus
+  // the registrations of one e2eDevice window: above what an hour of
+  // ordinary use needs (a revoke of a device already gone spends a point
+  // too).
+  e2eDevice:        { keyPrefix: 'rl:e2edev',    points: 5,  duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Register' },
+  e2eDeviceAttempt: { keyPrefix: 'rl:e2edevtry', points: 30, duration: 600,  blockDuration: 0, keyType: 'userId', label: 'E2E Device Register (every request)' },
+  e2eDeviceRevoke:  { keyPrefix: 'rl:e2erevoke', points: 10, duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Device Revoke' },
   e2eKeys:        { keyPrefix: 'rl:e2ekeys',   points: 10,  duration: 60,  blockDuration: 0,   keyType: 'userId', label: 'E2E Key Upload' },
   // Sized for the worst LEGITIMATE burst: a secure channel's first rotation
   // claims one bundle per member device it has no Olm session with —
@@ -498,11 +528,22 @@ interface MiddlewareOptions {
    *  right password is not a guess, and a team signing in from one address
    *  must not spend the budget meant for the wrong ones. */
   refundOnSuccess?: boolean;
-  /** Count only the requests this says were counted failures: the point is
-   *  given back when the response finishes unless it returns true (a step-up
-   *  whose password was wrong). An aborted request keeps its charge, as for
-   *  refundOnSuccess. */
+  /** Count only the requests this says are counted: the point is given back
+   *  when the response finishes unless it returns true (the step-up keeps a
+   *  wrong password alone; the device registration keeps everything but the
+   *  refusal at the device limit). An aborted request keeps its charge, as
+   *  for refundOnSuccess. */
   refundUnless?: (res: Response) => boolean;
+  /** Give back the point a REFUSED consume added. The store counts a consume
+   *  even when it refuses it, so requests this bucket answers 429 would raise
+   *  the counter past its limit and leave it full once the requests in flight
+   *  beside them got their own points back. For a bucket whose every counted
+   *  request may be given back (refundUnless) and that has no block: a 429
+   *  from it ran nothing, so it counts nothing. A bucket in front of it is
+   *  what bounds the number of requests. While the bucket has a block (one
+   *  set at run time; a default with one is refused when the middleware is
+   *  made) nothing refused is given back. */
+  refundRejected?: boolean;
 }
 
 /** The one 429 every limiter answers: `Retry-After` in whole seconds and the
@@ -512,11 +553,34 @@ function answerTooManyRequests(res: Response, msBeforeNext: number): void {
   res.status(429).json({ success: false, error: 'Too many requests. Please try again later.' });
 }
 
+/** Whether the point of a consume the bucket refused is given back
+ *  (refundRejected). Only while the bucket has no block, and only when the
+ *  refusal itself says the counter stands past the limit: that is the point
+ *  this consume added on top. A store that refused without counting it has
+ *  nothing to give back, and giving back anyway would lower the counter
+ *  under what the charged requests hold. */
+function refusedConsumeIsGivenBack(name: string, refusal: RateLimiterRes): boolean {
+  const cfg = getConfig(name);
+  return cfg.blockDuration === 0 && refusal.consumedPoints > cfg.points;
+}
+
 function createMiddleware(
   name: string,
   keyFn: (req: Request) => string,
   options: MiddlewareOptions = {},
 ) {
+  // A bucket that blocks never gives a refused consume back. The store starts
+  // a block at the FIRST consume past the limit only: a counter brought back
+  // to the limit would start the block over at every refusal (it would end
+  // only after a whole block with no request), and the block is written as
+  // the count of the consume that started it, which drops the consumes
+  // refused beside it, so their points given back would let requests through
+  // while it lasts. The default is refused here; a block an administrator
+  // sets at run time is read at each refusal (refusedConsumeIsGivenBack), and
+  // the bucket then counts refusals as the store does.
+  if (options.refundRejected && DEFAULTS[name]?.blockDuration !== 0) {
+    throw new Error(`Rate limiter ${name}: refundRejected needs a bucket without a block`);
+  }
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     let key = 'unknown';
     try {
@@ -524,6 +588,7 @@ function createMiddleware(
       await getLimiter(name).consume(key);
     } catch (err) {
       if (err instanceof RateLimiterRes) {
+        if (options.refundRejected && refusedConsumeIsGivenBack(name, err)) void refundRateLimit(name, key);
         answerTooManyRequests(res, err.msBeforeNext);
         return;
       }
@@ -800,6 +865,30 @@ export async function refundRateLimit(name: string, key: string): Promise<void> 
 }
 
 /**
+ * One point of the `name` bucket for `key`, charged INSIDE a handler: for a
+ * charge only some requests of a route take, decided after the body was read.
+ * A refusal throws TooManyRequestsError, which the error handler answers
+ * with the limiters' own 429 (`Retry-After` and the same body); the refused
+ * consume is not given back (a bucket that blocks never gives one back, see
+ * createMiddleware). A store error charges nothing and allows, like the
+ * middlewares (logged). Answers whether a point is held, so that the caller
+ * gives back only a point it took.
+ */
+export async function chargeOrThrow(name: string, key: string): Promise<boolean> {
+  let refusal: RateLimiterRes | null = null;
+  try {
+    await getLimiter(name).consume(key);
+    return true;
+  } catch (err) {
+    if (err instanceof RateLimiterRes) refusal = err;
+    else console.warn(`[RateLimit] ${name} limiter error, allowing request:`, describeCaughtError(err));
+  }
+  // Decided outside the try, which would swallow the throw
+  if (refusal) throw new TooManyRequestsError(Math.ceil(refusal.msBeforeNext / 1000));
+  return false;
+}
+
+/**
  * Expand an IPv6 literal to its 8 hextets, or null if it is not one.
  *
  * The old implementation was `ip.split(':').slice(0, 3)`, which reads the
@@ -1072,12 +1161,28 @@ export const rateLimitChangePassword = createMiddleware('changePassword', byIp);
 export const rateLimitSessionsRead = createMiddleware('sessionsRead', byUserSession);
 /**
  * Set by a route whose account password was wrong (a session sign-out, the
- * password change): the one outcome its bucket keeps charged.
+ * password change, the device revoke): the one outcome its bucket keeps
+ * charged.
  */
 export const STEP_UP_REFUSED_LOCAL = 'stepUpRefused';
-export const rateLimitPasswordStepUp = createMiddleware('sessionRevoke', byUserSession, {
+/** The ONE guess budget of the account password asked from a session. */
+const PASSWORD_STEP_UP_BUCKET = 'sessionRevoke';
+export const rateLimitPasswordStepUp = createMiddleware(PASSWORD_STEP_UP_BUCKET, byUserSession, {
   refundUnless: (res) => res.locals[STEP_UP_REFUSED_LOCAL] === true,
 });
+/**
+ * The same bucket and key as rateLimitPasswordStepUp, charged inside a
+ * handler: for a route where the password is optional (the device
+ * registration), whose requests without one must never touch this bucket.
+ * Answers whether a point is held (chargeOrThrow).
+ */
+export function chargePasswordStepUp(req: Request): Promise<boolean> {
+  return chargeOrThrow(PASSWORD_STEP_UP_BUCKET, byUserSession(req));
+}
+/** Gives back the point chargePasswordStepUp took. */
+export function refundPasswordStepUp(req: Request): Promise<void> {
+  return refundRateLimit(PASSWORD_STEP_UP_BUCKET, byUserSession(req));
+}
 export const rateLimitConsent = createMiddleware('consent', byUserId);
 // Password guesses against the deletion endpoint are password guesses; keep
 // the budget as tight as the TOTP one.
@@ -1129,7 +1234,33 @@ export const rateLimitThemeManage = createMiddleware('themeManage', byUserId);
 export const rateLimitThemeBrowse = createMiddleware('themeBrowse', byUserId);
 export const rateLimitDiscoveryBrowse = createMiddleware('discoveryBrowse', byUserId);
 export const rateLimitDiscoveryJoin = createMiddleware('discoveryJoin', byUserId);
-export const rateLimitE2EDevice = createMiddleware('e2eDevice', byUserId);
+/**
+ * Set by the device registration for the refusals that wrote nothing and
+ * that a client sends again by itself, at every start: the account holds the
+ * most devices it may (DeviceLimitError), the request proves neither the
+ * account password nor a recent sign-in (DevicePasswordRequiredError), the
+ * password it carries is wrong (PasswordStepUpError), or the password's own
+ * bucket refused to check it (its 429). The outcomes whose point the hourly
+ * registration bucket gives back; the attempts bucket and the password's own
+ * bucket are what bound them.
+ */
+export const DEVICE_REGISTRATION_NOT_COUNTED_LOCAL = 'deviceRegistrationNotCounted';
+/** Every registration request, mounted in front of rateLimitE2EDevice. */
+export const rateLimitE2EDeviceAttempt = createMiddleware('e2eDeviceAttempt', byUserId);
+/** A registration keeps its charge whatever its outcome, except the refusals
+ *  marked DEVICE_REGISTRATION_NOT_COUNTED_LOCAL; a request this bucket refuses
+ *  adds nothing to it (see the three device buckets in the table above). */
+export const rateLimitE2EDevice = createMiddleware('e2eDevice', byUserId, {
+  refundUnless: (res) => res.locals[DEVICE_REGISTRATION_NOT_COUNTED_LOCAL] !== true,
+  refundRejected: true,
+});
+/** The revoke's own bucket: no registration request spends it, and neither
+ *  does a revoke refused for its password. Charged inside the handler, after
+ *  the password check (see the three device buckets in the table above); a
+ *  refusal is the limiters' own 429 (chargeOrThrow). */
+export function chargeDeviceRevoke(req: Request): Promise<boolean> {
+  return chargeOrThrow('e2eDeviceRevoke', byUserId(req));
+}
 export const rateLimitE2EKeys = createMiddleware('e2eKeys', byUserId);
 export const rateLimitE2EBundle = createMiddleware('e2eBundle', byUserId);
 export const rateLimitE2EStatus = createMiddleware('e2eStatus', byUserId);

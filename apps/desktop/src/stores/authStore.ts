@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api } from '../services/api';
+import { API_LONG_WORK_TIMEOUT_MS } from '../services/apiTimeouts';
 import { connectSocket, disconnectSocket, reconnectSocketAfterCredentialChange, beginCredentialChange } from '../services/socket';
 import {
   getAccessToken, getRefreshToken, setTokens, clearTokens, clearSessionTokens, reloadAfterSessionChange,
@@ -975,7 +976,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // is not this cleanup's to wipe
     const sessionToken = getRefreshToken() ?? getAccessToken();
     try {
-      await api.delete('/auth/account', { data: { password, ...(totpCode ? { totpCode } : {}) } });
+      // The long bound: the server does the whole deletion before it
+      // answers, and the clean-up below runs only on that answer
+      await api.delete('/auth/account', {
+        data: { password, ...(totpCode ? { totpCode } : {}) },
+        timeout: API_LONG_WORK_TIMEOUT_MS,
+      });
       // The server has purged the account and disconnected its sockets; what
       // is left is this device's copy of it. Same cleanup as logout, plus the
       // E2E vault and its key, which logout deliberately keeps — every key
@@ -1007,7 +1013,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   resendVerification: async () => {
-    await api.post('/auth/resend-verification');
+    // The long bound: the route waits for the mail to be handed over, and a
+    // second request would replace the link the first mail carries
+    await api.post('/auth/resend-verification', undefined, { timeout: API_LONG_WORK_TIMEOUT_MS });
   },
 
   setupTOTP: async () => {

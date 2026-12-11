@@ -21,6 +21,11 @@ import { fileURLToPath } from 'node:url';
 const SOURCES = [
   fileURLToPath(new URL('../../components/dm/E2EControls.tsx', import.meta.url)),
   fileURLToPath(new URL('../../components/settings/E2EDevicesSection.tsx', import.meta.url)),
+  fileURLToPath(new URL('../../components/settings/DeviceLimitDeviceList.tsx', import.meta.url)),
+  // The revoke confirmation with its password field, and the one notice
+  // outside the settings panel when a start needs the account password
+  fileURLToPath(new URL('../../components/settings/DeviceRevokeConfirm.tsx', import.meta.url)),
+  fileURLToPath(new URL('../../services/devicePasswordNotice.ts', import.meta.url)),
   // DM call E2E surface: the lock indicator and the abort-reason toasts
   // (voiceStore keeps its keys in a bare-literal lookup table, pattern 2)
   fileURLToPath(new URL('../../components/voice/DMVoicePanel.tsx', import.meta.url)),
