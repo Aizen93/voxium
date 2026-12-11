@@ -943,11 +943,19 @@ describe('voiceStore', () => {
   });
 
   describe('updateUserState — server-deafen enforcement (HIGH-12)', () => {
+    // Reset here, not at the end of a test body: a failing assertion would
+    // otherwise leave the session and the record set for the tests after it
+    afterEach(() => {
+      useVoiceStore.setState({ activeChannelId: null, deafenedByModerator: false });
+    });
+
     it('mutes every remote audio element when the local user is server-deafened', () => {
       const micAudio = fakeAudioElement();
       const screenAudio = fakeAudioElement();
       useVoiceStore.setState({
         localUserId: 'me',
+        // The deafen concerns the voice session this client holds
+        activeChannelId: 'ch-1',
         selfDeaf: false,
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: false, selfDeaf: false, serverMuted: false, serverDeafened: false, speaking: false },
@@ -963,6 +971,7 @@ describe('voiceStore', () => {
       expect(micAudio.muted).toBe(true);
       expect(screenAudio.muted).toBe(true);
       expect(useVoiceStore.getState().selfDeaf).toBe(true);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(true);
     });
 
     it('restores hearing when the server-deafen is lifted (un-deafen)', () => {
@@ -970,7 +979,9 @@ describe('voiceStore', () => {
       micAudio.muted = true;
       useVoiceStore.setState({
         localUserId: 'me',
+        activeChannelId: 'ch-1',
         selfDeaf: true, // forced on by the earlier server-deafen
+        deafenedByModerator: true,
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: true, selfDeaf: true, serverMuted: true, serverDeafened: true, speaking: false },
         ]]]),
@@ -982,6 +993,7 @@ describe('voiceStore', () => {
 
       expect(micAudio.muted).toBe(false);
       expect(useVoiceStore.getState().selfDeaf).toBe(false);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
     });
 
     it('does NOT force-undeafen a self-deafened user on unrelated state updates', () => {
@@ -989,6 +1001,10 @@ describe('voiceStore', () => {
       micAudio.muted = true;
       useVoiceStore.setState({
         localUserId: 'me',
+        // The update concerns the voice session this client holds: it is the
+        // rule itself, not the channel check, that leaves the deafen alone
+        activeChannelId: 'ch-1',
+        selfMute: true,
         selfDeaf: true, // user's own choice — was never server-deafened
         channelUsers: new Map([['ch-1', [
           { id: 'me', username: 'me', displayName: 'Me', avatarUrl: null, selfMute: true, selfDeaf: true, serverMuted: false, serverDeafened: false, speaking: false },
@@ -1001,6 +1017,7 @@ describe('voiceStore', () => {
 
       expect(micAudio.muted).toBe(true);
       expect(useVoiceStore.getState().selfDeaf).toBe(true);
+      expect(useVoiceStore.getState().deafenedByModerator).toBe(false);
     });
 
     it('pauses only the mic producer when server-muted', () => {
@@ -1009,6 +1026,8 @@ describe('voiceStore', () => {
       useVoiceStore.setState({
         localUserId: 'me',
         selfMute: false,
+        // A moderator's mute applies in the voice channel this client is in
+        activeChannelId: 'ch-1',
         channelUsers: new Map([['ch-1', []]]),
         msProducers: new Map([[mic.id, mic], [screenAudio.id, screenAudio]]) as unknown as Map<string, Producer>,
       });

@@ -12,7 +12,7 @@ import { writeConversationMessage } from '../utils/conversationLifecycle';
 import { viewersRoom } from '../utils/conversationAudience';
 import { isReadOnlyConversation } from '../utils/conversationVisibility';
 import { ForbiddenError, NotFoundError } from '../utils/errors';
-import { describeCaughtError, describeCaughtErrorWithStack } from '../utils/loggableError';
+import { describeCaughtError, describeCaughtErrorWithStack, errorLabel } from '../utils/loggableError';
 
 const authorSelect = {
   select: { id: true, username: true, displayName: true, avatarUrl: true },
@@ -141,10 +141,34 @@ async function addDMVoiceUser(
     .exec();
 }
 
+/** The mute and deafen a call state held before a rebind replaced it; null
+ *  when that state could not be read, which counts as a change. */
+type ReplacedCallState = { selfMute: boolean; selfDeaf: boolean } | null;
+
+function readReplacedCallState(json: string): ReplacedCallState {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch (err) {
+    // By name only: a parse error's message quotes the stored text
+    console.warn('[DMVoice] The call state a rebind replaced could not be read (the state written is announced):', errorLabel(err));
+    return null;
+  }
+  const state = parsed as Partial<DMVoiceUserState> | null;
+  if (typeof state === 'object' && state !== null && typeof state.selfMute === 'boolean' && typeof state.selfDeaf === 'boolean') {
+    return { selfMute: state.selfMute, selfDeaf: state.selfDeaf };
+  }
+  console.warn('[DMVoice] The call state a rebind replaced held no mute or deafen (the state written is announced)');
+  return null;
+}
+
 /**
  * Rebind a user's registered socket for an ongoing call WITHOUT ending it — used when
  * a reconnected socket rejoins the same call. Preserves the call and re-targets
- * signaling relay at the new socket. Returns false if the user is no longer in the call.
+ * signaling relay at the new socket. Returns null if the user is no longer in the
+ * call, else the mute and deafen the replaced state held, read in the same script
+ * as the write (a mute landing between a separate read and the write would be
+ * compared with a state the rebind never replaced).
  */
 async function updateDMVoiceUserSocket(
   conversationId: string,
@@ -153,7 +177,7 @@ async function updateDMVoiceUserSocket(
   selfMute: boolean,
   selfDeaf: boolean,
   deviceId?: string
-): Promise<boolean> {
+): Promise<{ replaced: ReplacedCallState } | null> {
   const redis = getRedis();
   // A rebind that omits deviceId (transient E2E init failure on reconnect)
   // must not erase the stored routing hint: the peer's next replay would read
@@ -172,14 +196,16 @@ async function updateDMVoiceUserSocket(
     }
   }
   const state: DMVoiceUserState = { socketId, selfMute, selfDeaf, ...(effectiveDeviceId && { deviceId: effectiveDeviceId }) };
-  const updated = await redis.eval(
-    `if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then return 0 end
+  const previous = await redis.eval(
+    `local prev = redis.call('hget', KEYS[1], ARGV[1])
+     if not prev then return 0 end
      redis.call('hset', KEYS[1], ARGV[1], ARGV[2])
      redis.call('set', KEYS[2], ARGV[3])
-     return 1`,
+     return prev`,
     { keys: [`dm:voice:users:${conversationId}`, `dm:voice:call:${userId}`], arguments: [userId, JSON.stringify(state), conversationId] },
-  ) as number;
-  return updated === 1;
+  ) as string | number | null;
+  if (typeof previous !== 'string') return null;
+  return { replaced: readReplacedCallState(previous) };
 }
 
 /**
@@ -613,6 +639,20 @@ export function handleDMVoiceEvents(
         callEntries++;
         socket.join(`dm:voice:${conversationId}`);
         socket.data.dmCallConversationId = conversationId;
+        // The other person was told the state the earlier socket held; the
+        // rebind wrote the one this join stated. A change between the two (a
+        // mute clicked while the socket was away, push-to-talk with its key
+        // up) is announced as dm:voice:mute and dm:voice:deaf announce one,
+        // and a replaced state that could not be read counts as changed.
+        const replaced = rebound.replaced;
+        if (!replaced || replaced.selfMute !== initialMute || replaced.selfDeaf !== initialDeaf) {
+          io.to(`dm:${conversationId}`).emit('dm:voice:state_update', {
+            conversationId,
+            userId,
+            selfMute: initialMute,
+            selfDeaf: initialDeaf,
+          });
+        }
         const rejoinUsers = await getDMVoiceUsers(conversationId);
         // Re-arm (still ringing) or clear (already answered) the auto-cancel timer.
         // Without re-arming, a caller reconnecting mid-ring would cancel the 30s

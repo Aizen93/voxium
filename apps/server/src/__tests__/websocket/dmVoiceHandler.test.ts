@@ -193,6 +193,11 @@ const mockConversation = {
   user2Id: 'user-2',
 };
 
+/** What the rebind script hands back when it took effect: the state it
+ *  replaced, here with the mute and deafen the joins below state again, so
+ *  the rebind has nothing to announce. */
+const REBOUND_UNCHANGED = JSON.stringify({ socketId: 'socket-OLD', selfMute: false, selfDeaf: false });
+
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 describe('dmVoiceHandler — handler registration', () => {
@@ -424,7 +429,7 @@ describe('dmVoiceHandler — dm:voice:join', () => {
   it('reconnect rebind preserves the deviceId in the Lua-updated state', async () => {
     // User already in this call → the rebind path runs
     mockRedis.get.mockResolvedValueOnce('conv-1'); // getUserDMCall
-    mockRedis.eval.mockResolvedValueOnce(1); // rebind succeeds
+    mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED); // rebind succeeds
     mockRedis.hGetAll.mockResolvedValueOnce({
       'user-1': JSON.stringify({ socketId: 'socket-1', selfMute: false, selfDeaf: false, deviceId: 'device-aaaa1111' }),
     });
@@ -449,7 +454,7 @@ describe('dmVoiceHandler — dm:voice:join', () => {
     mockRedis.hGet.mockResolvedValueOnce(
       JSON.stringify({ socketId: 'old-socket', selfMute: false, selfDeaf: false, deviceId: 'device-aaaa1111' })
     );
-    mockRedis.eval.mockResolvedValueOnce(1); // rebind succeeds
+    mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED); // rebind succeeds
     mockRedis.hGetAll.mockResolvedValueOnce({
       'user-1': JSON.stringify({ socketId: 'socket-1', selfMute: false, selfDeaf: false, deviceId: 'device-aaaa1111' }),
     });
@@ -468,7 +473,7 @@ describe('dmVoiceHandler — dm:voice:join', () => {
 
   it('a rebind WITH a different deviceId overwrites (legitimate device change)', async () => {
     mockRedis.get.mockResolvedValueOnce('conv-1'); // getUserDMCall
-    mockRedis.eval.mockResolvedValueOnce(1);
+    mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED);
     mockRedis.hGetAll.mockResolvedValueOnce({
       'user-1': JSON.stringify({ socketId: 'socket-1', selfMute: false, selfDeaf: false, deviceId: 'device-bbbb2222' }),
     });
@@ -690,7 +695,7 @@ describe('dmVoiceHandler — reconnect ownership (CRIT-1)', () => {
 
     vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
     mockRedis.get.mockResolvedValueOnce('conv-1'); // getUserDMCall → already in conv-1
-    mockRedis.eval.mockResolvedValueOnce(1); // updateDMVoiceUserSocket → rebound
+    mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED); // updateDMVoiceUserSocket → rebound
     mockRedis.hGetAll.mockResolvedValueOnce({
       'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: false, selfDeaf: false }),
       'user-2': JSON.stringify({ socketId: 'socket-2', selfMute: false, selfDeaf: false }),
@@ -717,7 +722,7 @@ describe('dmVoiceHandler — reconnect ownership (CRIT-1)', () => {
 
       vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
       mockRedis.get.mockResolvedValueOnce('conv-1'); // getUserDMCall → same call
-      mockRedis.eval.mockResolvedValueOnce(1); // rebound
+      mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED); // rebound
       mockRedis.hGetAll.mockResolvedValueOnce({
         'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: false, selfDeaf: false }),
       }); // still ringing: only the caller
@@ -742,7 +747,7 @@ describe('dmVoiceHandler — reconnect ownership (CRIT-1)', () => {
 
       vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
       mockRedis.get.mockResolvedValueOnce('conv-1');
-      mockRedis.eval.mockResolvedValueOnce(1);
+      mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED);
       mockRedis.hGetAll.mockResolvedValueOnce({
         'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: false, selfDeaf: false }),
         'user-2': JSON.stringify({ socketId: 'socket-2', selfMute: false, selfDeaf: false }),
@@ -837,7 +842,7 @@ describe('dmVoiceHandler — dm:voice:join with rejoin', () => {
 
   it('the call is still there: the socket is rebound in place, as a join into the same call is', async () => {
     mockRedis.get.mockResolvedValueOnce('conv-1');
-    mockRedis.eval.mockResolvedValueOnce(1); // rebound
+    mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED); // rebound
     mockRedis.hGetAll.mockResolvedValueOnce({
       'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: false, selfDeaf: false, deviceId: 'device-aaaa1111' }),
       'user-2': JSON.stringify({ socketId: 'socket-2', selfMute: false, selfDeaf: false }),
@@ -924,6 +929,152 @@ describe('dmVoiceHandler — dm:voice:join with rejoin', () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+});
+
+// ─── A rebind tells the other person a changed mute or deafen ──────────────
+// The other person was told the state the earlier socket held. A rebind
+// writes the state the new socket's join stated, so a change between the two
+// (a mute clicked while the socket was away, push-to-talk with its key up at
+// the re-join) is announced as dm:voice:mute and dm:voice:deaf announce one,
+// to the conversation room; an unchanged state announces nothing.
+
+describe('dmVoiceHandler — a rebind announces a changed mute or deafen', () => {
+  let socket: ReturnType<typeof createMockSocket>['socket'];
+  let handlers: ReturnType<typeof createMockSocket>['handlers'];
+  let io: ReturnType<typeof createMockIO>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetRedis();
+    const created = createMockSocket('user-1', 'socket-NEW');
+    socket = created.socket;
+    handlers = created.handlers;
+    io = createMockIO();
+    handleDMVoiceEvents(io as any, socket as any);
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValue(mockConversation as any);
+  });
+
+  afterEach(() => {
+    vi.mocked(prisma.conversation.findUnique).mockReset();
+  });
+
+  /** The caller holds a place in conv-1 whose stored state, before the
+   *  rebind, is `previous` (what the rebind's script hands back). */
+  function rebindFrom(previous: string) {
+    mockRedis.get.mockResolvedValueOnce('conv-1'); // getUserDMCall
+    mockRedis.eval.mockResolvedValueOnce(previous); // the rebind took effect
+    mockRedis.hGetAll.mockResolvedValueOnce({
+      'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: true, selfDeaf: false }),
+      'user-2': JSON.stringify({ socketId: 'socket-2', selfMute: false, selfDeaf: false }),
+    });
+    vi.mocked(prisma.user.findMany).mockResolvedValueOnce([mockUser, mockUser2] as any);
+  }
+
+  const held = (selfMute: boolean, selfDeaf: boolean) =>
+    JSON.stringify({ socketId: 'socket-OLD', selfMute, selfDeaf, deviceId: 'device-aaaa1111' });
+  const stateUpdates = () => io._emit.mock.calls.filter(([event]) => event === 'dm:voice:state_update');
+
+  it.each([
+    ['a re-join after a reconnect', { rejoin: true }],
+    ['a join into the call the caller already holds', {}],
+  ])('%s that comes back muted tells the conversation room', async (_label, extra) => {
+    rebindFrom(held(false, false));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: false, deviceId: 'device-aaaa1111', ...extra });
+
+    expect(stateUpdates()).toEqual([
+      ['dm:voice:state_update', { conversationId: 'conv-1', userId: 'user-1', selfMute: true, selfDeaf: false }],
+    ]);
+    // The room every side of the conversation sits in, as dm:voice:mute uses
+    expect(io.to.mock.calls).toEqual([['dm:conv-1']]);
+    // Announced once the socket holds its place again
+    expect(socket.data.dmCallConversationId).toBe('conv-1');
+    expect(socket.emit).not.toHaveBeenCalledWith('dm:voice:ended', expect.anything());
+  });
+
+  it('a re-join that comes back un-muted tells the room the microphone is open', async () => {
+    rebindFrom(held(true, false));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: false, selfDeaf: false, rejoin: true });
+
+    expect(stateUpdates()).toEqual([
+      ['dm:voice:state_update', { conversationId: 'conv-1', userId: 'user-1', selfMute: false, selfDeaf: false }],
+    ]);
+  });
+
+  it('a changed deafen alone is announced too', async () => {
+    rebindFrom(held(true, false));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: true, rejoin: true });
+
+    expect(stateUpdates()).toEqual([
+      ['dm:voice:state_update', { conversationId: 'conv-1', userId: 'user-1', selfMute: true, selfDeaf: true }],
+    ]);
+  });
+
+  it('nothing changed: nothing is announced', async () => {
+    rebindFrom(held(true, true));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: true, rejoin: true });
+
+    expect(io._emit).not.toHaveBeenCalled();
+    expect(io.to).not.toHaveBeenCalled();
+    expect(socket.emit).toHaveBeenCalledWith('dm:voice:joined', expect.objectContaining({ conversationId: 'conv-1' }));
+  });
+
+  it('a stored state that cannot be read counts as changed: the state written is announced, one warning by the error\'s name', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    rebindFrom('{not json');
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: false, selfDeaf: false, rejoin: true });
+
+    expect(stateUpdates()).toEqual([
+      ['dm:voice:state_update', { conversationId: 'conv-1', userId: 'user-1', selfMute: false, selfDeaf: false }],
+    ]);
+    const lines = warn.mock.calls.filter((args) => String(args[0]).includes('[DMVoice]'));
+    expect(lines).toHaveLength(1);
+    // The parse error's message quotes the stored text: only its name is logged
+    expect(lines[0].join(' ')).toContain('SyntaxError');
+    expect(lines[0].join(' ')).not.toContain('not json');
+    warn.mockRestore();
+  });
+
+  it('a stored state without a mute or a deafen counts as changed too', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    rebindFrom(JSON.stringify({ socketId: 'socket-OLD' }));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: false, rejoin: true });
+
+    expect(stateUpdates()).toEqual([
+      ['dm:voice:state_update', { conversationId: 'conv-1', userId: 'user-1', selfMute: true, selfDeaf: false }],
+    ]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('a rebind that finds the caller gone announces nothing', async () => {
+    mockRedis.get.mockResolvedValueOnce('conv-1');
+    mockRedis.eval.mockResolvedValueOnce(0); // no place left
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: false, rejoin: true });
+
+    expect(stateUpdates()).toEqual([]);
+    expect(socket.emit.mock.calls).toEqual([['dm:voice:ended', { conversationId: 'conv-1', rejoin: true }]]);
+  });
+
+  it('the rebind script hands back the state it replaced and writes nothing for a caller with no place', async () => {
+    rebindFrom(held(false, false));
+
+    await handlers.get('dm:voice:join')!('conv-1', { selfMute: true, selfDeaf: false, rejoin: true });
+
+    const [script] = mockRedis.eval.mock.calls[0] as [string, unknown];
+    // Read and written in one step: a mute landing between a read and the
+    // write could otherwise be announced against a state it never replaced
+    expect(script).toMatch(/local prev = redis\.call\('hget', KEYS\[1\], ARGV\[1\]\)/);
+    expect(script).toMatch(/if not prev then return 0 end/);
+    expect(script).toMatch(/return prev/);
+    expect(script.indexOf('return 0')).toBeLessThan(script.indexOf("redis.call('hset'"));
   });
 });
 
@@ -2261,7 +2412,7 @@ describe('dmVoiceHandler — endDMCall', () => {
       handleDMVoiceEvents(io as any, socket as any);
       vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce(mockConversation as any);
       mockRedis.get.mockResolvedValueOnce('conv-1');
-      mockRedis.eval.mockResolvedValueOnce(1);
+      mockRedis.eval.mockResolvedValueOnce(REBOUND_UNCHANGED);
       mockRedis.hGetAll.mockResolvedValueOnce({ 'user-1': JSON.stringify({ socketId: 'socket-NEW', selfMute: false, selfDeaf: false }) });
       vi.mocked(prisma.user.findMany).mockResolvedValueOnce([mockUser] as any);
       await handlers.get('dm:voice:join')!('conv-1');
