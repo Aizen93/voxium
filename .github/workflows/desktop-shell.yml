@@ -94,6 +94,73 @@ jobs:
             exit 1
           fi
 
+  # The release workflow builds the installers on Windows, macOS and Linux, and
+  # the `check` job above compiled only one of them: a dependency whose build
+  # script needs a C toolchain or a system library could be green here and fail
+  # on release day. This job compiles the shell on the other two platforms.
+  check-unix:
+    name: cargo check (${{ matrix.label }})
+    # The weekly run is for the advisory database; the code has not changed
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-latest
+            label: macOS
+    runs-on: ${{ matrix.os }}
+    # A cold Windows build takes about six minutes and the release builds take
+    # two to nine on each of these; 30 matches the `check` job's limit
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/desktop/src-tauri
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The same packages the release build installs on Linux, through the
+      # bounded, retried script: when every attempt fails the step fails, with
+      # the reason, long before the job limit.
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-latest'
+        timeout-minutes: 15
+        working-directory: .
+        run: >-
+          bash .github/scripts/apt-install.sh
+          libwebkit2gtk-4.1-dev
+          librsvg2-dev
+          patchelf
+          libssl-dev
+          libgtk-3-dev
+          libayatana-appindicator3-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      # Keyed per operating system: the two legs never share a cache
+      - name: Cache Cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/desktop/src-tauri/target
+          key: ${{ runner.os }}-cargo-check-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-check-
+
+      # Formatting, clippy and the tests belong to the Windows job; this one
+      # only proves the shell compiles here. --locked as there.
+      - name: cargo check
+        run: cargo check --locked
+
   # RustSec advisories against the locked tree, every platform's crates
   # included. The policy and every ignored advisory, each with its reason, live
   # in apps/desktop/src-tauri/.cargo/audit.toml, which cargo-audit reads from
