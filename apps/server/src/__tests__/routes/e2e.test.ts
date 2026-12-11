@@ -42,19 +42,22 @@ vi.mock('../../middleware/rateLimiter', () => {
     rateLimitE2EShares: vi.fn(passthrough),
     rateLimitE2EShareAck: vi.fn(passthrough),
     rateLimitE2EScopeStates: passthrough,
-    rateLimitE2EApprove: passthrough,
+    // spied on: a request refused for its password gets its point back
+    rateLimitE2EApprove: vi.fn(passthrough),
+    E2E_APPROVE_NOT_COUNTED_LOCAL: 'e2eApproveNotCounted',
   };
 });
 
-// The proof a device change needs (services/stepUp.ts): this file tests what
-// the routes do with each answer, so the password check and the session read
-// answer what a test sets (proof given, by default). What they read and how
-// the buckets count them is in e2eDeviceBudget.test.ts, on the real module.
+// The proof a device change, or a change of the account's key or backups,
+// needs (services/stepUp.ts): this file tests what the routes do with each
+// answer, so the password check and the session read answer what a test sets
+// (proof given, by default). What they read and how the buckets count them is
+// in e2eProofBudget.test.ts, on the real module.
 const stepUp = vi.hoisted(() => ({
   signedInRecently: vi.fn(),
   requireAccountPassword: vi.fn(),
   checkStepUpPasswordInHandler: vi.fn(),
-  assertDeviceChangeProofHolds: vi.fn(),
+  assertCredentialProofHolds: vi.fn(),
 }));
 vi.mock('../../services/stepUp', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../services/stepUp')>()),
@@ -109,6 +112,7 @@ vi.mock('../../utils/prisma', () => ({
     e2EMessageKeyBackup: {
       count: vi.fn(),
       findMany: vi.fn(),
+      findFirst: vi.fn(),
       updateMany: vi.fn(),
       createMany: vi.fn(),
       deleteMany: vi.fn(),
@@ -127,6 +131,8 @@ import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';
 import {
   DEVICE_REGISTRATION_NOT_COUNTED_LOCAL,
+  E2E_APPROVE_NOT_COUNTED_LOCAL,
+  rateLimitE2EApprove,
   rateLimitE2EDevice,
   rateLimitE2EDeviceAttempt,
   chargeDeviceRevoke,
@@ -134,8 +140,10 @@ import {
   rateLimitE2EShares,
   rateLimitPasswordStepUp,
 } from '../../middleware/rateLimiter';
-import { DevicePasswordRequiredError, PasswordStepUpError, TooManyRequestsError } from '../../utils/errors';
-import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
+import {
+  DevicePasswordRequiredError, KeyChangePasswordRequiredError, PasswordStepUpError, TooManyRequestsError,
+} from '../../utils/errors';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import { LOCK_WAIT_TRANSACTION_OPTIONS, TRANSACTION_CONFLICT_RETRIES } from '../../utils/transactionRetry';
 import { lazyStatement } from '../helpers/lazyStatement';
 
@@ -295,7 +303,7 @@ beforeEach(() => {
   stepUp.signedInRecently.mockResolvedValue(true);
   stepUp.requireAccountPassword.mockResolvedValue(undefined);
   stepUp.checkStepUpPasswordInHandler.mockResolvedValue(undefined);
-  stepUp.assertDeviceChangeProofHolds.mockResolvedValue(undefined);
+  stepUp.assertCredentialProofHolds.mockResolvedValue(undefined);
   vi.mocked(chargeDeviceRevoke).mockResolvedValue(true);
 });
 
@@ -1159,11 +1167,14 @@ describe('E2E routes — a device an account deletion removes while a revoke, an
     const b = makeTestDevice('user-1', DEVICE_B);
     vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(null);
     vi.mocked(prisma.e2EMasterKey.upsert).mockImplementation((() => lazyStatement(ran, 'publish master key', { updatedAt: new Date() })) as any);
-    // DEVICE_B was deleted with the account while the lock waited
-    vi.mocked(prisma.$queryRaw).mockImplementation(((...call: unknown[]) =>
-      lazyStatement(ran, rawSql(call) === SIGN_LOCK_SQL ? 'lock devices' : rawSql(call), [
+    // DEVICE_B was deleted with the account while the lock waited; the
+    // account row itself is still there
+    vi.mocked(prisma.$queryRaw).mockImplementation(((...call: unknown[]) => {
+      if (rawSql(call) === ACCOUNT_LOCK_SQL) return lazyStatement(ran, 'lock account', [{ id: 'user-1' }]);
+      return lazyStatement(ran, rawSql(call) === SIGN_LOCK_SQL ? 'lock devices' : rawSql(call), [
         { id: 'row-a', device_id: DEVICE_A, curve25519_key: a.curve25519Key, ed25519_key: a.ed25519Key },
-      ])) as any);
+      ]);
+    }) as any);
     vi.mocked(prisma.e2EDevice.update).mockImplementation((() => lazyStatement(ran, 'sign device', {})) as any);
     const body = {
       masterKey: master.masterKey,
@@ -1178,8 +1189,9 @@ describe('E2E routes — a device an account deletion removes while a revoke, an
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe(`Unknown device in deviceSignatures: ${DEVICE_B}`);
-    // one locked read for every device to sign, before any device write
-    expect(ran).toEqual(['publish master key', 'lock devices']);
+    // the caller's account row first, then one locked read for every device
+    // to sign, before any device write
+    expect(ran).toEqual(['lock account', 'publish master key', 'lock devices']);
     const lock = vi.mocked(prisma.$queryRaw).mock.calls.find((c) => rawSql(c) === SIGN_LOCK_SQL)!;
     expect(lock.slice(1)).toEqual(['user-1', [DEVICE_B, DEVICE_A]]);
     expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
@@ -1306,7 +1318,7 @@ describe('E2E routes — device lists', () => {
 });
 
 // ─── The device budgets: which bucket each route is behind ──────────────────
-// (what the buckets then do is in e2eDeviceBudget.test.ts, on the real limiter)
+// (what the buckets then do is in e2eProofBudget.test.ts, on the real limiter)
 
 describe('E2E routes — the device budgets', () => {
   beforeEach(() => {
@@ -1376,20 +1388,20 @@ describe('E2E routes — the device budgets', () => {
     // a new device, proven by a recent sign-in
     const fresh = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
     expect(fresh.status).toBe(201);
-    expect(stepUp.assertDeviceChangeProofHolds).toHaveBeenCalledTimes(1);
-    expect(stepUp.assertDeviceChangeProofHolds.mock.calls[0][1]).toEqual({ userId: 'user-1', sid: undefined, admittedVersion: 0, byPassword: false });
+    expect(stepUp.assertCredentialProofHolds).toHaveBeenCalledTimes(1);
+    expect(stepUp.assertCredentialProofHolds.mock.calls[0][1]).toEqual({ userId: 'user-1', sid: undefined, admittedVersion: 0, byPassword: false });
 
     // a new device, proven by the password
-    stepUp.assertDeviceChangeProofHolds.mockClear();
+    stepUp.assertCredentialProofHolds.mockClear();
     const withPassword = await request(createApp()).put('/api/v1/e2e/devices')
       .send({ ...validRegistration(makeTestDevice('user-1', DEVICE_A)), password: 'the account password' });
     expect(withPassword.status).toBe(201);
-    expect(stepUp.assertDeviceChangeProofHolds.mock.calls[0][1]).toMatchObject({ byPassword: true, admittedVersion: 0 });
+    expect(stepUp.assertCredentialProofHolds.mock.calls[0][1]).toMatchObject({ byPassword: true, admittedVersion: 0 });
 
     // a refusal there writes nothing
-    stepUp.assertDeviceChangeProofHolds.mockClear();
+    stepUp.assertCredentialProofHolds.mockClear();
     vi.mocked(prisma.e2EDevice.upsert).mockClear();
-    stepUp.assertDeviceChangeProofHolds.mockRejectedValueOnce(new DevicePasswordRequiredError());
+    stepUp.assertCredentialProofHolds.mockRejectedValueOnce(new DevicePasswordRequiredError());
     const refused = await request(createApp()).put('/api/v1/e2e/devices').send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
     expect(refused.status).toBe(403);
     expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
@@ -1405,7 +1417,7 @@ describe('E2E routes — the device budgets', () => {
     const res = await request(createApp()).put('/api/v1/e2e/devices').send(body);
 
     expect(res.status).toBe(201);
-    expect(stepUp.assertDeviceChangeProofHolds).not.toHaveBeenCalled();
+    expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
   });
 
   it('a registration never runs the step-up middleware (a password is charged inside the handler, when sent)', async () => {
@@ -1609,6 +1621,23 @@ describe('E2E routes — PUT /devices needs the password or a recent sign-in to 
 
     expect(res.status).toBe(500);
     expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('a sign-in found no longer recent under the locks is refused with the device sentence, not the key one', async () => {
+    stepUp.assertCredentialProofHolds.mockImplementation((async (_tx: unknown, _proof: unknown, refuse: () => Error) => {
+      throw refuse();
+    }) as any);
+
+    const res = await send(validRegistration(makeTestDevice('user-1', DEVICE_A)));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe(DEVICE_PASSWORD_REQUIRED_MESSAGE);
+    expect(stepUp.assertCredentialProofHolds).toHaveBeenCalledWith(
+      expect.anything(),
+      { userId: 'user-1', sid: undefined, admittedVersion: 0, byPassword: false },
+      expect.any(Function),
+    );
+    expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
   });
 });
 
@@ -4035,6 +4064,11 @@ function seedMessageKeys(rows: MessageKeyRow[]) {
     return list.map((r) => ({ ...r }));
   }) as any);
 
+  vi.mocked(prisma.e2EMessageKeyBackup.findFirst).mockImplementation((async (args: any) => {
+    const found = rows.find((r) => match(r, args?.where ?? {}));
+    return found ? { ...found } : null;
+  }) as any);
+
   vi.mocked(prisma.e2EMessageKeyBackup.updateMany).mockImplementation((async (args: any) => {
     const matched = rows.filter((r) => match(r, args?.where ?? {}));
     for (const r of matched) Object.assign(r, args.data);
@@ -5259,5 +5293,655 @@ describe('E2E routes — shared secure channel as an E2E context', () => {
     const res = await request(createApp()).get('/api/v1/e2e/devices/user-2');
 
     expect(res.status).toBe(403);
+  });
+});
+
+// ─── The account's key and its backups change only with proof ───────────────
+// What the routes do with each answer of the proof (given by default in this
+// file); the real password check, session read and buckets are exercised in
+// e2eProofBudget.test.ts.
+
+describe("E2E routes — the account's key and its backups are replaced or deleted only with proof", () => {
+  /** The statements of a request in the order they RAN: the account lock, then what follows it. */
+  let ran: string[];
+  /** The approval bucket's mark on each response, read as the response finishes. */
+  let marks: unknown[];
+
+  /** `fn` records `label` in `ran` each time it is called, then answers as before. */
+  function tracked(fn: (...args: any[]) => any, label: string): void {
+    const answer = vi.mocked(fn).getMockImplementation();
+    vi.mocked(fn).mockImplementation(((...args: unknown[]) => {
+      ran.push(label);
+      return answer ? answer(...args) : undefined;
+    }) as any);
+  }
+  /** The account key stored for the caller (null: none published yet). */
+  function storedKey(publicKey: string | null): void {
+    vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(publicKey === null ? null : { publicKey } as any);
+    tracked(prisma.e2EMasterKey.findUnique, 'key read');
+  }
+  /** The proof, asserted again under the account row: holds unless a test says otherwise. */
+  function proofAsserted(): void {
+    stepUp.assertCredentialProofHolds.mockImplementation((async () => { ran.push('proof asserted'); }) as any);
+  }
+  /** The proof found gone under the account row, with the route's own refusal. */
+  function proofGoneUnderTheRow(): void {
+    stepUp.assertCredentialProofHolds.mockImplementation((async (_tx: unknown, _p: unknown, refuse: () => Error) => {
+      ran.push('proof asserted');
+      throw refuse();
+    }) as any);
+  }
+
+  beforeEach(() => {
+    ran = [];
+    marks = [];
+    vi.mocked(prisma.$queryRaw).mockImplementation(((...call: unknown[]) => {
+      if (rawSql(call) === ACCOUNT_LOCK_SQL) return lazyStatement(ran, 'lock account', [{ id: call[1] }]);
+      return defaultQueryRaw(...call);
+    }) as any);
+    vi.mocked(rateLimitE2EApprove).mockImplementation(((_req: any, res: any, next: any) => {
+      res.on('finish', () => marks.push(res.locals[E2E_APPROVE_NOT_COUNTED_LOCAL]));
+      next();
+    }) as any);
+    vi.mocked(prisma.e2EMasterKey.upsert).mockImplementation((async () => {
+      ran.push('key write');
+      return { userId: 'user-1', publicKey: 'x', signature: 'y', updatedAt: UPDATED_AT };
+    }) as any);
+    proofAsserted();
+  });
+  afterEach(() => {
+    vi.mocked(rateLimitE2EApprove).mockImplementation(((_req: any, _res: any, next: any) => next()) as any);
+  });
+
+  describe('PUT /master-key', () => {
+    const master = makeTestMasterKey('user-1');
+    const publish = (extra: object = {}) => request(createApp())
+      .put('/api/v1/e2e/master-key')
+      .send({ masterKey: master.masterKey, masterSignature: master.masterSignature, ...extra });
+
+    it('the first key needs no proof: a session that proves nothing publishes it', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      storedKey(null);
+
+      const res = await publish();
+
+      expect(res.status).toBe(200);
+      expect(ran).toEqual(['lock account', 'key read', 'key write']);
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('the key already published needs no proof, with device signatures too (a device approval)', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      storedKey(master.masterKey);
+      const device = makeTestDevice('user-1', DEVICE_A);
+      signableDevices([
+        { id: 'row-a', deviceId: DEVICE_A, curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key },
+      ]);
+
+      const res = await publish({
+        deviceSignatures: [{ deviceId: DEVICE_A, signature: master.crossSign(DEVICE_A, device.curve25519Key, device.ed25519Key) }],
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.signedDevices).toBe(1);
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('another key from a session that proves nothing is 403 with the one sentence, and nothing is written', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      storedKey('AAAAold');
+      const device = makeTestDevice('user-1', DEVICE_A);
+      signableDevices([
+        { id: 'row-a', deviceId: DEVICE_A, curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key },
+      ]);
+
+      const res = await publish({
+        deviceSignatures: [{ deviceId: DEVICE_A, signature: master.crossSign(DEVICE_A, device.curve25519Key, device.ed25519Key) }],
+      });
+
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ success: false, error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE });
+      expect(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE)
+        .toBe("Your password is required to change your account's encryption key or its backups");
+      // decided on the key read under the account row; no device row is taken
+      expect(ran).toEqual(['lock account', 'key read']);
+      expect(prisma.e2EMasterKey.upsert).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.e2EDeviceRegistry.upsert).not.toHaveBeenCalled();
+      // the session was read before the transaction opened, never under its lock
+      expect(stepUp.signedInRecently).toHaveBeenCalledWith('user-1', undefined);
+      expect(vi.mocked(stepUp.signedInRecently).mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(prisma.$transaction).mock.invocationCallOrder[0]);
+      // a want of proof keeps its point of the approval bucket
+      expect(marks).toEqual([undefined]);
+    });
+
+    it('another key after a recent sign-in: the proof is asserted again under the account row, then the key is replaced', async () => {
+      storedKey('AAAAold');
+
+      const res = await publish();
+
+      expect(res.status).toBe(200);
+      expect(ran).toEqual(['lock account', 'key read', 'proof asserted', 'key write']);
+      expect(stepUp.assertCredentialProofHolds).toHaveBeenCalledWith(
+        expect.anything(),
+        { userId: 'user-1', sid: undefined, admittedVersion: 0, byPassword: false },
+        expect.any(Function),
+      );
+      const refusal = vi.mocked(stepUp.assertCredentialProofHolds).mock.calls[0][2]();
+      expect(refusal).toBeInstanceOf(KeyChangePasswordRequiredError);
+      expect(prisma.e2EDevice.updateMany).toHaveBeenCalledWith({ where: { userId: 'user-1' }, data: { masterSignature: null } });
+      expect(prisma.e2EMessageKeyBackup.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user-1' } });
+    });
+
+    it('another key with the password: checked before the transaction, asserted as a password proof, stored nowhere', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      storedKey('AAAAold');
+
+      const res = await publish({ password: 'correct horse' });
+
+      expect(res.status).toBe(200);
+      expect(stepUp.checkStepUpPasswordInHandler).toHaveBeenCalledWith(expect.anything(), 'correct horse');
+      expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+      expect(vi.mocked(stepUp.checkStepUpPasswordInHandler).mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(prisma.$transaction).mock.invocationCallOrder[0]);
+      expect(vi.mocked(stepUp.assertCredentialProofHolds).mock.calls[0][1]).toMatchObject({ byPassword: true });
+      expect(prisma.e2EMasterKey.upsert).toHaveBeenCalledWith({
+        where: { userId: 'user-1' },
+        create: { userId: 'user-1', publicKey: master.masterKey, signature: master.masterSignature },
+        update: { publicKey: master.masterKey, signature: master.masterSignature },
+      });
+      expect(JSON.stringify(res.body)).not.toContain('correct horse');
+    });
+
+    it('a proof found gone under the account row is the 403, and nothing is written', async () => {
+      storedKey('AAAAold');
+      proofGoneUnderTheRow();
+
+      const res = await publish();
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+      expect(ran).toEqual(['lock account', 'key read', 'proof asserted']);
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('a wrong password is its 400 before any transaction, even for the key already published, and gets its point back', async () => {
+      storedKey(master.masterKey);
+      stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new PasswordStepUpError());
+
+      const res = await publish({ password: 'not it' });
+
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({ success: false, error: 'Password is incorrect' });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(marks).toEqual([true]);
+    });
+
+    it("the step-up bucket's 429 gets its point of the approval bucket back too", async () => {
+      storedKey('AAAAold');
+      stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new TooManyRequestsError(60));
+
+      const res = await publish({ password: 'one more guess' });
+
+      expect(res.status).toBe(429);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(marks).toEqual([true]);
+    });
+
+    it('a password that is not a non-empty string is 400 "Password is required" before anything; null reads as none', async () => {
+      storedKey(null);
+      for (const password of ['', 42, ['pw'], { pw: 1 }, true]) {
+        const res = await publish({ password });
+        expect(res.status, JSON.stringify(password)).toBe(400);
+        expect(res.body.error).toBe('Password is required');
+      }
+      expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+
+      expect((await publish({ password: null })).status).toBe(200);
+    });
+
+    it('an account deleted since the request was admitted is 404 User, and nothing is read or written', async () => {
+      storedKey(null);
+      vi.mocked(prisma.$queryRaw).mockImplementation(((...call: unknown[]) =>
+        lazyStatement(ran, 'lock account', [])) as any);
+
+      const res = await publish();
+
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('User not found');
+      expect(ran).toEqual(['lock account']);
+      expect(prisma.e2EMasterKey.upsert).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PUT /backup', () => {
+    const write = (body: object) => request(createApp()).put('/api/v1/e2e/backup').send(body);
+    function backups(rows: BackupRow[]): BackupRow[] {
+      const store = seedBackups(rows);
+      tracked(prisma.e2EKeyBackup.findUnique, 'backup read');
+      tracked(prisma.e2EKeyBackup.upsert, 'backup write');
+      return store;
+    }
+
+    it('the first blob, and the blob already stored, need no proof', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const store = backups([]);
+
+      expect((await write({ blob: BACKUP_BLOB })).status).toBe(200);
+      expect((await write({ blob: BACKUP_BLOB })).status).toBe(200);
+
+      expect(ran).toEqual(['lock account', 'backup read', 'backup write', 'lock account', 'backup read', 'backup write']);
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(store).toEqual([expect.objectContaining({ userId: 'user-1', blob: BACKUP_BLOB })]);
+    });
+
+    it('another blob from a session that proves nothing is 403, and the stored blob stays', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const store = backups([backupRow('user-1', OTHER_BLOB)]);
+
+      const res = await write({ blob: BACKUP_BLOB });
+
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({ success: false, error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE });
+      expect(ran).toEqual(['lock account', 'backup read']);
+      expect(store[0].blob).toBe(OTHER_BLOB);
+      expect(marks).toEqual([undefined]);
+    });
+
+    it('another blob after a recent sign-in, or with the password, replaces it once the proof is asserted again', async () => {
+      const store = backups([backupRow('user-1', OTHER_BLOB)]);
+
+      expect((await write({ blob: BACKUP_BLOB })).status).toBe(200);
+      expect(ran).toEqual(['lock account', 'backup read', 'proof asserted', 'backup write']);
+      expect(store[0].blob).toBe(BACKUP_BLOB);
+
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const res = await write({ blob: OTHER_BLOB, password: 'correct horse' });
+      expect(res.status).toBe(200);
+      expect(stepUp.checkStepUpPasswordInHandler).toHaveBeenCalledWith(expect.anything(), 'correct horse');
+      expect(vi.mocked(stepUp.assertCredentialProofHolds).mock.calls[1][1]).toMatchObject({ byPassword: true });
+      expect(store[0].blob).toBe(OTHER_BLOB);
+      // the row holds the blob, and nothing else of the body
+      expect(prisma.e2EKeyBackup.upsert).toHaveBeenLastCalledWith(expect.objectContaining({
+        create: { userId: 'user-1', blob: OTHER_BLOB }, update: { blob: OTHER_BLOB },
+      }));
+    });
+
+    it('a proof found gone under the account row is the 403, and the stored blob stays', async () => {
+      const store = backups([backupRow('user-1', OTHER_BLOB)]);
+      proofGoneUnderTheRow();
+
+      const res = await write({ blob: BACKUP_BLOB });
+
+      expect(res.status).toBe(403);
+      expect(store[0].blob).toBe(OTHER_BLOB);
+    });
+
+    it('a wrong password is its 400 before any transaction and gets its point back; a bad blob is 400 before the password', async () => {
+      backups([]);
+      stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new PasswordStepUpError());
+
+      expect((await write({ blob: '', password: 'not it' })).status).toBe(400);
+      expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+
+      const res = await write({ blob: BACKUP_BLOB, password: 'not it' });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Password is incorrect');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(marks).toEqual([undefined, true]);
+    });
+
+    it('an account deleted since the request was admitted is 404 User', async () => {
+      backups([]);
+      vi.mocked(prisma.$queryRaw).mockImplementation((() => lazyStatement(ran, 'lock account', [])) as any);
+
+      const res = await write({ blob: BACKUP_BLOB });
+
+      expect(res.status).toBe(404);
+      expect(ran).toEqual(['lock account']);
+    });
+  });
+
+  describe('DELETE /backup', () => {
+    const remove = (body?: object) => request(createApp()).delete('/api/v1/e2e/backup').send(body ?? {});
+    function backups(rows: BackupRow[]): BackupRow[] {
+      const store = seedBackups(rows);
+      tracked(prisma.e2EKeyBackup.findUnique, 'backup read');
+      tracked(prisma.e2EKeyBackup.deleteMany, 'backup delete');
+      return store;
+    }
+
+    it('with nothing stored, nothing is deleted and no proof is needed', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      backups([backupRow('user-9', OTHER_BLOB)]);
+
+      const res = await remove();
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ deleted: false });
+      expect(ran).toEqual(['lock account', 'backup read']);
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+    });
+
+    it('a stored blob, from a session that proves nothing, is 403 and stays', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const store = backups([backupRow('user-1', BACKUP_BLOB)]);
+
+      const res = await remove();
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+      expect(store).toHaveLength(1);
+      expect(marks).toEqual([undefined]);
+    });
+
+    it('a stored blob is deleted with the password, once the proof is asserted again under the account row', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const store = backups([backupRow('user-1', BACKUP_BLOB)]);
+
+      const res = await remove({ password: 'correct horse' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ deleted: true });
+      expect(ran).toEqual(['lock account', 'backup read', 'proof asserted', 'backup delete']);
+      expect(stepUp.checkStepUpPasswordInHandler).toHaveBeenCalledWith(expect.anything(), 'correct horse');
+      expect(store).toEqual([]);
+    });
+
+    it('a proof found gone under the account row is the 403, and the blob stays', async () => {
+      const store = backups([backupRow('user-1', BACKUP_BLOB)]);
+      proofGoneUnderTheRow();
+
+      expect((await remove()).status).toBe(403);
+      expect(store).toHaveLength(1);
+    });
+
+    it('a wrong password is its 400 before any transaction, with nothing stored too, and gets its point back', async () => {
+      backups([]);
+      stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new PasswordStepUpError());
+
+      const res = await remove({ password: 'not it' });
+
+      expect(res.status).toBe(400);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(marks).toEqual([true]);
+    });
+  });
+
+  describe('DELETE /message-keys', () => {
+    const remove = (body?: object) => request(createApp()).delete('/api/v1/e2e/message-keys').send(body ?? {});
+    function messageKeys(rows: MessageKeyRow[]): MessageKeyRow[] {
+      const store = seedMessageKeys(rows);
+      tracked(prisma.e2EMessageKeyBackup.findFirst, 'history read');
+      tracked(prisma.e2EMessageKeyBackup.deleteMany, 'history delete');
+      return store;
+    }
+
+    it('with nothing stored, nothing is deleted and no proof is needed (what a 2.1.x client meets after its reset)', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      messageKeys([mkRow(1, 'user-9')]);
+
+      const res = await remove();
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ deleted: 0 });
+      expect(ran).toEqual(['lock account', 'history read']);
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+    });
+
+    it('stored rows, from a session that proves nothing, are 403 and stay', async () => {
+      stepUp.signedInRecently.mockResolvedValue(false);
+      const store = messageKeys([mkRow(1, 'user-1'), mkRow(2, 'user-1')]);
+
+      const res = await remove();
+
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+      expect(store).toHaveLength(2);
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('stored rows are deleted after a recent sign-in, once the proof is asserted again under the account row', async () => {
+      const store = messageKeys([mkRow(1, 'user-1'), mkRow(2, 'user-9'), mkRow(3, 'user-1')]);
+
+      const res = await remove();
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toEqual({ deleted: 2 });
+      expect(ran).toEqual(['lock account', 'history read', 'proof asserted', 'history delete']);
+      expect(store).toEqual([expect.objectContaining({ userId: 'user-9' })]);
+    });
+
+    it('keeps its own limiter: a wrong password is 400 and the approval bucket is not involved', async () => {
+      messageKeys([mkRow(1, 'user-1')]);
+      stepUp.checkStepUpPasswordInHandler.mockRejectedValue(new PasswordStepUpError());
+
+      const res = await remove({ password: 'not it' });
+
+      expect(res.status).toBe(400);
+      expect(rateLimitE2EShares).toHaveBeenCalledTimes(1);
+      expect(rateLimitE2EApprove).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
+});
+
+// ─── Keys and signatures only in their canonical form ───────────────────────
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/**
+ * The same bytes in a form no client takes: the last character's spare bits
+ * set. Node's Buffer decodes it to exactly the bytes of the canonical string,
+ * which is what let it through before.
+ */
+function nonCanonical(b64: string): string {
+  const variant = b64.slice(0, -1) + B64_ALPHABET[B64_ALPHABET.indexOf(b64.slice(-1)) | 1];
+  expect(variant).not.toBe(b64);
+  expect(Buffer.from(variant, 'base64').equals(Buffer.from(b64, 'base64'))).toBe(true);
+  return variant;
+}
+
+describe('E2E routes — keys and signatures are taken only in their canonical form', () => {
+  type TestDevice = ReturnType<typeof makeTestDevice>;
+  const randomKey = () => unpadded(randomBytes(32).toString('base64'));
+
+  /** A registration whose every signature is made over the strings it carries, whatever their form. */
+  function registrationOver(d: TestDevice, curve25519Key: string, ed25519Key: string, otkKey = randomKey()) {
+    const preKey = (keyId: string, key: string) =>
+      ({ keyId, key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, curve25519Key, keyId, key)) });
+    return {
+      deviceId: DEVICE_A,
+      curve25519Key,
+      ed25519Key,
+      deviceSignature: d.signRaw(e2eDeviceCanonical('user-1', DEVICE_A, curve25519Key, ed25519Key)),
+      oneTimeKeys: [preKey('AAAAAQ', otkKey), preKey('AAAAAg', randomKey())],
+      fallbackKey: preKey('AAAAAw', randomKey()),
+    };
+  }
+
+  describe('PUT /devices', () => {
+    beforeEach(() => {
+      storedDevice(null);
+      vi.mocked(prisma.e2EDevice.count).mockResolvedValue(0);
+      vi.mocked(prisma.e2EDevice.upsert).mockResolvedValue({ id: 'dev-1', updatedAt: new Date('2026-12-07') } as any);
+    });
+
+    it('registers what the cases below change, in its canonical form', async () => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      const res = await request(createApp()).put('/api/v1/e2e/devices').send(registrationOver(d, d.curve25519Key, d.ed25519Key));
+      expect(res.status).toBe(201);
+    });
+
+    const cases: Array<[string, (d: TestDevice) => object, string]> = [
+      ['the curve25519 key', (d) => registrationOver(d, nonCanonical(d.curve25519Key), d.ed25519Key), 'Invalid curve25519Key'],
+      ['the ed25519 key', (d) => registrationOver(d, d.curve25519Key, nonCanonical(d.ed25519Key)), 'Invalid ed25519Key'],
+      ['the device signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        return { ...body, deviceSignature: nonCanonical(body.deviceSignature) };
+      }, 'Invalid deviceSignature'],
+      ['a one-time key', (d) => registrationOver(d, d.curve25519Key, d.ed25519Key, nonCanonical(randomKey())), 'oneTimeKey: invalid key'],
+      ['a one-time key\'s signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        const [first, ...rest] = body.oneTimeKeys;
+        return { ...body, oneTimeKeys: [{ ...first, signature: nonCanonical(first.signature) }, ...rest] };
+      }, 'oneTimeKey: invalid signature'],
+      ['the fallback key', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        const key = nonCanonical(randomKey());
+        return {
+          ...body,
+          fallbackKey: { keyId: 'AAAAAw', key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, d.curve25519Key, 'AAAAAw', key)) },
+        };
+      }, 'fallbackKey: invalid key'],
+      ['the fallback key\'s signature', (d) => {
+        const body = registrationOver(d, d.curve25519Key, d.ed25519Key);
+        return { ...body, fallbackKey: { ...body.fallbackKey, signature: nonCanonical(body.fallbackKey.signature) } };
+      }, 'fallbackKey: invalid signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing read or written', async (_, build, error) => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      const res = await request(createApp()).put('/api/v1/e2e/devices').send(build(d));
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.findUnique).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
+      expect(prisma.e2EOneTimeKey.createMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /devices/me/keys', () => {
+    const preKey = (d: TestDevice, keyId: string, key: string) =>
+      ({ keyId, key, signature: d.signRaw(e2eKeyCanonical('user-1', DEVICE_A, d.curve25519Key, keyId, key)) });
+
+    const cases: Array<[string, (d: TestDevice) => object, string]> = [
+      ['a one-time key', (d) => ({ oneTimeKeys: [preKey(d, 'N1', nonCanonical(randomKey()))] }), 'oneTimeKey: invalid key'],
+      ['a one-time key\'s signature', (d) => {
+        const k = preKey(d, 'N1', randomKey());
+        return { oneTimeKeys: [{ ...k, signature: nonCanonical(k.signature) }] };
+      }, 'oneTimeKey: invalid signature'],
+      ['the fallback key', (d) => ({ fallbackKey: preKey(d, 'F1', nonCanonical(randomKey())) }), 'fallbackKey: invalid key'],
+      ['the fallback key\'s signature', (d) => {
+        const k = preKey(d, 'F1', randomKey());
+        return { fallbackKey: { ...k, signature: nonCanonical(k.signature) } };
+      }, 'fallbackKey: invalid signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing written', async (_, build, error) => {
+      const d = makeTestDevice('user-1', DEVICE_A);
+      vi.mocked(prisma.e2EDevice.findUnique).mockResolvedValue({
+        id: 'dev-1', curve25519Key: d.curve25519Key, ed25519Key: d.ed25519Key,
+      } as any);
+      const res = await request(createApp()).post('/api/v1/e2e/devices/me/keys').send({ deviceId: DEVICE_A, ...build(d) });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EOneTimeKey.createMany).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('PUT /master-key', () => {
+    beforeEach(() => {
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(null);
+      vi.mocked(prisma.e2EMasterKey.upsert).mockResolvedValue({ updatedAt: new Date('2026-12-07T00:00:00Z') } as any);
+    });
+
+    const cases: Array<[string, () => object, string]> = [
+      ['the key', () => {
+        const master = makeTestMasterKey('user-1');
+        const masterKey = nonCanonical(master.masterKey);
+        return { masterKey, masterSignature: master.signRaw(e2eMasterCanonical('user-1', masterKey)) };
+      }, 'Invalid masterKey'],
+      ['its self-signature', () => {
+        const master = makeTestMasterKey('user-1');
+        return { masterKey: master.masterKey, masterSignature: nonCanonical(master.masterSignature) };
+      }, 'Invalid masterSignature'],
+      ['a device signature', () => {
+        const master = makeTestMasterKey('user-1');
+        const device = makeTestDevice('user-1', DEVICE_A);
+        signableDevices([{ id: 'row-a', deviceId: DEVICE_A, curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key }]);
+        const signature = nonCanonical(master.crossSign(DEVICE_A, device.curve25519Key, device.ed25519Key));
+        return { masterKey: master.masterKey, masterSignature: master.masterSignature, deviceSignatures: [{ deviceId: DEVICE_A, signature }] };
+      }, 'Invalid deviceSignatures[0].signature'],
+    ];
+
+    it.each(cases)('refuses %s in another form: 400, nothing read or written', async (_, build, error) => {
+      const res = await request(createApp()).put('/api/v1/e2e/master-key').send(build());
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+      expect(stepUp.signedInRecently).not.toHaveBeenCalled();
+      expect(stepUp.checkStepUpPasswordInHandler).not.toHaveBeenCalled();
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.e2EMasterKey.upsert).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
+    });
+
+    it('the published key sent again with its signature is answered as before, and its stored signature is not written again', async () => {
+      const master = makeTestMasterKey('user-1');
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue(
+        { publicKey: master.masterKey, signature: master.masterSignature } as any,
+      );
+
+      const res = await request(createApp())
+        .put('/api/v1/e2e/master-key')
+        .send({ masterKey: master.masterKey, masterSignature: master.masterSignature });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({ masterKey: master.masterKey, masterSignature: master.masterSignature, signedDevices: 0 });
+      expect(stepUp.signedInRecently).toHaveBeenCalled();
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EMasterKey.upsert).toHaveBeenCalledWith(expect.objectContaining({
+        where: { userId: 'user-1' },
+        update: { publicKey: master.masterKey },
+      }));
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+      expect(prisma.e2EMessageKeyBackup.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('a stored signature that does not verify (written before the canonical rule) is repaired by the one sent', async () => {
+      const master = makeTestMasterKey('user-1');
+      // the same bytes as the valid signature, stored in the form no client takes
+      const stored = nonCanonical(master.masterSignature);
+      vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue({ publicKey: master.masterKey, signature: stored } as any);
+
+      const res = await request(createApp())
+        .put('/api/v1/e2e/master-key')
+        .send({ masterKey: master.masterKey, masterSignature: master.masterSignature });
+
+      expect(res.status).toBe(200);
+      expect(prisma.e2EMasterKey.upsert).toHaveBeenCalledWith(expect.objectContaining({
+        update: { publicKey: master.masterKey, signature: master.masterSignature },
+      }));
+      // still the same key: nothing is cleared and no proof is asked
+      expect(stepUp.assertCredentialProofHolds).not.toHaveBeenCalled();
+      expect(prisma.e2EDevice.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  it('POST /devices/:deviceId/signature refuses a cross-signature in another form: 400, nothing read or written', async () => {
+    const master = makeTestMasterKey('user-1');
+    const device = makeTestDevice('user-1', DEVICE_B);
+    storedDevice({ id: 'row-b', curve25519Key: device.curve25519Key, ed25519Key: device.ed25519Key });
+    vi.mocked(prisma.e2EMasterKey.findUnique).mockResolvedValue({ publicKey: master.masterKey } as any);
+
+    const res = await request(createApp())
+      .post(`/api/v1/e2e/devices/${DEVICE_B}/signature`)
+      .send({ signature: nonCanonical(master.crossSign(DEVICE_B, device.curve25519Key, device.ed25519Key)) });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Invalid signature');
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.e2EDevice.update).not.toHaveBeenCalled();
   });
 });

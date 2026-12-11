@@ -187,8 +187,8 @@ export async function deleteUserAccount(userId: string, opts: { reason: string; 
  *  2. the secure channels, FOR UPDATE, in id order;
  *  3. the key shares and the rest of the account's E2E material;
  *  4. the account row (FOR UPDATE), then the member rows committed since
- *     step 1 (a second DELETE), then the account's device-registry row a
- *     second time;
+ *     step 1 (a second DELETE), then the account's device-registry row and
+ *     its master-key row a second time;
  *  5. the account's direct conversations: (5a) every row FOR UPDATE in id
  *     order, then (5b) what becomes of each: kept for the other person (the
  *     account's messages there rewritten to placeholders, each row before
@@ -236,25 +236,27 @@ export async function deleteUserAccount(userId: string, opts: { reason: string; 
  *    row has none, hence the second delete. The registration takes the
  *    account row and the registry row in this same order. But this step
  *    takes the registry row BEFORE the device rows its user delete reaches
- *    through the cascade, while three E2E writers that never take the
- *    account row take a device row and then the registry row: a revoke
- *    (DELETE /e2e/devices/me/:deviceId), the master-key publication with
- *    device signatures (PUT /e2e/master-key, which the stock client sends
- *    right after a first registration) and a device approval (POST
+ *    through the cascade, while two E2E writers that never take the account
+ *    row take a device row and then the registry row: a revoke (DELETE
+ *    /e2e/devices/me/:deviceId) and a device approval (POST
  *    /e2e/devices/:deviceId/signature). On a device registered after step
  *    3, each can close a cycle with this step: PostgreSQL aborts one side,
- *    and all four run under retryOnTransactionConflict (this one retried
- *    whole ends clean). Each of the three reads the device row under a lock,
+ *    and all three run under retryOnTransactionConflict (this one retried
+ *    whole ends clean). Each of the two reads the device row under a lock,
  *    so one that waited for this transaction, or runs again after it
- *    committed, finds the device gone and answers as for a missing one (404,
- *    or 400 for a device named in the master-key publication's
- *    signatures).
+ *    committed, finds the device gone and answers as for a missing one.
+ *  - in 4, the master-key row after the account row, for the same reason:
+ *    the master-key publication (PUT /e2e/master-key) takes the account row
+ *    first and the master-key row after it, so a publication that committed
+ *    between steps 3 and 4 (a first key, which step 3 could not see) is
+ *    covered, and none can write the row once this transaction holds the
+ *    account row (one that waits for it then finds no account, 404 User).
+ *    Step 3 takes the master-key row before the account row, the opposite
+ *    order: the two can close a cycle, and both retry.
  * What #114 (foreign keys from the E2E tables to the account) still leaves
- * open: a master-key publication that waited on step 3's delete inserts a
- * master-key row and a registry row once this commits; a key share
- * addressed to a device created after step 3 survives the account; and a
- * master transfer likewise. None of those writers takes the account row, so
- * a second delete here cannot cover them.
+ * open: a key share addressed to a device created after step 3 survives the
+ * account, and a master transfer likewise. Neither writer takes the account
+ * row, so a second delete here cannot cover them.
  *  - 2 before 3: a member's removal from one secure channel
  *    (removeSecureMember) locks the channel, then deletes the key shares
  *    addressed to that member there. With the purge first (as this
@@ -641,6 +643,10 @@ function runAccountDeletionTransaction(
     // Its device rows go with the user delete; this row has no key to the
     // account. Under the account row lock, no registration can write it again.
     await tx.e2EDeviceRegistry.deleteMany({ where: { userId } });
+    // Likewise the master-key row a publication committed since step 3 (a
+    // first key, which needs no device row): the publication takes the
+    // account row first too, so none can write it again from here on.
+    await tx.e2EMasterKey.deleteMany({ where: { userId } });
     // With the flag on, the reports filed by or about the account are kept
     // without their link to it (step 6 of the lock order above), between
     // the conversations' lock (5a) and what is done in them (5b), so that no

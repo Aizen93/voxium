@@ -86,6 +86,8 @@ const txSpaceUpdate = vi.fn();
 // The second delete of the account's device-registry row, under the account
 // row lock: recorded when it RUNS (a dropped await would remove it silently)
 const txRegistryDelete = vi.fn();
+// Likewise the second delete of the account's master-key row
+const txMasterKeyDelete = vi.fn();
 const SECURE_REMOVAL = {
   userId: 'u-1',
   deleted: [{ channelId: 'sec-own', serverId: 's-1', memberIds: ['u-1', 'u-2'] }],
@@ -120,6 +122,7 @@ beforeEach(() => {
   announceSecure.mockImplementation(async () => { order.push('secure:notices'); });
   purgeE2E.mockImplementation(async () => { order.push('e2e'); });
   txRegistryDelete.mockImplementation(() => lazyStatement(order, 'registry:since', { count: 0 }));
+  txMasterKeyDelete.mockImplementation(() => lazyStatement(order, 'master-key:since', { count: 0 }));
   prismaMock.user.delete.mockImplementation(async () => { order.push('delete'); return {}; });
   // one statement per space, after the commit: named by its space in the order log
   prismaMock.server.updateMany.mockImplementation(async (args: { where: { id: unknown } }) => { order.push(`count:${String(args.where.id)}`); return { count: 1 }; });
@@ -130,6 +133,7 @@ beforeEach(() => {
       server: { updateMany: txSpaceUpdate },
       serverMember: prismaMock.serverMember,
       e2EDeviceRegistry: { deleteMany: txRegistryDelete },
+      e2EMasterKey: { deleteMany: txMasterKeyDelete },
       $queryRaw: prismaMock.$queryRaw,
     });
     order.push('txn:end');
@@ -161,7 +165,7 @@ describe('deleteUserAccount', () => {
       'left:s-1', 'left:s-2', 'force:logout', 'disconnect:local', 'disconnect',
       'flag:account_deletion_keeps_conversations', 'flag:account_deletion_keeps_reports',
       'attachment-keys', 'attachment-keys',
-      'txn:start', 'memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'conversations', 'delete', 'txn:end',
+      'txn:start', 'memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'conversations', 'delete', 'txn:end',
       'force:logout', 'disconnect:local', 'disconnect', 'secure:notices', 's3',
     ]);
     // the member counts move once the transaction has committed, a space at a
@@ -219,7 +223,7 @@ describe('deleteUserAccount', () => {
       await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
 
       const inTx = order.slice(order.indexOf('txn:start') + 1, order.indexOf('txn:end'));
-      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'conversations', 'delete']);
+      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'conversations', 'delete']);
       expect(txRegistryDelete).toHaveBeenCalledTimes(1);
       expect(txRegistryDelete).toHaveBeenCalledWith({ where: { userId: 'u-1' } });
     });
@@ -234,7 +238,46 @@ describe('deleteUserAccount', () => {
         expect(txRegistryDelete).toHaveBeenCalledTimes(2);
         // the committed attempt: account row, member rows since, registry row, user delete
         const lastAttempt = order.slice(order.lastIndexOf('txn:start') + 1, order.lastIndexOf('txn:end'));
-        expect(lastAttempt).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'conversations', 'delete']);
+        expect(lastAttempt).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'conversations', 'delete']);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('a master-key row committed after the E2E purge (the account publishing its first key meanwhile)', () => {
+    // A publication takes the account row first and the master-key row after
+    // it; the row has no key to the account. Under the account row lock no
+    // publication can write it again, so the second delete there covers the
+    // window between the purge and that lock.
+    it('is deleted a second time under the account row lock, after the registry row and before the user delete (recorded when each statement runs)', async () => {
+      let deletes = 0;
+      prismaMock.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+        if (/FROM users/.test(strings.join('?'))) return lazyStatement(order, 'lock:account', [{ id: 'u-1' }]);
+        const first = deletes++ === 0;
+        return lazyStatement(order, first ? 'memberships' : 'memberships:since', first ? [{ server_id: 's-1' }, { server_id: 's-2' }] : []);
+      });
+      prismaMock.user.delete.mockImplementation(() => lazyStatement(order, 'delete', {}));
+
+      await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
+
+      const inTx = order.slice(order.indexOf('txn:start') + 1, order.indexOf('txn:end'));
+      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'conversations', 'delete']);
+      expect(txMasterKeyDelete).toHaveBeenCalledTimes(1);
+      expect(txMasterKeyDelete).toHaveBeenCalledWith({ where: { userId: 'u-1' } });
+    });
+
+    it('an attempt aborted on the user delete is run again whole, the second master-key delete included', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      prismaMock.user.delete.mockRejectedValueOnce(Object.assign(new Error('deadlock'), { code: 'P2034' }));
+      try {
+        await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
+
+        expect(prismaMock.$transaction).toHaveBeenCalledTimes(2);
+        expect(txMasterKeyDelete).toHaveBeenCalledTimes(2);
+        const lastAttempt = order.slice(order.lastIndexOf('txn:start') + 1, order.lastIndexOf('txn:end'));
+        expect(lastAttempt).toContain('master-key:since');
+        expect(lastAttempt.indexOf('lock:account')).toBeLessThan(lastAttempt.indexOf('master-key:since'));
       } finally {
         warn.mockRestore();
       }
@@ -333,6 +376,7 @@ describe('deleteUserAccount', () => {
         user: { delete: vi.fn(async () => { txOrder.push('delete'); return {}; }) },
         server: { updateMany: vi.fn(), update: vi.fn() },
         e2EDeviceRegistry: { deleteMany: vi.fn(() => lazyStatement(txOrder, 'registry:since', { count: 0 })) },
+        e2EMasterKey: { deleteMany: vi.fn(() => lazyStatement(txOrder, 'master-key:since', { count: 0 })) },
         $executeRaw: vi.fn(),
       };
       removeSecure.mockImplementation(async () => { txOrder.push('secure'); return SECURE_REMOVAL; });
@@ -349,7 +393,7 @@ describe('deleteUserAccount', () => {
       await deleteUserAccount('u-1', { reason: 'bye', logPrefix: '[T]' });
       await vi.waitFor(() => expect(prismaMock.server.updateMany).toHaveBeenCalledTimes(2));
 
-      expect(txOrder).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'delete']);
+      expect(txOrder).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'delete']);
       // the conversations step runs on the transaction's own client (it names no space either)
       expect(settle).toHaveBeenCalledWith(tx, 'u-1', { keep: false });
       expect(tx.user.delete).toHaveBeenCalledWith({ where: { id: 'u-1' } });
@@ -963,7 +1007,7 @@ describe('deleteUserAccount', () => {
       expect(settleReports).not.toHaveBeenCalled();
       expect(lockConversations).not.toHaveBeenCalled();
       const inTx = order.slice(order.indexOf('txn:start') + 1, order.indexOf('txn:end'));
-      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'conversations', 'delete']);
+      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'conversations', 'delete']);
       // the raw statements of the transaction: the two member-row deletes and
       // the account lock, nothing more
       expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(3);
@@ -979,7 +1023,7 @@ describe('deleteUserAccount', () => {
       expect(settleReports).toHaveBeenCalledTimes(1);
       expect(settleReports).toHaveBeenCalledWith(expect.objectContaining({ $queryRaw: prismaMock.$queryRaw }), ['u-1']);
       const inTx = order.slice(order.indexOf('txn:start') + 1, order.indexOf('txn:end'));
-      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'lock:conversations', 'reports', 'conversations', 'delete']);
+      expect(inTx).toEqual(['memberships', 'secure', 'e2e', 'lock:account', 'memberships:since', 'registry:since', 'master-key:since', 'lock:conversations', 'reports', 'conversations', 'delete']);
     });
 
     it('the flag is read ONCE per deletion, before the transaction, and the step runs again in every attempt', async () => {

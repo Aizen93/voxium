@@ -1,4 +1,5 @@
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { E2E_KEY_B64_RE, E2E_SIGNATURE_B64_RE } from '@voxium/shared';
 import { describeCaughtError } from './loggableError';
 
 // DER prefix for a raw 32-byte Ed25519 public key wrapped as SPKI
@@ -12,8 +13,16 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
  * uploads — the authoritative verification happens on clients (spec §4);
  * this only stops broken/malicious clients from publishing key material that
  * every peer would reject.
+ *
+ * The key and the signature are taken only in their canonical form
+ * (E2E_KEY_B64_RE, E2E_SIGNATURE_B64_RE): Buffer decodes a string whose last
+ * character carries non-zero spare bits to the same bytes as the canonical
+ * one, which every client refuses, so a signature that verifies here would
+ * read as missing everywhere else.
  */
 export function verifyEd25519Signature(publicKeyB64: string, message: string, signatureB64: string): boolean {
+  if (typeof publicKeyB64 !== 'string' || !E2E_KEY_B64_RE.test(publicKeyB64)) return false;
+  if (typeof signatureB64 !== 'string' || !E2E_SIGNATURE_B64_RE.test(signatureB64)) return false;
   try {
     const rawKey = Buffer.from(publicKeyB64, 'base64');
     if (rawKey.length !== 32) return false;
