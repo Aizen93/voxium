@@ -23,6 +23,15 @@ updates:
       default-days: 3
     open-pull-requests-limit: 5
     groups:
+      # The media server and its client come in a pull request of their own:
+      # a change of either is a voice change, heard on a voice channel, a
+      # direct call and a screen share before it merges, and grouped with the
+      # rest it held every other production update back with it. Listed
+      # before `production`, because a dependency joins the first group that
+      # matches it.
+      voice:
+        patterns: ["mediasoup", "mediasoup-client"]
+        update-types: [minor, patch]
       production:
         dependency-type: production
         update-types: [minor, patch]
