@@ -5,7 +5,7 @@ import axios from 'axios';
 import { Trash2 } from 'lucide-react';
 import { E2E_DEVICE_ID_RE, type E2EDeviceRevokeRequest } from '@voxium/shared';
 import { api } from '../../services/api';
-import { DeviceRevokeConfirm } from './DeviceRevokeConfirm';
+import { PasswordConfirm } from './PasswordConfirm';
 import { useAuthStore } from '../../stores/authStore';
 import { shortDeviceId } from '../../utils/deviceId';
 import { formatDate } from '../../utils/formatDate';
@@ -260,7 +260,11 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
                   )}
                 </div>
                 {confirming && (
-                  <DeviceRevokeConfirm
+                  <PasswordConfirm
+                    title={t('e2e.revokeDevice')}
+                    text={t('e2e.revokeConfirm')}
+                    testIdPrefix="e2e-revoke"
+                    failureText={t('e2e.revokeFailed')}
                     confirmTestId="e2e-device-limit-confirm"
                     onCancel={() => cancelConfirm(device.deviceId)}
                     onConfirm={(password) => confirmRevoke(device.deviceId, password)}

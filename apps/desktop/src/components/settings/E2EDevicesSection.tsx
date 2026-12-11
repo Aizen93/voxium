@@ -4,7 +4,12 @@ import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 import { createPortal, flushSync } from 'react-dom';
 import { ShieldCheck, ShieldAlert, Laptop2, Trash2, KeyRound, Copy, Check } from 'lucide-react';
 import { clsx } from 'clsx';
-import { useE2EStore, E2ELinkingCodeUnknownError, type E2ELinkableDevice } from '../../stores/e2eStore';
+import {
+  useE2EStore,
+  E2ELinkingCodeUnknownError,
+  isKeyChangePasswordRequired,
+  type E2ELinkableDevice,
+} from '../../stores/e2eStore';
 import {
   E2ELinkingCodeAmbiguousError,
   E2ELinkingKeysChangedError,
@@ -26,7 +31,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { formatDate } from '../../utils/formatDate';
 import { translateServerError, getTranslatedActionError, DEVICE_LIMIT_RE } from '../../utils/serverErrors';
 import { DeviceLimitDeviceList } from './DeviceLimitDeviceList';
-import { DeviceRevokeConfirm } from './DeviceRevokeConfirm';
+import { PasswordConfirm } from './PasswordConfirm';
 
 /**
  * Account-level encryption management: this account's devices, linking,
@@ -518,7 +523,13 @@ function KeyBackupSection({
   const judged = useE2EStore((s) => s.keyBackupJudged);
   const canApprove = useE2EStore((s) => s.canApprove);
   const masterKeyConflict = useE2EStore((s) => s.masterKeyConflict);
-  const [confirming, setConfirming] = useState<'replace' | 'delete' | null>(null);
+  /**
+   * The confirmation open, each with the account password in it (the server
+   * replaces or deletes a stored backup only with it): 'replace' says the
+   * recovery key held now stops working, 'newKey' that any backup stored now
+   * is replaced, 'delete' turns recovery off.
+   */
+  const [confirming, setConfirming] = useState<'replace' | 'newKey' | 'delete' | null>(null);
   const [busy, setBusy] = useState(false);
   /** A new recovery key was refused here: the device does not hold the key the account publishes. */
   const [makeKeyRefused, setMakeKeyRefused] = useState(false);
@@ -534,6 +545,28 @@ function KeyBackupSection({
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [restoreInput, setRestoreInput] = useState('');
   const [restoreError, setRestoreError] = useState<'malformed' | 'failed' | null>(null);
+  /**
+   * What a failed backup write leaves on screen, the same with a password or
+   * without: 'closed' when the panel now says it (a write nobody confirmed,
+   * the notice's own reason, a session that ended), else the sentence.
+   */
+  const createFailure = (err: unknown): 'closed' | string => {
+    // Signed out meanwhile: nothing of this attempt is shown any more (the
+    // vault keeps its record, judged when the panel opens next).
+    if (isE2ESessionEnded(err)) return 'closed';
+    // the message only: a refused request's error object holds its body
+    console.warn('e2e: creating the key backup failed:', err instanceof Error ? err.message : String(err));
+    // a write nobody confirmed: the store holds its notice now
+    if (err instanceof E2EKeyBackupUnconfirmedError) return 'closed';
+    if (err instanceof E2EKeyBackupUnavailableError && attempt) {
+      // the notice says why, instead of a failure that explains nothing
+      setMakeKeyRefused(true);
+      return 'closed';
+    }
+    return getTranslatedActionError(err, t, 'e2e.backupCreateFailed');
+  };
+
+  /** A first backup: nothing is stored, as far as this panel read, so no password is asked. */
   const handleCreate = async () => {
     if (busy) return;
     setBusy(true);
@@ -541,20 +574,39 @@ function KeyBackupSection({
       setRecoveryKey(await useE2EStore.getState().createKeyBackup(userId));
       setConfirming(null);
     } catch (err) {
-      // Signed out meanwhile: nothing of this attempt is shown any more (the
-      // vault keeps its record, judged when the panel opens next).
-      if (isE2ESessionEnded(err)) return;
-      console.warn('e2e: creating the key backup failed:', err instanceof Error ? err.message : err);
-      if (err instanceof E2EKeyBackupUnconfirmedError) {
-        // a write nobody confirmed: the store holds its notice now
-        setConfirming(null);
-      } else if (err instanceof E2EKeyBackupUnavailableError && attempt) {
-        // the notice says why, instead of a failure that explains nothing
-        setMakeKeyRefused(true);
-        setConfirming(null);
-      } else {
-        toast.error(t('e2e.backupCreateFailed'));
+      if (isKeyChangePasswordRequired(err)) {
+        // A backup was stored since this panel read none: the server replaces
+        // it only with the account password. The panel reads it again and
+        // the confirmation that asks the password opens. With no write of
+        // this device in doubt, another device stored it and showed the
+        // recovery key that opens it, which stops working: the replace
+        // confirmation says so. A write of this device in doubt may be what
+        // landed, which no key shown opens.
+        console.warn('e2e: a backup is stored now; a new one asks the account password');
+        setConfirming(attempt ? 'newKey' : 'replace');
+        void useE2EStore.getState().loadKeyBackup(userId);
+        return;
       }
+      const failure = createFailure(err);
+      if (failure !== 'closed') toast.error(failure);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** A backup over one that is, or may be, stored: sent with the password typed in the confirmation. */
+  const confirmCreate = async (password: string): Promise<string | null> => {
+    setBusy(true);
+    try {
+      setRecoveryKey(await useE2EStore.getState().createKeyBackup(userId, password));
+      setConfirming(null);
+      return null;
+    } catch (err) {
+      const failure = createFailure(err);
+      if (failure !== 'closed') return failure;
+      // the panel says it now, or the session ended: the confirmation goes
+      setConfirming(null);
+      return null;
     } finally {
       setBusy(false);
     }
@@ -605,16 +657,23 @@ function KeyBackupSection({
     }
   };
 
-  const handleDelete = async () => {
+  /** Turn recovery off, with the password typed in the confirmation. */
+  const confirmDelete = async (password: string): Promise<string | null> => {
     setBusy(true);
     try {
       // the store drops the notice of a write not confirmed with it
-      await useE2EStore.getState().deleteKeyBackup(userId);
+      await useE2EStore.getState().deleteKeyBackup(userId, password);
       toast.success(t('e2e.backupDeleted'));
       setConfirming(null);
+      return null;
     } catch (err) {
-      console.warn('e2e: deleting the key backup failed:', err instanceof Error ? err.message : err);
-      toast.error(t('e2e.backupDeleteFailed'));
+      if (isE2ESessionEnded(err)) {
+        setConfirming(null);
+        return null;
+      }
+      // the message only: a refused request's error object holds its body
+      console.warn('e2e: deleting the key backup failed:', err instanceof Error ? err.message : String(err));
+      return getTranslatedActionError(err, t, 'e2e.backupDeleteFailed');
     } finally {
       setBusy(false);
     }
@@ -679,30 +738,34 @@ function KeyBackupSection({
   const handleMakeKey = () => {
     if (busy) return;
     if (makeKeyAsks) setConfirming('replace');
+    // A backup is stored, or could not be read: the server replaces a stored
+    // one only with the account password, so the confirmation asks it
+    else if (keyBackup?.exists !== false) setConfirming('newKey');
     else void handleCreate();
   };
 
-  const replaceConfirmation = (
-    <>
-      <p className="mb-2 text-vox-accent-warning">{t('e2e.backupReplaceConfirm')}</p>
-      <div className="flex gap-2">
-        <button
-          onClick={handleCreate}
-          disabled={busy}
-          className="rounded bg-vox-accent-warning px-2 py-1 font-medium text-black hover:opacity-90 disabled:opacity-50"
-        >
-          {busy ? t('common.loading') : t('e2e.backupReplaceAction')}
-        </button>
-        <button onClick={() => setConfirming(null)} className="rounded px-2 py-1 hover:text-vox-text-primary">
-          {t('common.cancel')}
-        </button>
-      </div>
-    </>
-  );
+  // 'replace': a recovery key held now may open what is stored, and stops
+  // working; 'newKey': no key shown here opens what may be stored
+  const createConfirmation = (kind: 'replace' | 'newKey') => {
+    const action = kind === 'replace' ? t('e2e.backupReplaceAction') : t('e2e.backupMakeNewKey');
+    return (
+      <PasswordConfirm
+        key={kind}
+        title={action}
+        text={kind === 'replace' ? t('e2e.backupReplaceConfirm') : t('e2e.backupNewKeyConfirm')}
+        confirmLabel={action}
+        tone="warning"
+        testIdPrefix={kind === 'replace' ? 'e2e-backup-replace' : 'e2e-backup-new-key'}
+        failureText={t('e2e.backupCreateFailed')}
+        onCancel={() => setConfirming(null)}
+        onConfirm={confirmCreate}
+      />
+    );
+  };
 
   const body = () => {
     // asked for from the notice too, and shown even when the backup could not be read
-    if (canApprove && confirming === 'replace') return replaceConfirmation;
+    if (canApprove && (confirming === 'replace' || confirming === 'newKey')) return createConfirmation(confirming);
     if (!keyBackup) return null;
     if (!canApprove) {
       if (!canRestore) {
@@ -745,21 +808,14 @@ function KeyBackupSection({
 
     if (confirming === 'delete') {
       return (
-        <>
-          <p className="mb-2 text-vox-accent-danger">{t('e2e.backupDeleteConfirm')}</p>
-          <div className="flex gap-2">
-            <button
-              onClick={handleDelete}
-              disabled={busy}
-              className="rounded bg-vox-accent-danger px-2 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
-            >
-              {busy ? t('common.loading') : t('common.confirm')}
-            </button>
-            <button onClick={() => setConfirming(null)} className="rounded px-2 py-1 hover:text-vox-text-primary">
-              {t('common.cancel')}
-            </button>
-          </div>
-        </>
+        <PasswordConfirm
+          title={t('e2e.backupDeleteAction')}
+          text={t('e2e.backupDeleteConfirm')}
+          testIdPrefix="e2e-backup-delete"
+          failureText={t('e2e.backupDeleteFailed')}
+          onCancel={() => setConfirming(null)}
+          onConfirm={confirmDelete}
+        />
       );
     }
 
@@ -904,7 +960,6 @@ export function E2EDevicesSection() {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmingReset, setConfirmingReset] = useState(false);
-  const [resetting, setResetting] = useState(false);
   const [linkingCode, setLinkingCode] = useState<string | null>(null);
   // A start the person asked for again. While it runs the panel says encryption
   // is setting up (a start IS running); this only keeps the button mounted.
@@ -1062,18 +1117,25 @@ export function E2EDevicesSection() {
     }
   };
 
-  const handleReset = async () => {
-    if (!user?.id) return;
-    setResetting(true);
+  /**
+   * The identity reset, with the password typed in its confirmation: the
+   * server replaces the account's key and deletes its backup only with it.
+   */
+  const handleReset = async (password: string): Promise<string | null> => {
+    if (!user?.id) return null;
     try {
-      await useE2EStore.getState().resetAccountIdentity(user.id);
+      await useE2EStore.getState().resetAccountIdentity(user.id, password);
       toast.success(t('e2e.resetIdentitySuccess'));
       setConfirmingReset(false);
+      return null;
     } catch (err) {
-      console.warn('e2e: resetting account identity failed:', err instanceof Error ? err.message : err);
-      toast.error(t('e2e.resetIdentityFailed'));
-    } finally {
-      setResetting(false);
+      if (isE2ESessionEnded(err)) {
+        setConfirmingReset(false);
+        return null;
+      }
+      // the message only: a refused request's error object holds its body
+      console.warn('e2e: resetting account identity failed:', err instanceof Error ? err.message : String(err));
+      return getTranslatedActionError(err, t, 'e2e.resetIdentityFailed');
     }
   };
 
@@ -1234,24 +1296,15 @@ export function E2EDevicesSection() {
           data-testid="e2e-reset-identity"
         >
           {confirmingReset ? (
-            <>
-              <p className="mb-2 text-vox-accent-warning">{t('e2e.resetIdentityConfirm')}</p>
-              <div className="flex gap-2">
-                <button
-                  onClick={handleReset}
-                  disabled={resetting}
-                  className="rounded bg-vox-accent-danger px-2 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
-                >
-                  {resetting ? t('common.loading') : t('e2e.resetIdentityAction')}
-                </button>
-                <button
-                  onClick={() => setConfirmingReset(false)}
-                  className="rounded px-2 py-1 hover:text-vox-text-primary"
-                >
-                  {t('common.cancel')}
-                </button>
-              </div>
-            </>
+            <PasswordConfirm
+              title={t('e2e.resetIdentityAction')}
+              text={t('e2e.resetIdentityConfirm')}
+              confirmLabel={t('e2e.resetIdentityAction')}
+              testIdPrefix="e2e-reset"
+              failureText={t('e2e.resetIdentityFailed')}
+              onCancel={() => setConfirmingReset(false)}
+              onConfirm={handleReset}
+            />
           ) : (
             <>
               {keyBackup?.exists && (
@@ -1368,7 +1421,11 @@ export function E2EDevicesSection() {
                   </div>
                 </div>
                 {confirmingId === device.deviceId && (
-                  <DeviceRevokeConfirm
+                  <PasswordConfirm
+                    title={t('e2e.revokeDevice')}
+                    text={t('e2e.revokeConfirm')}
+                    testIdPrefix="e2e-revoke"
+                    failureText={t('e2e.revokeFailed')}
                     confirmTestId="e2e-revoke-confirm-button"
                     onCancel={() => cancelRevoke(device.deviceId)}
                     onConfirm={(password) => handleRevoke(device.deviceId, password)}

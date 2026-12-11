@@ -12,7 +12,7 @@ import {
 import { watchKeyArrivals } from '../services/e2e/redecryptOnKeyArrival';
 import { isE2ESessionEnded } from '../services/e2e/session';
 import { tellDevicePasswordRequired } from '../services/devicePasswordNotice';
-import { DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
+import { DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
 
 // UI-facing E2E state. The crypto itself lives in services/e2e — this store
 // only tracks readiness and per-peer identity warnings so components can
@@ -41,6 +41,16 @@ function serverSentenceOf(err: unknown): string | null {
   if (typeof sentence !== 'string') return null;
   const trimmed = sentence.trim();
   return trimmed.length > 0 && trimmed.length <= SERVER_SENTENCE_MAX ? trimmed : null;
+}
+
+/**
+ * Whether a refusal is the server asking the account password to replace the
+ * account's key or to replace or delete its backup (spec §15.5): a request
+ * sent without one, by a session not opened minutes ago, that found a backup
+ * stored meanwhile. Decided on the server's sentence, never on the status.
+ */
+export function isKeyChangePasswordRequired(err: unknown): boolean {
+  return serverSentenceOf(err) === KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE;
 }
 
 /**
@@ -287,12 +297,15 @@ interface E2EState {
   approveLinkedDevice: (userId: string, deviceId: string, linkingCode?: string) => Promise<void>;
   acknowledgeOwnDevices: (userId: string, seenDeviceIds: string[]) => Promise<void>;
   markAccountVerified: (userId: string, peerUserId: string) => Promise<void>;
-  resetAccountIdentity: (userId: string) => Promise<void>;
+  /** Start a new account identity; the server asks the account password to replace the key and drop the backup. */
+  resetAccountIdentity: (userId: string, password: string) => Promise<void>;
   loadKeyBackup: (userId: string) => Promise<void>;
-  createKeyBackup: (userId: string) => Promise<string>;
+  /** Seal a new backup; the password only when one may be stored, which the server replaces only with it. */
+  createKeyBackup: (userId: string, password?: string) => Promise<string>;
   checkKeyBackupWrite: (userId: string) => Promise<E2EKeyBackupWriteCheck['outcome'] | null>;
   dismissKeyBackupWrite: (userId: string) => Promise<void>;
-  deleteKeyBackup: (userId: string) => Promise<void>;
+  /** Turn recovery off; the server deletes a stored backup only with the account password. */
+  deleteKeyBackup: (userId: string, password: string) => Promise<void>;
   restoreKeyBackup: (userId: string, recoveryKey: string) => Promise<void>;
 }
 
@@ -626,10 +639,10 @@ export const useE2EStore = create<E2EState>((set, get) => ({
    * published key this device cannot prove. Peers see the account safety
    * number change, which is the honest signal that trust has to be re-earned.
    */
-  resetAccountIdentity: async (userId: string) => {
+  resetAccountIdentity: async (userId: string, password: string) => {
     const live = sessionCheck();
     const service = getE2EService(userId);
-    await service.resetAccountIdentity();
+    await service.resetAccountIdentity(password);
     if (!live()) return;
     await get().loadOwnDevices(userId);
     if (!live()) return;
@@ -690,11 +703,11 @@ export const useE2EStore = create<E2EState>((set, get) => ({
    * with it. Errors propagate — a dialog that showed no key must not close as
    * if it had.
    */
-  createKeyBackup: async (userId: string) => {
+  createKeyBackup: async (userId: string, password?: string) => {
     const live = sessionCheck();
     let recoveryKey: string;
     try {
-      recoveryKey = await getE2EService(userId).createKeyBackup();
+      recoveryKey = await getE2EService(userId).createKeyBackup(password);
     } catch (err) {
       // A write nobody confirmed (spec §15.7): the panel shows its notice and
       // the backup the read after it found, never the one the write may or may
@@ -754,9 +767,9 @@ export const useE2EStore = create<E2EState>((set, get) => ({
   },
 
   /** Forget the backup. The recovery key that opened it is useless from here. */
-  deleteKeyBackup: async (userId: string) => {
+  deleteKeyBackup: async (userId: string, password: string) => {
     const live = sessionCheck();
-    await getE2EService(userId).deleteKeyBackup();
+    await getE2EService(userId).deleteKeyBackup(password);
     if (!live()) return;
     // the service dropped the record of a write not confirmed with it, and a
     // load asked before now read the backup that is gone

@@ -3,13 +3,14 @@ import express from 'express';
 import request from 'supertest';
 import { generateKeyPairSync, sign as cryptoSign, randomBytes } from 'node:crypto';
 import { RateLimiterRedis, RateLimiterRes } from 'rate-limiter-flexible';
-import { e2eDeviceCanonical, e2eKeyCanonical, E2E_LIMITS } from '@voxium/shared';
+import { e2eDeviceCanonical, e2eKeyCanonical, e2eMasterCanonical, E2E_LIMITS } from '@voxium/shared';
 
-// The device registration and the revoke, through the REAL router and the REAL
+// The device registration and the revoke, and the routes that replace the
+// account's key or change its backups, through the REAL router and the REAL
 // limiter middlewares (routes/e2e.test.ts replaces the limiters by
 // pass-throughs and cannot see a budget). Only the limiter's store is replaced:
 // consume and reward count in a map, per bucket and key, with each bucket's own
-// number of points. The proof a device change needs is the real one too
+// number of points. The proof those changes need is the real one too
 // (services/stepUp.ts): the account password is compared by a stand-in for
 // bcrypt, and the session statement is answered from the sessions a test
 // says were signed in to minutes ago.
@@ -76,7 +77,9 @@ vi.mock('../../utils/prisma', () => ({
     e2EMasterTransfer: { count: vi.fn(), findMany: vi.fn(), createMany: vi.fn(), deleteMany: vi.fn() },
     e2EKeyShare: { count: vi.fn(), findMany: vi.fn(), createMany: vi.fn(), deleteMany: vi.fn() },
     e2EKeyBackup: { findUnique: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() },
-    e2EMessageKeyBackup: { count: vi.fn(), findMany: vi.fn(), updateMany: vi.fn(), createMany: vi.fn(), deleteMany: vi.fn() },
+    e2EMessageKeyBackup: {
+      count: vi.fn(), findMany: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn(), createMany: vi.fn(), deleteMany: vi.fn(),
+    },
     conversation: { findUnique: vi.fn(), findMany: vi.fn() },
     channel: { findUnique: vi.fn(), findMany: vi.fn() },
     channelMember: { findUnique: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
@@ -92,7 +95,9 @@ import { prisma } from '../../utils/prisma';
 import { e2eRouter } from '../../routes/e2e';
 import { errorHandler } from '../../middleware/errorHandler';
 import { getAllRateLimits } from '../../middleware/rateLimiter';
-import { DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS, DEVICE_PASSWORD_REQUIRED_MESSAGE } from '@voxium/shared';
+import {
+  FRESH_SIGN_IN_PROOF_SECONDS, DEVICE_PASSWORD_REQUIRED_MESSAGE, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE,
+} from '@voxium/shared';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -570,7 +575,7 @@ describe('a device is removed or added only with the account password, or a sign
       expect([...store.keys()].filter((k) => k.startsWith('rl:sessrvk'))).toEqual([]);
       // the session was read before the transaction opened, and once more
       // inside it, after the two locks: the first read is the early answer
-      const read = [SID, 'user-1', DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS];
+      const read = [SID, 'user-1', FRESH_SIGN_IN_PROOF_SECONDS];
       expect(sessionReads).toEqual([read, read]);
       expect(h.ran).toEqual(['session read', 'transaction', 'device lock', 'session read']);
     });
@@ -657,7 +662,7 @@ describe('a device is removed or added only with the account password, or a sign
       const old = await register(app);
       expect(old.status).toBe(403);
       expect(old.body).toEqual(NEEDS_PASSWORD);
-      expect(sessionReads).toEqual([[SID, 'user-1', DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS]]);
+      expect(sessionReads).toEqual([[SID, 'user-1', FRESH_SIGN_IN_PROOF_SECONDS]]);
 
       const noSession = await register(app, 'user-1', { sid: 'none' });
       expect(noSession.status).toBe(403);
@@ -681,7 +686,7 @@ describe('a device is removed or added only with the account password, or a sign
       const res = await register(app, 'user-1', { sid: 'sid-upgraded' });
       expect(res.status).toBe(403);
       expect(res.body).toEqual(NEEDS_PASSWORD);
-      expect(sessionReads).toEqual([['sid-upgraded', 'user-1', DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS]]);
+      expect(sessionReads).toEqual([['sid-upgraded', 'user-1', FRESH_SIGN_IN_PROOF_SECONDS]]);
       expect(prisma.e2EDevice.upsert).not.toHaveBeenCalled();
     });
 
@@ -776,5 +781,413 @@ describe('a device is removed or added only with the account password, or a sign
       expect(res.body).toEqual({ success: false, error: LIMIT_SENTENCE });
       expect(consumed('rl:e2edev')).toBe(0);
     });
+  });
+});
+
+describe("the account's key and its backups are replaced or deleted only with the account password, or a sign-in minutes old (the real limiters)", () => {
+  const sessrvk = (sid: string = SID) => consumed('rl:sessrvk', stepUpKey(sid));
+  /** The approval bucket's points of one session of user-1 (`<userId>|<sid>`). */
+  const approvals = (sid: string = SID) => consumed('rl:e2eappr', stepUpKey(sid));
+  /** A route's bucket, every key of user-1 together (the approval bucket is per session). */
+  const spent = (prefix: string) => [...store].filter(([key]) => key === `${prefix} user-1` || key.startsWith(`${prefix} user-1|`))
+    .reduce((sum, [, points]) => sum + points, 0);
+  const NEEDS_PASSWORD = { success: false, error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE };
+  const PASSWORD_REQUIRED = { success: false, error: 'Password is required' };
+  const PASSWORD_INCORRECT = { success: false, error: 'Password is incorrect' };
+  const ACCOUNT_LOCK = 'SELECT id FROM users WHERE id = ? FOR NO KEY UPDATE';
+
+  /** An account key with a real signing key: the route verifies its self-signature. */
+  function masterKeyPair(userId = 'user-1') {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const spki = publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
+    const masterKey = unpadded(spki.subarray(spki.length - 32).toString('base64'));
+    const masterSignature = unpadded(
+      cryptoSign(null, Buffer.from(e2eMasterCanonical(userId, masterKey), 'utf8'), privateKey).toString('base64'),
+    );
+    return { masterKey, masterSignature };
+  }
+  const KEY = masterKeyPair();
+  const BLOB = 'v1.dGhlLW5ldy1iYWNrdXA';
+  const STORED_BLOB = 'v1.dGhlLXN0b3JlZC1iYWNrdXA';
+
+  /** What the account holds: its published key, its backup blob, its message-key rows. */
+  let storedKey: string | null;
+  let storedBlob: string | null;
+  let historyRows: number;
+  /** Whether the account row lock finds the account. */
+  let accountExists: boolean;
+
+  beforeEach(() => {
+    storedKey = null;
+    storedBlob = null;
+    historyRows = 0;
+    accountExists = true;
+    const base = vi.mocked(prisma.$queryRaw).getMockImplementation()!;
+    vi.mocked(prisma.$queryRaw).mockImplementation(((strings: string[], ...values: unknown[]) => {
+      if (strings.join('?').replace(/\s+/g, ' ').trim() === ACCOUNT_LOCK) {
+        h.ran.push('account lock');
+        return Promise.resolve(accountExists ? [{ id: values[0] }] : []);
+      }
+      return (base as (...args: unknown[]) => unknown)(strings, ...values);
+    }) as any);
+    vi.mocked(prisma.e2EMasterKey.findUnique).mockImplementation((async () => {
+      h.ran.push('key read');
+      return storedKey === null ? null : { publicKey: storedKey };
+    }) as any);
+    vi.mocked(prisma.e2EMasterKey.upsert).mockImplementation((async () => {
+      h.ran.push('key write');
+      return { updatedAt: new Date('2026-12-07T00:00:00Z') };
+    }) as any);
+    vi.mocked(prisma.e2EDevice.updateMany).mockImplementation((async () => {
+      h.ran.push('signatures cleared');
+      return { count: 0 };
+    }) as any);
+    vi.mocked(prisma.e2EDeviceRegistry.upsert).mockImplementation((async () => {
+      h.ran.push('bump');
+      return { userId: 'user-1', version: 4 };
+    }) as any);
+    vi.mocked(prisma.e2EKeyBackup.findUnique).mockImplementation((async () => {
+      h.ran.push('backup read');
+      return storedBlob === null ? null : { id: 'backup-1', blob: storedBlob };
+    }) as any);
+    vi.mocked(prisma.e2EKeyBackup.upsert).mockImplementation((async () => {
+      h.ran.push('backup write');
+      const at = new Date('2026-12-07T00:00:00Z');
+      return { createdAt: at, updatedAt: at };
+    }) as any);
+    vi.mocked(prisma.e2EKeyBackup.deleteMany).mockImplementation((async () => {
+      h.ran.push('backup delete');
+      return { count: storedBlob === null ? 0 : 1 };
+    }) as any);
+    vi.mocked(prisma.e2EMessageKeyBackup.findFirst).mockImplementation((async () => {
+      h.ran.push('history read');
+      return historyRows > 0 ? { id: 'mkrow-0001' } : null;
+    }) as any);
+    vi.mocked(prisma.e2EMessageKeyBackup.deleteMany).mockImplementation((async () => {
+      h.ran.push('history delete');
+      return { count: historyRows };
+    }) as any);
+  });
+
+  /** A request of one route, with a password in the body when `ask` has one. */
+  const send = (method: 'put' | 'delete', path: string, body: object, ask: Asking) => {
+    const req = request(createApp())[method](`/api/v1/e2e/${path}`).set('x-test-user', 'user-1');
+    if (ask.sid !== undefined) req.set('x-test-sid', ask.sid);
+    const sent = 'password' in ask ? { ...body, password: ask.password } : body;
+    return Object.keys(sent).length > 0 ? req.send(sent) : req;
+  };
+
+  const deadlockOnce = (fn: unknown) => {
+    vi.mocked(fn as ReturnType<typeof vi.fn>).mockImplementationOnce((async () => {
+      throw Object.assign(new Error('Transaction failed due to a write conflict or a deadlock'), { code: 'P2034' });
+    }) as any);
+  };
+
+  interface KeyRoute {
+    name: string;
+    send: (ask: Asking) => ReturnType<typeof send>;
+    /** Stores what this request would replace or delete. */
+    arrangeChange: () => void;
+    /** The states in which the same request destroys nothing, with what it then writes. */
+    harmless: Array<{ state: string; arrange: () => void; writes: string[] }>;
+    /** The read the transaction decides on, after the account row lock. */
+    read: string;
+    /** What the request writes when it replaces or deletes. */
+    writes: string[];
+    /** The route's own bucket, and whether it gives a refusal for the password back. */
+    bucket: string;
+    givesPasswordRefusalBack: boolean;
+    /** The first write of a replacement or a delete, made a deadlock victim once. */
+    firstWrite: () => unknown;
+  }
+
+  const routes: KeyRoute[] = [
+    {
+      name: 'PUT /master-key',
+      send: (ask) => send('put', 'master-key', { masterKey: KEY.masterKey, masterSignature: KEY.masterSignature }, ask),
+      arrangeChange: () => { storedKey = 'AAAAanotherAccountKeyPublishedBeforeThisOne0'; },
+      harmless: [
+        { state: 'the first key', arrange: () => { storedKey = null; }, writes: ['key write', 'bump'] },
+        { state: 'the key already published', arrange: () => { storedKey = KEY.masterKey; }, writes: ['key write', 'bump'] },
+      ],
+      read: 'key read',
+      writes: ['key write', 'signatures cleared', 'history delete', 'bump'],
+      bucket: 'rl:e2eappr',
+      givesPasswordRefusalBack: true,
+      firstWrite: () => prisma.e2EMasterKey.upsert,
+    },
+    {
+      name: 'PUT /backup',
+      send: (ask) => send('put', 'backup', { blob: BLOB }, ask),
+      arrangeChange: () => { storedBlob = STORED_BLOB; },
+      harmless: [
+        { state: 'the first backup', arrange: () => { storedBlob = null; }, writes: ['backup write'] },
+        { state: 'the blob already stored', arrange: () => { storedBlob = BLOB; }, writes: ['backup write'] },
+      ],
+      read: 'backup read',
+      writes: ['backup write'],
+      bucket: 'rl:e2eappr',
+      givesPasswordRefusalBack: true,
+      firstWrite: () => prisma.e2EKeyBackup.upsert,
+    },
+    {
+      name: 'DELETE /backup',
+      send: (ask) => send('delete', 'backup', {}, ask),
+      arrangeChange: () => { storedBlob = STORED_BLOB; },
+      harmless: [{ state: 'no backup stored', arrange: () => { storedBlob = null; }, writes: [] }],
+      read: 'backup read',
+      writes: ['backup delete'],
+      bucket: 'rl:e2eappr',
+      givesPasswordRefusalBack: true,
+      firstWrite: () => prisma.e2EKeyBackup.deleteMany,
+    },
+    {
+      name: 'DELETE /message-keys',
+      send: (ask) => send('delete', 'message-keys', {}, ask),
+      arrangeChange: () => { historyRows = 3; },
+      harmless: [{ state: 'no row stored', arrange: () => { historyRows = 0; }, writes: [] }],
+      read: 'history read',
+      writes: ['history delete'],
+      bucket: 'rl:e2eshare',
+      givesPasswordRefusalBack: false,
+      firstWrite: () => prisma.e2EMessageKeyBackup.deleteMany,
+    },
+  ];
+  const writesOf = (steps: string[]) => steps.filter((s) => s.endsWith(' write') || s.endsWith(' delete')
+    || s === 'signatures cleared' || s === 'bump');
+
+  describe.each(routes)('$name', (route) => {
+    it('what destroys nothing needs no proof: from an older session, without a password, it goes through as before', async () => {
+      h.freshSids.clear();
+      for (const { state, arrange, writes } of route.harmless) {
+        h.ran.length = 0;
+        sessionReads = [];
+        arrange();
+        const res = await route.send({});
+        expect(res.status, state).toBe(200);
+        // the session is read before the transaction, and nothing is asserted inside it
+        expect(h.ran, state).toEqual(['session read', 'transaction', 'account lock', route.read, ...writes]);
+      }
+      expect([...store.keys()].filter((k) => k.startsWith('rl:sessrvk'))).toEqual([]);
+    });
+
+    it('from an older session, an upgraded one, or a token naming no session: 403 with the new sentence, nothing written, the route\'s point kept', async () => {
+      h.freshSids.clear();
+      h.freshSids.add('sid-upgraded');
+      h.upgradedSids.add('sid-upgraded');
+      route.arrangeChange();
+
+      for (const sid of [SID, 'sid-upgraded', 'none']) {
+        h.ran.length = 0;
+        const res = await route.send({ sid });
+        expect(res.status, sid).toBe(403);
+        expect(res.body, sid).toEqual(NEEDS_PASSWORD);
+        expect(writesOf(h.ran), sid).toEqual([]);
+        // decided on what the transaction read under the account row
+        expect(h.ran.slice(-3), sid).toEqual(['transaction', 'account lock', route.read]);
+      }
+      // a token naming no session reads nothing; the two others were read once each
+      expect(sessionReads).toEqual([
+        [SID, 'user-1', FRESH_SIGN_IN_PROOF_SECONDS],
+        ['sid-upgraded', 'user-1', FRESH_SIGN_IN_PROOF_SECONDS],
+      ]);
+      // a refusal for want of proof keeps its point: it took the account row
+      // lock; the approval bucket holds one per session
+      expect(spent(route.bucket)).toBe(3);
+      if (route.bucket === 'rl:e2eappr') {
+        for (const sid of [SID, 'sid-upgraded', 'nosid']) expect(approvals(sid), sid).toBe(1);
+      }
+      expect([...store.keys()].filter((k) => k.startsWith('rl:sessrvk'))).toEqual([]);
+    });
+
+    it('from a session signed in minutes ago, without a password: it goes through, the sign-in read again under the account row', async () => {
+      route.arrangeChange();
+
+      const res = await route.send({});
+      expect(res.status).toBe(200);
+      expect(h.ran).toEqual(['session read', 'transaction', 'account lock', route.read, 'session read', ...route.writes]);
+      expect(bcrypt.compare).not.toHaveBeenCalled();
+    });
+
+    it('with the right password from an older session: it goes through, the password checked before the transaction and its point given back', async () => {
+      h.freshSids.clear();
+      route.arrangeChange();
+
+      const res = await route.send({ password: PASSWORD });
+      expect(res.status).toBe(200);
+      // the session is never read; inside, the token version the password proved
+      expect(h.ran).toEqual(['password check', 'transaction', 'account lock', route.read, 'version read', ...route.writes]);
+      expect(sessionReads).toEqual([]);
+      expect(sessrvk()).toBe(0);
+      expect(rewards).toContain(`rl:sessrvk ${stepUpKey()}`);
+      expect(spent(route.bucket)).toBe(1);
+    });
+
+    it('a password that is empty or not a string: 400 "Password is required", nothing read', async () => {
+      route.arrangeChange();
+      for (const password of ['', 5, false]) {
+        h.ran.length = 0;
+        const res = await route.send({ password });
+        expect(res.status, String(password)).toBe(400);
+        expect(res.body).toEqual(PASSWORD_REQUIRED);
+        expect(h.ran).toEqual([]);
+      }
+    });
+
+    it('a wrong password: 400, nothing read or written, its step-up point kept', async () => {
+      route.arrangeChange();
+
+      const res = await route.send({ password: 'not it' });
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual(PASSWORD_INCORRECT);
+      expect(h.ran).toEqual(['password check']);
+      expect(sessrvk()).toBe(1);
+      // the approval bucket gives a refusal for the password back; the
+      // message-key delete's per-minute bucket keeps it
+      expect(spent(route.bucket)).toBe(route.givesPasswordRefusalBack ? 0 : 1);
+    });
+
+    it('a wrong password is answered the same whatever is stored, and checked even for a request that needs no proof', async () => {
+      const answers: unknown[] = [];
+      for (const arrange of [route.arrangeChange, ...route.harmless.map((s) => s.arrange)]) {
+        arrange();
+        const res = await route.send({ password: 'not it' });
+        answers.push({ status: res.status, body: res.body });
+      }
+      expect(answers).toEqual(Array(answers.length).fill({ status: 400, body: PASSWORD_INCORRECT }));
+      expect(h.ran.every((step) => step === 'password check')).toBe(true);
+    });
+
+    it('a sign-in that is no longer recent once the account row is held is refused there, and nothing is written', async () => {
+      route.arrangeChange();
+      nextSessionAnswers = [true, false];
+
+      const res = await route.send({});
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual(NEEDS_PASSWORD);
+      expect(writesOf(h.ran)).toEqual([]);
+      expect(sessionReads).toHaveLength(2);
+    });
+
+    it('a token version that moved since the token was admitted answers 401 once the account row is held, and nothing is written', async () => {
+      h.freshSids.clear();
+      route.arrangeChange();
+      accountTokenVersion = 1;
+
+      const res = await route.send({ password: PASSWORD });
+      expect(res.status).toBe(401);
+      expect(res.body).toEqual({ success: false, error: 'Session invalidated' });
+      expect(h.ran).toEqual(['password check', 'transaction', 'account lock', route.read, 'version read']);
+    });
+
+    it('the proof is asserted again on EACH attempt: a first attempt the deadlock victim, a second whose sign-in is no longer recent is refused', async () => {
+      route.arrangeChange();
+      // the early read, the first attempt's read under the lock, the second attempt's
+      nextSessionAnswers = [true, true, false];
+      deadlockOnce(route.firstWrite());
+
+      const res = await route.send({});
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual(NEEDS_PASSWORD);
+      expect(h.ran.filter((step) => step === 'transaction')).toHaveLength(2);
+      expect(h.ran.filter((step) => step === 'account lock')).toHaveLength(2);
+      expect(sessionReads).toHaveLength(3);
+    });
+
+    it('an account deleted since the request was admitted: 404 User at the account row, nothing read or written', async () => {
+      route.arrangeChange();
+      accountExists = false;
+
+      const res = await route.send({});
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ success: false, error: 'User not found' });
+      expect(h.ran).toEqual(['session read', 'transaction', 'account lock']);
+    });
+  });
+
+  it('five wrong passwords close the session\'s step-up bucket; the approval bucket keeps none of their points, so the right password has its hour', async () => {
+    const app = createApp();
+    h.freshSids.clear();
+    storedBlob = STORED_BLOB;
+    const blob = (password: string) => request(app).put('/api/v1/e2e/backup').send({ blob: BLOB, password });
+
+    for (let i = 0; i < pointsOf('sessionRevoke'); i++) {
+      expect((await blob('not it')).status, `guess ${i + 1}`).toBe(400);
+    }
+    const checks = vi.mocked(bcrypt.compare).mock.calls.length;
+    // the step-up bucket now answers first, before any hash work
+    for (let i = 0; i < 3; i++) {
+      const shut = await blob(PASSWORD);
+      expect(shut.status).toBe(429);
+      expect(shut.body).toEqual(TOO_MANY);
+    }
+    expect(vi.mocked(bcrypt.compare).mock.calls.length).toBe(checks);
+    expect(spent('rl:e2eappr')).toBe(0);
+
+    // another session of the account, signed in minutes ago, replaces the backup
+    h.freshSids.add('sid-2');
+    const res = await request(app).put('/api/v1/e2e/backup').set('x-test-sid', 'sid-2').send({ blob: BLOB });
+    expect(res.status).toBe(200);
+    expect(approvals('sid-2')).toBe(1);
+    expect(approvals()).toBe(0);
+  });
+
+  it('a request refused for want of proof spends the approval bucket, which bounds how often a session asks: the 31st in an hour is 429', async () => {
+    h.freshSids.clear();
+    storedBlob = STORED_BLOB;
+    const app = createApp();
+    for (let i = 0; i < pointsOf('e2eApprove'); i++) {
+      expect((await request(app).delete('/api/v1/e2e/backup')).status, `request ${i + 1}`).toBe(403);
+    }
+    const over = await request(app).delete('/api/v1/e2e/backup');
+    expect(over.status).toBe(429);
+    expect(over.body).toEqual(TOO_MANY);
+    expect(h.ran.filter((step) => step === 'backup delete')).toEqual([]);
+  });
+
+  it('one session that spends the approval bucket leaves every other session of the account its own: a key replacement, a backup delete and an approval reach their routes there', async () => {
+    h.freshSids.clear();
+    storedBlob = STORED_BLOB;
+    const app = createApp();
+    for (let i = 0; i < pointsOf('e2eApprove'); i++) {
+      expect((await request(app).delete('/api/v1/e2e/backup')).status, `request ${i + 1}`).toBe(403);
+    }
+    expect(approvals()).toBe(pointsOf('e2eApprove'));
+    expect((await request(app).delete('/api/v1/e2e/backup')).status).toBe(429);
+
+    // another session of the account, with the password: nothing of the first one's spent hour is its
+    h.ran.length = 0;
+    const other = await request(app).delete('/api/v1/e2e/backup').set('x-test-sid', 'sid-2').send({ password: PASSWORD });
+    expect(other.status).toBe(200);
+    expect(h.ran).toContain('backup delete');
+    // the reset's publication: a key other than the one stored, with the password
+    storedKey = 'AAAAanotherAccountKeyPublishedBeforeThisOne0';
+    h.ran.length = 0;
+    const replacement = await request(app).put('/api/v1/e2e/master-key').set('x-test-sid', 'sid-2')
+      .send({ masterKey: KEY.masterKey, masterSignature: KEY.masterSignature, password: PASSWORD });
+    expect(replacement.status).toBe(200);
+    expect(h.ran).toContain('signatures cleared');
+    // an approval passes the limiter and is answered by its route (400 for its body, not 429)
+    const approval = await request(app).post('/api/v1/e2e/devices/device-aaaa1111/signature').set('x-test-sid', 'sid-2')
+      .send({ signature: 'nope' });
+    expect(approval.status).toBe(400);
+    expect(approvals('sid-2')).toBe(3);
+    // and a token that names no session has its own too
+    storedKey = KEY.masterKey;
+    const publication = await request(app).put('/api/v1/e2e/master-key').set('x-test-sid', 'none')
+      .send({ masterKey: KEY.masterKey, masterSignature: KEY.masterSignature });
+    expect(publication.status).toBe(200);
+    expect(approvals('nosid')).toBe(1);
+    // the session that spent its hour is still refused
+    expect((await request(app).delete('/api/v1/e2e/backup')).status).toBe(429);
+    expect([...store.keys()].filter((key) => key.startsWith('rl:e2eappr')).sort())
+      .toEqual(['rl:e2eappr user-1|nosid', 'rl:e2eappr user-1|sid-1', 'rl:e2eappr user-1|sid-2']);
+  });
+
+  it('the cross-signature of a device is behind the same approval bucket and keeps every point, as before', async () => {
+    // nothing of the route is read: it is refused for its body, after the limiter
+    const res = await request(createApp()).post('/api/v1/e2e/devices/device-aaaa1111/signature').send({ signature: 'nope' });
+    expect(res.status).toBe(400);
+    expect(approvals()).toBe(1);
   });
 });

@@ -72,6 +72,9 @@ const EXACT: Row[] = [
   // DEVICE_PASSWORD_REQUIRED_MESSAGE (shared): a new device, or new keys for
   // one, from a session that proves neither the password nor a recent sign-in
   { msg: 'Your password is required to set up encryption on this device', key: 'devicePasswordRequired' },
+  // KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE (shared): the account's key replaced,
+  // or its backup replaced or deleted, by a session that proves neither
+  { msg: "Your password is required to change your account's encryption key or its backups", key: 'keyChangePasswordRequired' },
   { msg: 'Unknown recipient device', key: 'e2eUnknownRecipientDevice' },
   { msg: 'Recipient is not a participant of this conversation', key: 'e2eRecipientNotParticipant' },
   // The shared theme validators

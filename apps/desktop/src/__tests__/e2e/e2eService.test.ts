@@ -23,6 +23,7 @@ import {
   e2eDeviceCrossCanonical,
   e2eKeyCanonical,
   e2eMasterCanonical,
+  KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE,
   type E2EDeviceRegistration,
 } from '@voxium/shared';
 
@@ -171,9 +172,11 @@ interface MasterKeyBody {
   masterKey: string;
   masterSignature: string;
   deviceSignatures?: Array<{ deviceId: string; signature: string }>;
+  password?: string;
 }
 interface BackupBody {
   blob: string;
+  password?: string;
 }
 type FakePutBody = E2EDeviceRegistration | BackupBody | MasterKeyBody;
 
@@ -242,8 +245,9 @@ function createFakeServer() {
   /** Every acknowledgement the server took, in order (routes/e2e.ts POST /keyshares/ack). */
   const shareAcks: Array<{ userId: string; deviceId: string; ids: string[]; cleared: number }> = [];
   /** Shaped like the axios error the real client throws: the status on `response`. */
+  // the shape axios gives a refusal: the status, and the server's sentence in the body
   const httpError = (status: number, message: string) =>
-    Object.assign(new Error(`${status}: ${message}`), { response: { status } });
+    Object.assign(new Error(`${status}: ${message}`), { response: { status, data: { success: false, error: message } } });
   const hiddenDevices = new Set<string>();
   const backups = new Map<string, { blob: string; updatedAt: string }>();
   interface StoredMessageKey {
@@ -255,6 +259,27 @@ function createFakeServer() {
   }
   const messageKeys: StoredMessageKey[] = [];
   let failMasterKeyPublish = false;
+  /**
+   * routes/e2e.ts: the account's key is replaced, and a stored backup replaced
+   * or deleted, only with the account password in the body or from a session
+   * opened by a sign-in minutes ago. The devices here have just signed in;
+   * false answers as for a session signed in longer ago than that.
+   */
+  let recentSignIn = true;
+  /**
+   * The proof a key or backup change carries, read as the route reads it
+   * (routes/e2e.ts readKeyChangeProof, before anything stored is looked at):
+   * a password that is present (null and undefined read as absent) must be a
+   * non-empty string, else 400 "Password is required" whatever the request
+   * turns out to need; one that is, proves. Without one, a sign-in made
+   * minutes ago proves.
+   */
+  const proofOf = (body: unknown): boolean => {
+    const password = (body as { password?: unknown } | undefined)?.password;
+    if (password === undefined || password === null) return recentSignIn;
+    if (typeof password !== 'string' || password.length === 0) throw httpError(400, 'Password is required');
+    return true;
+  };
   let crossSigningSupported = true;
   /** Keys the server LIES about for a device, to test what we sign (C1). */
   const forgedOwnKeys = new Map<string, { curve25519Key: string; ed25519Key: string }>();
@@ -491,6 +516,11 @@ function createFakeServer() {
           const body = payload as BackupBody;
           if (typeof body?.blob !== 'string' || body.blob.length === 0) throw new Error('400: bad blob');
           if (body.blob.length > E2E_LIMITS.KEY_BACKUP_MAX) throw new Error('400: blob too large');
+          const proven = proofOf(body);
+          const stored = backups.get(userId);
+          if (stored && stored.blob !== body.blob && !proven) {
+            throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+          }
           const updatedAt = new Date().toISOString();
           backups.set(userId, { blob: body.blob, updatedAt });
           return ok({ createdAt: updatedAt, updatedAt });
@@ -505,9 +535,16 @@ function createFakeServer() {
           }
           const entries: Array<{ deviceId: string; signature: string }> = body.deviceSignatures ?? [];
           if (entries.length > E2E_LIMITS.MAX_DEVICES) throw new Error('400: too many deviceSignatures');
-          // a replaced master key invalidates every signature the old one made
+          const proven = proofOf(body);
+          // a replaced master key invalidates every signature the old one made,
+          // and every message-key backup sealed under it goes in the same step;
+          // replacing it needs the password or a recent sign-in
           if (user.masterKey && user.masterKey !== body.masterKey) {
+            if (!proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
             for (const device of user.devices.values()) device.masterSignature = null;
+            for (let i = messageKeys.length - 1; i >= 0; i--) {
+              if (messageKeys[i].userId === userId) messageKeys.splice(i, 1);
+            }
           }
           for (const entry of entries) {
             const device = user.devices.get(entry.deviceId);
@@ -743,9 +780,14 @@ function createFakeServer() {
       async delete(url: string, config?: { data?: unknown }) {
         assertSignedIn(userId);
         if (url === '/e2e/backup') {
+          const proven = proofOf(config?.data);
+          if (backups.has(userId) && !proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
           return ok({ deleted: backups.delete(userId) });
         }
         if (url === '/e2e/message-keys') {
+          const proven = proofOf(config?.data);
+          const stored = messageKeys.some((k) => k.userId === userId);
+          if (stored && !proven) throw httpError(403, KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
           for (let i = messageKeys.length - 1; i >= 0; i--) {
             if (messageKeys[i].userId === userId) messageKeys.splice(i, 1);
           }
@@ -796,6 +838,8 @@ function createFakeServer() {
     messageKeys,
     setSignaturePublishFailure: (fail: boolean) => { failSignaturePublish = fail; },
     setMasterKeyPublishFailure: (fail: boolean) => { failMasterKeyPublish = fail; },
+    /** false: the session was opened longer ago than the window a sign-in proves for. */
+    setRecentSignIn: (recent: boolean) => { recentSignIn = recent; },
     /** Rate limit / network blip on device-list reads. */
     setDeviceListReadFailure: (fail: boolean) => { failDeviceListReads = fail; },
     /** A definitive refusal of device-list reads (403), as for a user one no longer shares a context with. */
@@ -853,7 +897,7 @@ beforeEach(() => liveServices.clear());
 function makeDevice(
   server: Server,
   userId: string,
-  opts: { keyProvider?: PickleKeyProvider; vaultNamespace?: string } = {}
+  opts: { keyProvider?: PickleKeyProvider; vaultNamespace?: string; api?: unknown } = {}
 ) {
   const keyProvider = opts.keyProvider ?? memoryKeyProvider();
   const vaultNamespace = opts.vaultNamespace ?? `v${++vaultSeq}`;
@@ -861,7 +905,7 @@ function makeDevice(
     // The fake implements the four verbs the service calls (get/put/post/
     // delete) with the `{ data: { success, data } }` envelope; axios's generic
     // method signatures cannot be met structurally, hence the cast.
-    api: server.apiFor(userId) as unknown as E2EServiceOptions['api'],
+    api: (opts.api ?? server.apiFor(userId)) as unknown as E2EServiceOptions['api'],
     keyProvider,
     wasmInput: wasmBytes,
     vaultNamespace,
@@ -2875,7 +2919,7 @@ describe('E2EService (cross-signing)', () => {
     expect(envelope).toBeTruthy();
 
     // and the user has an exit: a deliberate new account identity
-    await restarted.service.resetAccountIdentity();
+    await restarted.service.resetAccountIdentity(ACCOUNT_PASSWORD);
     expect(restarted.service.hasMasterKeyConflict()).toBe(false);
     expect(server.userOf(aliceId).masterKey).not.toBe(replacement.publicKey());
     const own = server.deviceOf(aliceId, restarted.service.deviceId);
@@ -3068,7 +3112,7 @@ describe('E2EService (cross-signing)', () => {
     const original = server.userOf(aliceId).masterKey;
 
     server.setMasterKeyPublishFailure(true);
-    await expect(phone.service.resetAccountIdentity()).rejects.toThrow();
+    await expect(phone.service.resetAccountIdentity(ACCOUNT_PASSWORD)).rejects.toThrow();
     server.setMasterKeyPublishFailure(false);
 
     // nothing changed: the account key is intact and this device still holds it
@@ -3120,7 +3164,7 @@ describe('E2EService (cross-signing)', () => {
     expect(laptop.service.hasMasterSecret()).toBe(false);
 
     // the phone is gone for good, so the laptop starts a new identity
-    await laptop.service.resetAccountIdentity();
+    await laptop.service.resetAccountIdentity(ACCOUNT_PASSWORD);
     const newKey = server.userOf(aliceId).masterKey;
     expect(newKey).not.toBe(originalKey);
     expect(laptop.service.hasMasterSecret()).toBe(true);
@@ -3159,7 +3203,7 @@ describe('E2EService (cross-signing)', () => {
     await phone.service.fetchDeviceList(aliceId, true);
     expect(phone.service.hasMasterKeyConflict()).toBe(true);
 
-    await phone.service.resetAccountIdentity();
+    await phone.service.resetAccountIdentity(ACCOUNT_PASSWORD);
 
     expect(server.userOf(aliceId).masterKey).toBe(realKey); // unchanged identity
     expect(phone.service.hasMasterKeyConflict()).toBe(false);
@@ -3571,7 +3615,7 @@ describe('E2EService (cross-signing)', () => {
     });
 
     // the laptop holds no key, so resetting really mints a new identity
-    await laptop.service.resetAccountIdentity();
+    await laptop.service.resetAccountIdentity(ACCOUNT_PASSWORD);
     expect(server.messageKeys.filter((k) => k.userId === aliceId)).toHaveLength(0);
   });
 
@@ -3751,7 +3795,7 @@ describe('E2EService (cross-signing)', () => {
     expect(server.backups.has(aliceId)).toBe(true);
 
     // the laptop holds no key, so resetting really does mint a new identity
-    await laptop.service.resetAccountIdentity();
+    await laptop.service.resetAccountIdentity(ACCOUNT_PASSWORD);
     expect(server.backups.has(aliceId)).toBe(false);
 
     const reinstall = makeDevice(server, aliceId);
@@ -3776,7 +3820,7 @@ describe('E2EService (cross-signing)', () => {
     user.masterKey = impostor.publicKey();
     user.masterSignature = impostor.sign(e2eMasterCanonical(aliceId, impostor.publicKey()));
     await phone.service.fetchDeviceList(aliceId, true);
-    await phone.service.resetAccountIdentity(); // re-publishes the held key
+    await phone.service.resetAccountIdentity(ACCOUNT_PASSWORD); // re-publishes the held key
 
     expect(server.backups.has(aliceId)).toBe(true);
     const reinstall = makeDevice(server, aliceId);
@@ -3834,6 +3878,487 @@ describe('E2EService (cross-signing)', () => {
     await phone.service.approveDevice(laptop.service.deviceId);
     expect(server.deviceOf(aliceId, laptop.service.deviceId).masterSignature).toBeTruthy();
     expect(await laptop.service.claimMasterTransfers()).toBe(true);
+  });
+});
+
+// ─── What proves a change of the account key or its backups ────────────────
+//
+// routes/e2e.ts replaces the account's key, and replaces or deletes a stored
+// backup, only with the account password in the body or from a session opened
+// by a sign-in minutes ago (spec §14.6, §15.5, §16.2). Every test here runs as
+// a session signed in longer ago than that, so a request that needs the
+// password and lacks it is refused, as the route refuses it.
+
+describe('E2EService — the account password in a change of the account key or its backups', () => {
+  interface Call {
+    verb: 'get' | 'put' | 'post' | 'delete';
+    url: string;
+    body: unknown;
+  }
+
+  /** The fake's client, recording every request with what it carried. */
+  function recordingApi(base: ReturnType<Server['apiFor']>, failDelete?: (url: string) => Error | null) {
+    const calls: Call[] = [];
+    const verb = (name: Call['verb']) =>
+      async (url: string, body?: unknown) => {
+        calls.push({ verb: name, url, body });
+        const failure = name === 'delete' ? failDelete?.(url) : null;
+        if (failure) throw failure;
+        const call = base[name] as (url: string, body?: unknown) => Promise<unknown>;
+        return call(url, body);
+      };
+    return { api: { get: verb('get'), put: verb('put'), post: verb('post'), delete: verb('delete') }, calls };
+  }
+
+  const bodiesOf = (calls: Call[], verb: Call['verb'], url: string) =>
+    calls.filter((c) => c.verb === verb && c.url === url).map((c) => c.body as Record<string, unknown>);
+
+  function signedInLongAgo() {
+    uniq++;
+    const server = createFakeServer();
+    server.setRecentSignIn(false);
+    return { server, aliceId: `alice-${uniq}` };
+  }
+
+  it('starts, publishes a first key, approves and backs up a first time with no password', async () => {
+    // The paths a device runs by itself never ask the person anything
+    const { server, aliceId } = signedInLongAgo();
+    const phoneRec = recordingApi(server.apiFor(aliceId));
+    const phone = makeDevice(server, aliceId, { api: phoneRec.api });
+    await phone.service.initialize();
+    await flushQueue();
+    expect(server.userOf(aliceId).masterKey).toBeTruthy();
+    expect(phone.service.hasMasterSecret()).toBe(true);
+    await phone.service.createKeyBackup();
+    expect(server.backups.has(aliceId)).toBe(true);
+
+    const laptopRec = recordingApi(server.apiFor(aliceId));
+    const laptop = makeDevice(server, aliceId, { api: laptopRec.api });
+    await laptop.service.initialize();
+    await flushQueue();
+    await phone.service.approveDevice(laptop.service.deviceId);
+    expect(await laptop.service.claimMasterTransfers()).toBe(true);
+    expect(laptop.service.hasMasterSecret()).toBe(true);
+
+    // a second start of the phone publishes the key it holds, the same one
+    const restarted = makeDevice(server, aliceId, {
+      keyProvider: phone.keyProvider,
+      vaultNamespace: phone.vaultNamespace,
+      api: phoneRec.api,
+    });
+    await restarted.service.initialize();
+    await flushQueue();
+    expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+
+    const calls = [...phoneRec.calls, ...laptopRec.calls];
+    const sent = [...bodiesOf(calls, 'put', '/e2e/master-key'), ...bodiesOf(calls, 'put', '/e2e/backup')];
+    expect(sent.length).toBeGreaterThan(0);
+    for (const body of sent) expect(body).not.toHaveProperty('password');
+    expect(calls.filter((c) => c.verb === 'delete')).toEqual([]);
+  });
+
+  it('sends the password of a reset in the key publication and the backup delete, and nothing to the message-key route', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const phone = makeDevice(server, aliceId);
+    await phone.service.initialize();
+    await flushQueue();
+    await phone.service.createKeyBackup();
+    server.messageKeys.push({ userId: aliceId, conversationId: 'c1', sessionId: 's1', blob: 'x', firstKnownIndex: 0 });
+    const original = server.userOf(aliceId).masterKey;
+
+    // the laptop holds no key: the reset mints a new one
+    const rec = recordingApi(server.apiFor(aliceId));
+    const laptop = makeDevice(server, aliceId, { api: rec.api });
+    await laptop.service.initialize();
+    await flushQueue();
+    rec.calls.length = 0;
+    await laptop.service.resetAccountIdentity(ACCOUNT_PASSWORD);
+
+    const publications = bodiesOf(rec.calls, 'put', '/e2e/master-key');
+    expect(publications).toHaveLength(1);
+    expect(publications[0].password).toBe(ACCOUNT_PASSWORD);
+    expect(rec.calls.filter((c) => c.verb === 'delete')).toEqual([
+      { verb: 'delete', url: '/e2e/backup', body: { data: { password: ACCOUNT_PASSWORD } } },
+    ]);
+    // the server dropped, with the old key, what was sealed under it
+    expect(server.userOf(aliceId).masterKey).not.toBe(original);
+    expect(laptop.service.hasMasterSecret()).toBe(true);
+    expect(server.backups.has(aliceId)).toBe(false);
+    expect(server.messageKeys.filter((k) => k.userId === aliceId)).toHaveLength(0);
+  });
+
+  it('re-publishes a held key over another published one with the password, and deletes no backup', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const rec = recordingApi(server.apiFor(aliceId));
+    const phone = makeDevice(server, aliceId, { api: rec.api });
+    await phone.service.initialize();
+    await flushQueue();
+    const realKey = server.userOf(aliceId).masterKey;
+    await phone.service.createKeyBackup();
+
+    const impostor = new EngineMasterKey();
+    const user = server.userOf(aliceId);
+    user.masterKey = impostor.publicKey();
+    user.masterSignature = impostor.sign(e2eMasterCanonical(aliceId, impostor.publicKey()));
+    await phone.service.fetchDeviceList(aliceId, true);
+    rec.calls.length = 0;
+    await phone.service.resetAccountIdentity(ACCOUNT_PASSWORD);
+
+    expect(bodiesOf(rec.calls, 'put', '/e2e/master-key').map((b) => b.password)).toEqual([ACCOUNT_PASSWORD]);
+    expect(rec.calls.filter((c) => c.verb === 'delete')).toEqual([]);
+    expect(server.userOf(aliceId).masterKey).toBe(realKey);
+    expect(server.backups.has(aliceId)).toBe(true);
+  });
+
+  it('carries the password in a new backup over a stored one, and none in a first one', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const rec = recordingApi(server.apiFor(aliceId));
+    const phone = makeDevice(server, aliceId, { api: rec.api });
+    await phone.service.initialize();
+    await flushQueue();
+
+    await phone.service.createKeyBackup();
+    const second = await phone.service.createKeyBackup(ACCOUNT_PASSWORD);
+
+    const writes = bodiesOf(rec.calls, 'put', '/e2e/backup');
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).not.toHaveProperty('password');
+    expect(writes[1].password).toBe(ACCOUNT_PASSWORD);
+    expect(server.backups.get(aliceId)!.blob).toBe(writes[1].blob);
+    // nothing of the password is kept where the write is recorded
+    expect(await phone.service.resolveKeyBackupWrite()).toBeNull();
+
+    const reinstall = makeDevice(server, aliceId);
+    await reinstall.service.initialize();
+    await flushQueue();
+    await reinstall.service.restoreKeyBackup(second);
+    expect(reinstall.service.hasMasterSecret()).toBe(true);
+  });
+
+  it('leaves the stored backup and nothing pending when a replace without the password is refused', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const phone = makeDevice(server, aliceId);
+    await phone.service.initialize();
+    await flushQueue();
+    const first = await phone.service.createKeyBackup();
+    const stored = server.backups.get(aliceId)!.blob;
+
+    await expect(phone.service.createKeyBackup()).rejects.toThrow(KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE);
+
+    expect(server.backups.get(aliceId)!.blob).toBe(stored);
+    // a refusal is not a write nobody confirmed: the vault is as it was
+    expect(await phone.service.resolveKeyBackupWrite()).toBeNull();
+    // and the key shown before still opens what is stored
+    const reinstall = makeDevice(server, aliceId);
+    await reinstall.service.initialize();
+    await flushQueue();
+    await reinstall.service.restoreKeyBackup(first);
+    expect(reinstall.service.hasMasterSecret()).toBe(true);
+  });
+
+  it('turns recovery off with the password in the delete, and keeps the backup when refused', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const rec = recordingApi(server.apiFor(aliceId));
+    const phone = makeDevice(server, aliceId, { api: rec.api });
+    await phone.service.initialize();
+    await flushQueue();
+    await phone.service.createKeyBackup();
+
+    // an empty password is the route's 400, as for any request that carries one
+    await expect(phone.service.deleteKeyBackup('')).rejects.toThrow('400: Password is required');
+    expect(server.backups.has(aliceId)).toBe(true);
+
+    await phone.service.deleteKeyBackup(ACCOUNT_PASSWORD);
+    expect(rec.calls.filter((c) => c.verb === 'delete').map((c) => c.body)).toEqual([
+      { data: { password: '' } },
+      { data: { password: ACCOUNT_PASSWORD } },
+    ]);
+    expect(server.backups.has(aliceId)).toBe(false);
+  });
+
+  /**
+   * A first start of a device whose key publication is held until
+   * `meanwhile` has run (another first device starting, a key stored behind
+   * its back), then sent; every refusal it gets is recorded. `putAnswer`
+   * answers the publication instead of the server; with `failReadAfterRefusal`
+   * the device-list read that follows a refusal gets no answer, once.
+   */
+  async function startHeldAcross(
+    server: Server,
+    userId: string,
+    meanwhile: (device: ReturnType<typeof makeDevice>) => Promise<void>,
+    opts: { putAnswer?: () => Promise<unknown>; failReadAfterRefusal?: boolean } = {},
+  ) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let reached!: () => void;
+    const held = new Promise<void>((resolve) => (reached = resolve));
+    const refusals: unknown[] = [];
+    let readFails = false;
+    const base = server.apiFor(userId);
+    const put = base.put as (url: string, body?: unknown) => Promise<unknown>;
+    const get = base.get as (url: string, config?: unknown) => Promise<unknown>;
+    const api = {
+      get: async (url: string, config?: unknown) => {
+        if (readFails && url.startsWith('/e2e/devices/me')) {
+          readFails = false;
+          throw new Error('Network Error');
+        }
+        return get(url, config);
+      },
+      post: base.post.bind(base),
+      delete: base.delete.bind(base),
+      put: async (url: string, body?: unknown) => {
+        if (url !== '/e2e/master-key') return put(url, body);
+        reached();
+        await released;
+        try {
+          return await (opts.putAnswer ? opts.putAnswer() : put(url, body));
+        } catch (err) {
+          refusals.push(err);
+          readFails = opts.failReadAfterRefusal === true;
+          throw err;
+        }
+      },
+    };
+    const device = makeDevice(server, userId, { api });
+    const start = device.service.initialize();
+    await held;
+    await meanwhile(device);
+    release();
+    await start;
+    await flushQueue();
+    return { device, refusals };
+  }
+
+  it('a first device whose key another first device published a moment earlier lets its own key go and waits for an approval, which hands it the account key', async () => {
+    // Neither device holds the account key and the account has none: each
+    // makes one. The publication that arrives second is a key other than the
+    // stored one, refused outside the window of a fresh sign-in, so the
+    // account key stays the first and no device that pinned it sees a change.
+    // The refused key was never published: the device lets it go, pins the
+    // account key as any new device does and waits for an approval.
+    const { server, aliceId } = signedInLongAgo();
+    let laptop!: ReturnType<typeof makeDevice>;
+    const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+      laptop = makeDevice(server, aliceId);
+      await laptop.service.initialize();
+      await flushQueue();
+    });
+    const accountKey = server.userOf(aliceId).masterKey;
+    expect(accountKey).toBeTruthy();
+    expect(refusals).toHaveLength(1);
+    expect(refusals[0]).toMatchObject({ response: { status: 403, data: { error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } } });
+
+    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+    expect(phone.service.hasMasterSecret()).toBe(false);
+    expect(phone.service.hasMasterKeyConflict()).toBe(false);
+    expect(laptop.service.hasMasterKeyConflict()).toBe(false);
+    const own = await phone.service.listOwnDevices();
+    expect(own.masterKey).toBe(accountKey);
+    expect(own.canApprove).toBe(false);
+
+    // nothing of the key it made is left in its vault: a second start holds
+    // no key, reports no conflict, and is an ordinary device waiting
+    const restarted = makeDevice(server, aliceId, {
+      keyProvider: phone.keyProvider,
+      vaultNamespace: phone.vaultNamespace,
+    });
+    await restarted.service.initialize();
+    await flushQueue();
+    expect(restarted.service.hasMasterSecret()).toBe(false);
+    expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+
+    // an approval from the device that published hands it the account key
+    await laptop.service.approveDevice(restarted.service.deviceId);
+    expect(await restarted.service.claimMasterTransfers()).toBe(true);
+    expect(restarted.service.hasMasterSecret()).toBe(true);
+    expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+    expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+    expect(server.userOf(aliceId).devices.get(restarted.service.deviceId)?.masterSignature).toBeTruthy();
+  });
+
+  it('deletes the sealed key only while it is the one this start made (the one exception to rule 1 stays that narrow)', async () => {
+    // Nothing installs another key during a start today: the guard is forced
+    // here by replacing the service's key while the publication is held
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async (held) => {
+        const laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+        (held.service as unknown as { masterKey: unknown }).masterKey = null;
+      });
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatchObject({ response: { status: 403, data: { error: KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE } } });
+
+      // The sealed copy stays: a second start of the same device still holds a key
+      const restarted = makeDevice(server, aliceId, {
+        keyProvider: phone.keyProvider,
+        vaultNamespace: phone.vaultNamespace,
+      });
+      await restarted.service.initialize();
+      await flushQueue();
+      expect(restarted.service.hasMasterSecret()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('keeps the key it made, as before, when the key stored meanwhile does not verify', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const stored = new EngineMasterKey();
+    const otherSigner = new EngineMasterKey();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        const user = server.userOf(aliceId);
+        user.masterKey = stored.publicKey();
+        user.masterSignature = otherSigner.sign(e2eMasterCanonical(aliceId, stored.publicKey()));
+      });
+      expect(refusals).toHaveLength(1);
+      expect(server.userOf(aliceId).masterKey).toBe(stored.publicKey());
+      expect(phone.service.hasMasterSecret()).toBe(true);
+      expect(phone.service.hasMasterKeyConflict()).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('lets its key go when the published key cannot be read again, and its next start pins the account key', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      let laptop!: ReturnType<typeof makeDevice>;
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+      }, { failReadAfterRefusal: true });
+      expect(refusals).toHaveLength(1);
+      expect(phone.service.hasMasterSecret()).toBe(false);
+      expect(warn.mock.calls.some(([line]) => String(line).includes('could not be read again'))).toBe(true);
+
+      const restarted = makeDevice(server, aliceId, {
+        keyProvider: phone.keyProvider,
+        vaultNamespace: phone.vaultNamespace,
+      });
+      await restarted.service.initialize();
+      await flushQueue();
+      expect(restarted.service.hasMasterSecret()).toBe(false);
+      expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+      await laptop.service.approveDevice(restarted.service.deviceId);
+      expect(await restarted.service.claimMasterTransfers()).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('keeps the key it made on any other refusal of its publication: only the refusal for want of proof lets it go', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // a 403 with another sentence, while a key the device can verify is
+      // published: the sentence, not the status, is what lets the key go
+      const other = Object.assign(new Error('403: Forbidden'), {
+        response: { status: 403, data: { success: false, error: 'Forbidden' } },
+      });
+      const { device: phone, refusals } = await startHeldAcross(server, aliceId, async () => {
+        const laptop = makeDevice(server, aliceId);
+        await laptop.service.initialize();
+        await flushQueue();
+      }, {
+        putAnswer: () => Promise.reject(other),
+      });
+      const accountKey = server.userOf(aliceId).masterKey;
+      expect(accountKey).toBeTruthy();
+      expect(refusals).toEqual([other]);
+      expect(phone.service.hasMasterSecret()).toBe(true);
+      expect(server.userOf(aliceId).masterKey).toBe(accountKey);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('publishes again at each start, the same key, while the stored key does not verify, and goes through after a fresh sign-in', async () => {
+    // A stored key whose signature does not verify is read as no key, so the
+    // device makes one; publishing it still replaces the stored key, which
+    // outside the window of a fresh sign-in is refused: the device stays
+    // unsigned, with no conflict to show, until a start inside the window
+    const { server, aliceId } = signedInLongAgo();
+    const stored = new EngineMasterKey();
+    const otherSigner = new EngineMasterKey();
+    const user = server.userOf(aliceId);
+    user.masterKey = stored.publicKey();
+    user.masterSignature = otherSigner.sign(e2eMasterCanonical(aliceId, stored.publicKey()));
+
+    const rec = recordingApi(server.apiFor(aliceId));
+    const phone = makeDevice(server, aliceId, { api: rec.api });
+    await phone.service.initialize();
+    await flushQueue();
+    expect(phone.service.hasMasterSecret()).toBe(true);
+    expect(phone.service.hasMasterKeyConflict()).toBe(false);
+    expect(user.masterKey).toBe(stored.publicKey());
+    expect(user.devices.get(phone.service.deviceId)?.masterSignature ?? null).toBeNull();
+
+    const restarted = makeDevice(server, aliceId, {
+      keyProvider: phone.keyProvider,
+      vaultNamespace: phone.vaultNamespace,
+      api: rec.api,
+    });
+    await restarted.service.initialize();
+    await flushQueue();
+    const sent = bodiesOf(rec.calls, 'put', '/e2e/master-key');
+    expect(sent).toHaveLength(2);
+    expect(sent[1].masterKey).toBe(sent[0].masterKey);
+    for (const body of sent) expect(body).not.toHaveProperty('password');
+    expect(user.masterKey).toBe(stored.publicKey());
+    expect(restarted.service.hasMasterKeyConflict()).toBe(false);
+
+    server.setRecentSignIn(true);
+    const signedIn = makeDevice(server, aliceId, {
+      keyProvider: phone.keyProvider,
+      vaultNamespace: phone.vaultNamespace,
+      api: rec.api,
+    });
+    await signedIn.service.initialize();
+    await flushQueue();
+    expect(user.masterKey).toBe(sent[0].masterKey);
+    expect(user.devices.get(signedIn.service.deviceId)?.masterSignature).toBeTruthy();
+  });
+
+  it('logs no password when the backup delete of a reset fails, and the reset stands', async () => {
+    const { server, aliceId } = signedInLongAgo();
+    const phone = makeDevice(server, aliceId);
+    await phone.service.initialize();
+    await flushQueue();
+    await phone.service.createKeyBackup();
+
+    // a refusal as axios hands it over: the error holds the request, body included
+    const rec = recordingApi(server.apiFor(aliceId), (url) =>
+      url === '/e2e/backup'
+        ? Object.assign(new Error('Request failed with status code 503'), {
+            config: { data: JSON.stringify({ password: ACCOUNT_PASSWORD }) },
+            response: { status: 503 },
+          })
+        : null
+    );
+    const laptop = makeDevice(server, aliceId, { api: rec.api });
+    await laptop.service.initialize();
+    await flushQueue();
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {})
+    );
+    try {
+      await laptop.service.resetAccountIdentity(ACCOUNT_PASSWORD);
+      expect(JSON.stringify(spies.map((spy) => spy.mock.calls))).not.toContain(ACCOUNT_PASSWORD);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(laptop.service.hasMasterSecret()).toBe(true);
+    expect(server.backups.has(aliceId)).toBe(true);
   });
 });
 
@@ -9963,7 +10488,7 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
       async function ownLandingWithoutRecord(d: Awaited<ReturnType<typeof backupDevice>>) {
         d.failNextWrite(false, networkError());
         await unconfirmed(d.service.createKeyBackup());
-        await d.service.deleteKeyBackup();
+        await d.service.deleteKeyBackup(ACCOUNT_PASSWORD);
         d.landFailedWrite();
         expect((await d.service.resolveKeyBackupWrite())?.outcome).toBe('changed');
       }
@@ -10069,13 +10594,13 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
       const api = (d.service as unknown as { client: { delete: (url: string) => Promise<unknown> } }).client;
       const refused = vi.spyOn(api, 'delete').mockRejectedValueOnce(networkError());
       try {
-        await expect(d.service.deleteKeyBackup()).rejects.toThrow('Network Error');
+        await expect(d.service.deleteKeyBackup(ACCOUNT_PASSWORD)).rejects.toThrow('Network Error');
       } finally {
         refused.mockRestore();
       }
       expect(await d.record()).toBeDefined();
 
-      await d.service.deleteKeyBackup();
+      await d.service.deleteKeyBackup(ACCOUNT_PASSWORD);
       expect(await d.record()).toBeUndefined();
       expect(d.server.backups.has(d.userId)).toBe(false);
     });
@@ -10140,7 +10665,7 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
       await d.service.createKeyBackup();
       d.failNextWrite(false, networkError());
       await unconfirmed(d.service.createKeyBackup());
-      await d.service.deleteKeyBackup();
+      await d.service.deleteKeyBackup(ACCOUNT_PASSWORD);
       expect(await d.record()).toBeUndefined();
       expect(await d.service.resolveKeyBackupWrite()).toBeNull();
 
@@ -10354,7 +10879,7 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
       d.failNextWrite(false, networkError());
       await unconfirmed(d.service.createKeyBackup());
       // no record left, and this device's own write lands
-      await d.service.deleteKeyBackup();
+      await d.service.deleteKeyBackup(ACCOUNT_PASSWORD);
       d.landFailedWrite();
       display.service = d.service;
       await useE2EStore.getState().loadKeyBackup(d.userId);
@@ -10387,7 +10912,7 @@ describe('E2EService — a key backup write that gets no usable answer (spec §1
       const d = await backupDevice();
       d.failNextWrite(false, networkError());
       await unconfirmed(d.service.createKeyBackup());
-      await d.service.deleteKeyBackup();
+      await d.service.deleteKeyBackup(ACCOUNT_PASSWORD);
       d.landFailedWrite();
       const release = await holdQueue(d.service);
       try {
