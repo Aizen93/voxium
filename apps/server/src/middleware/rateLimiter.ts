@@ -161,8 +161,11 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   // 5 in 15 minutes, then the three routes answer 429 for 15 minutes to that
   // session (signing in is not affected). Never the account alone: a bucket
   // any one session can fill is a lock that session holds on every other
-  // session of the account.
-  sessionRevoke:  { keyPrefix: 'rl:sessrvk',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device changes (per session)' },
+  // session of the account. The device routes and the routes that replace the
+  // account's key or change its backups (routes/e2e.ts) charge it too, the
+  // registration and those three inside the handler and only when the body
+  // carries a password.
+  sessionRevoke:  { keyPrefix: 'rl:sessrvk',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Wrong account passwords from a session: sign-outs, password change, device and account key changes (per session)' },
   consent:        { keyPrefix: 'rl:consent',  points: 10,  duration: 60,  blockDuration: 0,   keyType: 'userId',   label: 'Accept legal documents' },
   deleteAccount:  { keyPrefix: 'rl:delacct',  points: 5,   duration: 900, blockDuration: 900, keyType: 'userId', label: 'Delete own account' },
   totp:           { keyPrefix: 'rl:totp',     points: 10,  duration: 60,  blockDuration: 300, keyType: 'userId', label: 'TOTP Management' },
@@ -322,8 +325,18 @@ const DEFAULTS: Record<string, RateLimitDef> = {
   e2eScopeStates: { keyPrefix: 'rl:e2escope',  points: 200, duration: 3600, blockDuration: 0, keyType: 'userId', label: 'E2E Cached Scope States' },
   // Cross-signing writes must NOT share the 5/hour device-registration
   // bucket: setting up several devices costs a publish plus one approval
-  // each, and a 429 mid-approval leaves a device half-approved.
-  e2eApprove:     { keyPrefix: 'rl:e2eappr',   points: 30,  duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Approval' },
+  // each, and a 429 mid-approval leaves a device half-approved. The key
+  // backup's write and delete count here too. A request of the master-key
+  // publication or of the key backup refused for its password (a wrong one,
+  // or the step-up bucket's 429) gets its point back (rateLimitE2EApprove):
+  // the step-up bucket bounds those, and a person who mistyped the password
+  // must not find an approval closed for the hour once it is right. A request
+  // refused for want of any proof keeps its point: it took the account row
+  // lock, and this bucket is what bounds how often a session can ask. So it
+  // is keyed per account AND session (byUserSession), never per account: one
+  // session spending it leaves the account's other sessions their own, the
+  // reset, the backup changes and the approvals included.
+  e2eApprove:     { keyPrefix: 'rl:e2eappr',   points: 30,  duration: 3600, blockDuration: 0,  keyType: 'userId', label: 'E2E Approval (per session)' },
   // Incoming webhooks. The execute endpoint is public and unauthenticated, so
   // it carries two buckets. Per WEBHOOK: 30/min, keyed on a webhook id that
   // has ALREADY passed token validation — an unvalidated id from the URL would
@@ -466,7 +479,7 @@ export async function resetRateLimit(name: string): Promise<void> {
  * The buckets keyed by byUserSession: a user id clears them by scan
  * (clearUserRateLimits).
  */
-const SESSION_KEYED_BUCKETS = ['sessionsRead', 'sessionRevoke'] as const;
+const SESSION_KEYED_BUCKETS = ['sessionsRead', 'sessionRevoke', 'e2eApprove'] as const;
 
 /**
  * Delete all rate limit keys for a specific user id, address or e-mail (the
@@ -1267,7 +1280,19 @@ export const rateLimitE2EStatus = createMiddleware('e2eStatus', byUserId);
 export const rateLimitE2EShares = createMiddleware('e2eShares', byUserId);
 export const rateLimitE2EShareAck = createMiddleware('e2eShareAck', byUserId);
 export const rateLimitE2EScopeStates = createMiddleware('e2eScopeStates', byUserId);
-export const rateLimitE2EApprove = createMiddleware('e2eApprove', byUserId);
+/**
+ * Set by the master-key publication and the key backup's write and delete
+ * when the request was refused for its password: a wrong one
+ * (PasswordStepUpError) or the step-up bucket's 429. Their only refusals
+ * whose point the approval bucket gives back; the step-up bucket bounds them.
+ */
+export const E2E_APPROVE_NOT_COUNTED_LOCAL = 'e2eApproveNotCounted';
+/** Every request keeps its charge, except the refusals marked
+ *  E2E_APPROVE_NOT_COUNTED_LOCAL (see e2eApprove in the table above). Keyed
+ *  per account and session (byUserSession). */
+export const rateLimitE2EApprove = createMiddleware('e2eApprove', byUserSession, {
+  refundUnless: (res) => res.locals[E2E_APPROVE_NOT_COUNTED_LOCAL] !== true,
+});
 // Incoming webhooks. Mount the per-IP bucket FIRST on the execute route; mount
 // rateLimitWebhookExecute ONLY AFTER the token has been validated — its key is
 // req.params.webhookId, which is attacker-controlled until then.

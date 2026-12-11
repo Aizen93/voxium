@@ -22,7 +22,8 @@ const meta: E2EAttachmentMeta = {
   fileName: 'vacation photo.png',
   fileSize: 123_456,
   mimeType: 'image/png',
-  key: 'q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq83',
+  // canonical, as an encoder writes it: the last character's spare bits are zero (spec §4)
+  key: 'q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80',
   iv: 'q83vEjRWeJq83vEj',
 };
 

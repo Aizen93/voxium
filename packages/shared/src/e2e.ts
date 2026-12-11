@@ -239,10 +239,24 @@ export function isE2EScopeStatesScope(scope: unknown): scope is string {
   return OPAQUE_ID_RE.test(scope);
 }
 
-/** 32-byte key, unpadded standard base64 (vodozemac canonical encoding). */
-export const E2E_KEY_B64_RE = /^[A-Za-z0-9+/]{43}$/;
-/** 64-byte Ed25519 signature, unpadded standard base64. */
-export const E2E_SIGNATURE_B64_RE = /^[A-Za-z0-9+/]{86}$/;
+/*
+ * Keys and signatures are taken only in their CANONICAL unpadded standard
+ * base64 form: the one string that decoding and encoding again (without
+ * padding) gives back. 43 characters carry 258 bits for a 32-byte key and 86
+ * carry 516 for a 64-byte signature, so the last character holds 2 (key) or 4
+ * (signature) bits past the data. A lenient decoder (Node's Buffer) drops
+ * them, vodozemac's refuses them when they are not zero: a string with them
+ * set would pass a server check and be refused by every client, which would
+ * then read a valid key or signature as missing. So the last character is
+ * restricted to the values whose spare bits are zero: the multiples of 4
+ * (A E I M Q U Y c g k o s w 0 4 8) for a key, of 16 (A Q g w) for a
+ * signature. Every validator of these fields reads these two patterns, the
+ * server's signature check included (utils/e2eVerify.ts).
+ */
+/** 32-byte key, canonical unpadded standard base64 (vodozemac's encoding). */
+export const E2E_KEY_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
+/** 64-byte Ed25519 signature, canonical unpadded standard base64. */
+export const E2E_SIGNATURE_B64_RE = /^[A-Za-z0-9+/]{85}[AQgw]$/;
 /** vodozemac KeyId, unpadded standard base64 (short). */
 export const E2E_KEY_ID_B64_RE = /^[A-Za-z0-9+/]{1,32}$/;
 /** Client-generated device id — stable per install, URL-safe. */
@@ -471,8 +485,8 @@ export interface E2EPreKey {
  * `PUT /e2e/devices`: register or replace one of the caller's devices (spec
  * §4.2). A request that would add a device, or give one new identity keys,
  * needs proof: the account `password`, or a session opened by a sign-in at
- * most DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS ago. The same device id with the
- * same identity keys needs none.
+ * most FRESH_SIGN_IN_PROOF_SECONDS ago. The same device id with the same
+ * identity keys needs none.
  */
 export interface E2EDeviceRegistration {
   deviceId: string;
@@ -491,19 +505,64 @@ export interface E2EDeviceRevokeRequest {
 }
 
 /**
- * How long after a sign-in its session may add a device, or give one new
- * identity keys, without the account password: the life of a sign-in's first
- * access token. Only a session opened by a sign-in with the account's
- * credentials counts, never one an old refresh token was upgraded into.
+ * How long after a sign-in its session may, without the account password,
+ * add a device or give one new identity keys, replace the account's key, or
+ * replace or delete its backups: the life of a sign-in's first access token.
+ * Only a session opened by a sign-in with the account's credentials counts,
+ * never one an old refresh token was upgraded into.
  */
-export const DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS = 900;
+export const FRESH_SIGN_IN_PROOF_SECONDS = 900;
 
 /**
  * The 403 of a device registration that would add a device, or give one new
  * identity keys, from a session that proves neither (no password, and no
- * sign-in within DEVICE_CHANGE_FRESH_SIGN_IN_SECONDS).
+ * sign-in within FRESH_SIGN_IN_PROOF_SECONDS).
  */
 export const DEVICE_PASSWORD_REQUIRED_MESSAGE = 'Your password is required to set up encryption on this device';
+
+/**
+ * The 403 of a request that would replace the account's published key, or
+ * replace or delete its key backup or its message-key backups, from a session
+ * that proves neither the account password nor a sign-in within
+ * FRESH_SIGN_IN_PROOF_SECONDS (spec §14.6, §15.5, §16.2).
+ */
+export const KEY_CHANGE_PASSWORD_REQUIRED_MESSAGE =
+  "Your password is required to change your account's encryption key or its backups";
+
+/**
+ * `PUT /e2e/master-key`: publish the account's key, optionally signing
+ * devices with it (spec §14.6). The first key, and the key already published,
+ * need no proof; a different key replaces the published one and needs the
+ * account `password`, or a sign-in within FRESH_SIGN_IN_PROOF_SECONDS.
+ */
+export interface E2EMasterKeyPublication {
+  masterKey: string;
+  masterSignature: string;
+  deviceSignatures?: Array<{ deviceId: string; signature: string }>;
+  /** The account password, when the person typed it for this change. */
+  password?: string;
+}
+
+/**
+ * `PUT /e2e/backup`: store the key backup (spec §15.5). The first one, and
+ * the blob already stored, need no proof; a different blob replaces the
+ * stored one and needs the account `password`, or a recent sign-in.
+ */
+export interface E2EKeyBackupWrite {
+  blob: string;
+  /** The account password, when the person typed it for this change. */
+  password?: string;
+}
+
+/**
+ * `DELETE /e2e/backup` and `DELETE /e2e/message-keys`: a request that deletes
+ * something stored needs the account `password`, or a recent sign-in; one
+ * that finds nothing stored deletes nothing and needs neither.
+ */
+export interface E2EKeyChangeProof {
+  /** The account password, when the person typed it for this change. */
+  password?: string;
+}
 
 /** One entry of a user's published device list. */
 export interface E2EDeviceEntry {
