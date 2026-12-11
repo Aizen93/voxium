@@ -3,6 +3,9 @@
 #    reviewed deliberately (changelog + RustSec) instead of rotting silently
 #  - RustSec advisories against the locked dependency tree (cargo audit)
 #  - license policy: no GPL/AGPL/LGPL may enter the crypto dependency tree
+# The first is a job of its own (`vodozemac`): a newer release waiting for its
+# review must never stop the audit and the license check (`watch`) from
+# running, as it did from the release of vodozemac 0.12.0 on.
 name: crypto-deps-watch
 
 on:
@@ -19,20 +22,16 @@ permissions:
   contents: read
 
 jobs:
-  watch:
+  vodozemac:
+    name: newer vodozemac release
     runs-on: ubuntu-latest
-    # About 3 minutes (building cargo-audit); past 20 the run is hung
-    timeout-minutes: 20
+    # One request to crates.io, bounded and retried; past 5 minutes it is hung
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: packages/crypto-engine
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
 
       - name: Check for a newer vodozemac release
         run: |
@@ -55,6 +54,21 @@ jobs:
             exit 1
           fi
 
+  watch:
+    runs-on: ubuntu-latest
+    # About 3 minutes (building cargo-audit); past 20 the run is hung
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/crypto-engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
       - name: Ensure lockfile (committed lockfile is authoritative)
         run: test -f Cargo.lock || cargo generate-lockfile
 
@@ -64,6 +78,8 @@ jobs:
           cargo audit
 
       - name: License policy (no GPL/AGPL/LGPL in the crypto tree)
+        # Reported also when the audit above failed
+        if: ${{ !cancelled() }}
         run: |
           VIOLATIONS=$(cargo metadata --format-version 1 \
             | python3 -c "
