@@ -205,101 +205,85 @@ describe('the ws, engine.io and cross-spawn overrides', () => {
   });
 });
 
-describe('the tar override and the advisories the audit accepts', () => {
+describe('tar, mediasoup and the advisories the audit accepts', () => {
   const pkg = JSON.parse(read('package.json')) as { pnpm: Record<string, unknown> & { overrides: Record<string, string> } };
   const lock = read('pnpm-lock.yaml');
   const workspace = read('pnpm-workspace.yaml');
 
-  /** The `auditConfig.ignoreGhsas` entries of pnpm-workspace.yaml, in file order. */
-  function accepted(): string[] {
-    const start = workspace.indexOf('\nauditConfig:\n  ignoreGhsas:\n');
-    if (start === -1) return [];
-    const ids: string[] = [];
-    for (const line of workspace.slice(start + '\nauditConfig:\n  ignoreGhsas:\n'.length).split('\n')) {
-      const entry = /^ {4}- (\S+)$/.exec(line);
-      if (!entry) break;
-      ids.push(entry[1]);
-    }
-    return ids;
-  }
-
-  it('holds tar inside major 7, at the last release that fixes anything there', () => {
-    // mediasoup 3.32's install script pipes its download into tar.extract(),
-    // which major 8 no longer returns as a stream. A bare, unbounded key hands
-    // that script major 8 at the next resolution; a bare bounded one would hold
-    // a later mediasoup, which asks for major 8, on major 7
-    expect(Object.keys(pkg.pnpm.overrides).filter((k) => k === 'tar' || k.startsWith('tar@'))).toEqual([
-      'tar@>=7.0.0 <7.5.24',
-    ]);
-    expect(pkg.pnpm.overrides['tar@>=7.0.0 <7.5.24']).toBe('>=7.5.24 <8');
-    expect(lock).toContain("  tar@>=7.0.0 <7.5.24: '>=7.5.24 <8'\n");
+  it('nothing holds tar back: mediasoup asks for major 8 and one release of it is resolved', () => {
+    // tar is in the tree only for mediasoup, whose install script unpacks the
+    // prebuilt worker with it. Up to mediasoup 3.32 that script could only
+    // call tar 7, which an override held there; from 3.33 it asks for tar 8.
+    // An override key for tar could hand that script a major it cannot call:
+    // a bare `tar`, a `tar@<range>` or one scoped to a dependent (`x>tar`),
+    // in the manifest, in the workspace file or recorded in the lockfile (an
+    // override line carries a range; a package entry ends at its colon, or
+    // with `{}` when the package has no dependency)
+    const namesTar = (key: string) => /(^|>)tar(@|$)/.test(key);
+    expect(Object.keys(pkg.pnpm.overrides).filter(namesTar)).toEqual([]);
+    expect(workspace).not.toMatch(/^overrides:/m);
+    expect(lock).not.toMatch(/^ {2}'?(?:[^\n:']+>)?tar(?:@[^\n:']*)?'?: [^{\s]/m);
     const resolved = lockedVersions(lock, 'tar');
     expect(resolved).toHaveLength(1);
-    expect(atOrAboveInMajor(resolved[0], '7.5.24'), resolved[0]).toBe(true);
+    expect(atOrAboveInMajor(resolved[0], '8.0.5'), resolved[0]).toBe(true);
   });
 
-  it('the accepted advisories are exactly the listed ones of tar 7, in one place', () => {
-    // The high advisories pnpm audit reports for tar 7.5.24 (2026-12-05), none
-    // of which a release of major 7 fixes. A new one fails the audit until it
-    // is read and added here and in pnpm-workspace.yaml
-    expect(accepted()).toEqual([
-      'GHSA-25mm-r35j-6hgm',
-      'GHSA-3wwj-8j6r-q339',
-      'GHSA-4pf9-5fpx-xmr6',
-      'GHSA-6wwr-g865-f46r',
-      'GHSA-72fp-85cc-g945',
-      'GHSA-7c32-79xj-j3jp',
-      'GHSA-9239-v992-p74f',
-      'GHSA-98v3-7xjr-fg83',
-      'GHSA-9hmx-4f52-v64x',
-      'GHSA-ffhw-4r4q-5cwv',
-      'GHSA-gvrf-jx37-rjv5',
-      'GHSA-hqgx-p3r3-2cfg',
-      'GHSA-jmj2-9c5q-vw73',
-      'GHSA-mhqm-9wj8-w7r4',
-      'GHSA-mpg7-vg3p-wc3m',
-      'GHSA-qv2w-fc3h-pm27',
-      'GHSA-rgjp-p5j7-w36x',
-      'GHSA-wpwg-r92p-fjjh',
-      'GHSA-xm6h-2993-3ch9',
-    ]);
-    // One list: the workspace file. No second one in the manifest, no switch on
-    // the audit command, no other audit setting in the workspace file
-    expect(pkg.pnpm).not.toHaveProperty('auditConfig');
-    expect(workspace.match(/^auditConfig:$/gm) ?? []).toHaveLength(accepted().length > 0 ? 1 : 0);
-    expect(workspace).not.toMatch(/^ {2}ignoreCves:/m);
-    expect(workspace).not.toMatch(/^auditLevel:/m);
-    expect(read('.github/workflows/ci.yml')).not.toMatch(/pnpm audit[^\n]*--ignore/);
+  it('mediasoup stays at or above the release that asks for tar 8, and is the only dependent of tar', () => {
+    // A resolution back to 3.32 would bring tar 7 and its advisories with it
+    const resolved = lockedVersions(lock, 'mediasoup');
+    expect(resolved).toHaveLength(1);
+    expect(atOrAboveInMajor(resolved[0], '3.33.0'), resolved[0]).toBe(true);
+    const dependents = [...lock.matchAll(/^ {2}'?(\S+?)@\d[^\n]*:\n(?: {4}[^\n]*\n)*? {6}tar: \d/gm)].map((m) => m[1]);
+    expect([...new Set(dependents)]).toEqual(['mediasoup']);
+    // No package of the workspace asks for tar itself (an importer's entry is
+    // the name alone, then its specifier)
+    expect(lock).not.toMatch(/^ {6}'?tar'?:\n {8}specifier:/m);
   });
 
-  it('the reason stands right above the list', () => {
-    const start = workspace.indexOf('\nauditConfig:\n');
-    expect(start, 'auditConfig').toBeGreaterThan(-1);
-    const above = workspace.slice(0, start).split('\n');
-    const comment: string[] = [];
-    while (above.length > 0 && above[above.length - 1].startsWith('#')) comment.unshift(above.pop()!.replace(/^#\s?/, ''));
-    const reason = comment.join(' ');
-    expect(reason).toContain('tar is in the tree only for mediasoup');
-    expect(reason).toContain('its install script (npm-scripts.mjs)');
-    expect(reason).toContain('this project sets none');
-    expect(reason).toContain('Nothing loads tar while the server runs');
-    expect(reason).toContain('mediasoup 3.33 asks for tar 8');
-  });
-
-  it('the list lasts only as long as tar 7 does, and tar 7 only as long as mediasoup asks for it', () => {
-    const tar7 = lockedVersions(lock, 'tar').some((v) => v.startsWith('7.'));
-    // Once no tar 7 is resolved, every entry is an advisory accepted for nothing
-    if (!tar7) expect(accepted()).toEqual([]);
-    // The reason names one dependent. While tar 7 is resolved, that dependent
-    // is the only package of the lockfile that depends on tar
-    if (tar7) {
-      const dependents = [...lock.matchAll(/^ {2}'?(\S+?)@\d[^\n]*:\n(?: {4}[^\n]*\n)*? {6}tar: 7\./gm)].map((m) => m[1]);
-      expect([...new Set(dependents)]).toEqual(['mediasoup']);
-      // And this project names no other source for the worker that script unpacks
-      for (const file of ['Dockerfile', '.github/workflows/ci.yml', '.github/workflows/server-image.yml', 'package.json']) {
-        expect(read(file), file).not.toContain('MEDIASOUP_WORKER_PREBUILT_DOWNLOAD_BASE_URL');
-      }
+  it('the worker that script unpacks comes from the release of the installed mediasoup', () => {
+    // The install script downloads the prebuilt worker from mediasoup's own
+    // release and unpacks it, unless one of these settings names another
+    // source, another binary or a local build: the project sets none, in the
+    // image, in a workflow, in a compose file or in a manifest script
+    const settings = [
+      'MEDIASOUP_WORKER_PREBUILT_DOWNLOAD_BASE_URL',
+      'MEDIASOUP_SKIP_WORKER_PREBUILT_DOWNLOAD',
+      'MEDIASOUP_WORKER_BIN',
+      'MEDIASOUP_LOCAL_DEV',
+    ];
+    const files = [
+      'Dockerfile',
+      'docker-compose.yml',
+      'docker-compose.production.yml',
+      '.github/ci/compose.yml',
+      '.github/workflows/ci.yml',
+      '.github/workflows/server-image.yml',
+      '.github/workflows/docker.yml',
+      '.github/workflows/integration-scripts.yml',
+      '.github/workflows/release.yml',
+      'package.json',
+      'apps/server/package.json',
+    ];
+    for (const file of files) {
+      const text = read(file);
+      for (const setting of settings) expect(text, `${file}: ${setting}`).not.toContain(setting);
     }
+  });
+
+  it('the audit accepts no advisory, and only the workspace file could say otherwise', () => {
+    // An advisory that is read and accepted goes into auditConfig.ignoreGhsas
+    // of pnpm-workspace.yaml with its reason above it, and its entries are
+    // pinned here in the same change. Today there is none: no list in the
+    // workspace file, none in the manifest, no switch on the audit command
+    expect(workspace).not.toMatch(/^auditConfig:/m);
+    expect(workspace).not.toMatch(/^\s*(ignoreGhsas|ignoreCves):/m);
+    expect(workspace).not.toMatch(/^auditLevel:/m);
+    // The spelling a later pnpm reads (`audit.ignore`, `audit.level`)
+    expect(workspace).not.toMatch(/^audit:/m);
+    expect(pkg.pnpm).not.toHaveProperty('auditConfig');
+    const ci = read('.github/workflows/ci.yml');
+    expect(ci).not.toMatch(/pnpm audit[^\n]*--ignore/);
+    expect(ci).toMatch(/run: pnpm audit --prod --audit-level=high\r?\n/);
   });
 });
 
