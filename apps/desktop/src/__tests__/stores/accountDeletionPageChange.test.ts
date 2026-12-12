@@ -51,6 +51,8 @@ const storage = vi.hoisted(() => ({
   getRefreshToken: vi.fn(() => null as string | null),
   setTokens: vi.fn((access: string) => void events.push(`tokens set (${access})`)),
   clearTokens: vi.fn(() => void events.push('tokens cleared')),
+  // a sign-in lets go of the memory only: what is stored stays until it is replaced
+  setAsideStoredSession: vi.fn(() => null),
   clearSessionTokens: vi.fn((_endedToken: string | null) => { storage.clearTokens(); return 'cleared' as const; }),
   reloadAfterSessionChange: vi.fn(),
   announceSessionEnded: vi.fn(),

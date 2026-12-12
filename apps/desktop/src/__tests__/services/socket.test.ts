@@ -375,12 +375,29 @@ describe('services/socket — handshake refused for an expired token', () => {
     warn.mockRestore();
   });
 
+  it("'User not found' (the account was deleted while this page's connection was down) asks for ONE refresh: refused, it signs the page out", async () => {
+    const mod = await freshSocketModule();
+    mod.connectSocket('token-1');
+    const socket = createdSockets[0];
+    storage.getAccessToken.mockReturnValue('token-1');
+    session.refreshAccessToken.mockRejectedValueOnce(new session.SessionLostError('refused'));
+
+    refuseHandshake(socket, 'User not found');
+    await tick();
+
+    expect(session.refreshAccessToken).toHaveBeenCalledTimes(1);
+    expect(socket.connect).not.toHaveBeenCalled();
+    // the sign-in page says why: kept for the trip there, which the refused refresh starts
+    expect(session.noteIgnoredSessionEnd).toHaveBeenCalledWith('deleted');
+    expect(session.noteIgnoredSessionEnd.mock.invocationCallOrder[0]).toBeLessThan(session.refreshAccessToken.mock.invocationCallOrder[0]);
+  });
+
   it('every other refusal (banned, unverified, consent) renews nothing and reopens nothing', async () => {
     const mod = await freshSocketModule();
     mod.connectSocket('token-1');
     const socket = createdSockets[0];
 
-    for (const message of ['Account banned', 'Email not verified', 'Consent required', 'User not found']) {
+    for (const message of ['Account banned', 'Email not verified', 'Consent required']) {
       refuseHandshake(socket, message);
     }
     await tick();

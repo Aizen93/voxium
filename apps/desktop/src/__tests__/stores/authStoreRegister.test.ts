@@ -34,11 +34,12 @@ vi.mock('../../services/socket', () => ({
   onConnectionStatusChange: vi.fn(() => () => {}),
   getConnectionStatus: vi.fn(() => 'connected'),
 }));
-const storage = vi.hoisted(() => ({ setTokens: vi.fn(), clearTokens: vi.fn() }));
+const storage = vi.hoisted(() => ({ setTokens: vi.fn(), clearTokens: vi.fn(), setAsideStoredSession: vi.fn(() => null) }));
 vi.mock('../../services/tokenStorage', () => ({
   getAccessToken: vi.fn(() => null),
   setTokens: storage.setTokens,
   clearTokens: storage.clearTokens,
+  setAsideStoredSession: storage.setAsideStoredSession,
   getRefreshToken: vi.fn(() => null),
   clearSessionTokens: vi.fn(() => { storage.clearTokens(); return 'cleared'; }),
   reloadAfterSessionChange: vi.fn(),
@@ -307,8 +308,9 @@ describe('authStore.completeRegistration — the code creates the account', () =
     await useAuthStore.getState().completeRegistration('123456');
 
     expect(api.post).toHaveBeenCalledWith('/auth/register/complete', { pendingId: 'p1', code: '123456', client: 'web' });
-    // The stale session of this launch is dropped BEFORE the request goes out
-    expect(storage.clearTokens.mock.invocationCallOrder[0]).toBeLessThan(api.post.mock.invocationCallOrder[0]);
+    // The stale session of this launch is set aside BEFORE the request goes out; what is stored stays until it is replaced
+    expect(storage.setAsideStoredSession.mock.invocationCallOrder[0]).toBeLessThan(api.post.mock.invocationCallOrder[0]);
+    expect(storage.clearTokens).not.toHaveBeenCalled();
     expect(socket.disconnectSocket.mock.invocationCallOrder[0]).toBeLessThan(api.post.mock.invocationCallOrder[0]);
     expect(storage.setTokens).toHaveBeenCalledWith('at', 'rt', true);
     expect(socket.connectSocket).toHaveBeenCalledWith('at');

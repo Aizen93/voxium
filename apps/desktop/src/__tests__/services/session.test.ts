@@ -22,6 +22,7 @@ const storage = vi.hoisted(() => ({
   getRefreshToken: vi.fn(() => storage.refresh),
   setTokens: vi.fn((a: string, r: string) => { storage.access = a; storage.refresh = r; }),
   clearTokens: vi.fn(() => { storage.access = null; storage.refresh = null; }),
+  keepRenewalOfSetAsideSession: vi.fn(),
   // The persisted clear a session-ending navigation waits for; resolved at
   // once unless a test holds it
   flushTokenStorage: vi.fn(async () => {}),
@@ -133,6 +134,7 @@ vi.mock('../../services/tokenStorage', () => ({
   twinSyncPending: storage.twinSyncPending,
   awaitTwinSync: storage.awaitTwinSync,
   askTwinsForNewestPair: storage.askTwinsForNewestPair,
+  keepRenewalOfSetAsideSession: storage.keepRenewalOfSetAsideSession,
 }));
 
 import {
@@ -401,6 +403,9 @@ describe('session — refreshAccessToken', () => {
     expect(storage.setTokens).not.toHaveBeenCalled();
     expect(storage.access).toBeNull();
     expect(navigate).not.toHaveBeenCalled();
+    // offered to what is stored, which takes it only after a sign-in set the
+    // session aside, and only in place of the pair that was sent
+    expect(storage.keepRenewalOfSetAsideSession).toHaveBeenCalledWith(expect.any(String), 'access-new', 'refresh-new');
   });
 
   it('a refusal that lands after a logout does not navigate either (the login page is already up)', async () => {

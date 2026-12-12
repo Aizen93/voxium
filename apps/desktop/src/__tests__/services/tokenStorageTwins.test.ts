@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   getAccessToken, getRefreshToken, setTokens, flushTokenStorage, hydrateTokens, announceSessionEnded,
   createKeychainSessionStore, reloadAfterSessionChange, twinSyncPending, awaitTwinSync, SESSION_CHANNEL_NAME, TWIN_SYNC_WAIT_MS,
-  TWIN_SYNC_ANSWER_INTERVAL_MS,
+  TWIN_SYNC_ANSWER_INTERVAL_MS, accountScopeOf, holdsStoredSessionOf,
   _resetTokenStorageForTests, _setPageReloadForTests, _setSessionChannelForTests, type SessionChannel,
 } from '../../services/tokenStorage';
 
@@ -167,6 +167,45 @@ describe('the not-remembered tabs of one session keep each other current', () =>
     expect(getRefreshToken()).toBe(mine.refreshToken);
     await flushTokenStorage();
     expect(sessionStorage.getItem(REFRESH)).toBe(mine.refreshToken);
+  });
+
+  it("an 'ended' that names the account (it was deleted) ends every not-remembered session of it, whichever sign-in it came from", async () => {
+    const mine = pairOf('s-of-my-own-sign-in', 3);
+    setTokens(mine.accessToken, mine.refreshToken, false);
+    await flushTokenStorage();
+
+    // another account's deletion, a malformed one, and an older build's message that names only its session
+    channel.deliver({ type: 'ended', sid: 's-1', account: accountScopeOf('user-y') });
+    channel.deliver({ type: 'ended', sid: 's-1', account: 12 });
+    channel.deliver({ type: 'ended', sid: 's-1' });
+    expect(getRefreshToken()).toBe(mine.refreshToken);
+    expect(holdsStoredSessionOf('user-x')).toBe(true);
+
+    channel.deliver({ type: 'ended', sid: 's-1', account: accountScopeOf('user-x') });
+    expect(getRefreshToken()).toBeNull();
+    expect(sessionStorage.getItem(REFRESH)).toBeNull();
+    expect(holdsStoredSessionOf('user-x')).toBe(false);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  });
+
+  it('... and a tab whose session is remembered ignores it: it follows the storage', async () => {
+    const mine = pairOf('s-2', 1);
+    setTokens(mine.accessToken, mine.refreshToken, true);
+    await flushTokenStorage();
+    channel.deliver({ type: 'ended', sid: 's-1', account: accountScopeOf('user-x') });
+    expect(getRefreshToken()).toBe(mine.refreshToken);
+    expect(localStorage.getItem(REFRESH)).toBe(mine.refreshToken);
+  });
+
+  it('a deletion names the account by its digest, beside the session; a sign-out names the session alone', () => {
+    const p = pairOf('s-1', 2);
+    announceSessionEnded(p.refreshToken, { accountWide: true });
+    announceSessionEnded(p.refreshToken);
+    expect(channel.posted).toEqual([
+      { type: 'ended', sid: 's-1', account: accountScopeOf('user-x') },
+      { type: 'ended', sid: 's-1' },
+    ]);
+    expect(JSON.stringify(channel.posted)).not.toContain('user-x');
   });
 
   it("'ended' for this tab's session: its pair goes and the page reloads, signed out; another session's 'ended' changes nothing", async () => {

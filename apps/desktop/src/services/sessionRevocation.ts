@@ -198,21 +198,22 @@ export function endSessionOnServer(refreshToken: string | null | undefined): voi
 
 // ─── A session a sign-in replaces ────────────────────────────────────────────
 //
-// A sign-in (or the completion of a registration) first discards whatever
-// session this device still holds (authStore.discardStaleSession: a launch
-// that could not verify it kept it for a retry). That session is abandoned
-// on this device, so the server is told to end it — but only once the new
-// sign-in has succeeded (its two-factor step or the registration's code step
-// included): a sign-in that fails must not end, on the server, a session
-// another tab or a retry may still be using. Until then its refresh token is
+// A sign-in (or the completion of a registration) first sets aside whatever
+// session this device still holds (authStore.setAsideHeldSession: a launch
+// that could not verify it kept it for a retry, or another tab is using it).
+// The new pair replaces it on this device, so the server is told to end it —
+// but only once the new sign-in has succeeded (its two-factor step or the
+// registration's code step included): a sign-in that fails must not end, here
+// or on the server, a session another tab or a retry may still be using.
+// Until then its refresh token is
 // held in memory, for at most SIGN_OUT_RETRY_MAX_AGE_MS, across failed
 // attempts, and dropped when the page goes away.
 
 let replaced: { refreshToken: string; timer: ReturnType<typeof setTimeout> } | null = null;
 
 /**
- * The session a sign-in is about to discard. A null token (nothing held now)
- * keeps one an earlier attempt held: a registration's first step discards
+ * The session a sign-in is about to set aside. A null token (nothing held now)
+ * keeps one an earlier attempt held: a registration's first step sets it aside
  * before its code step does.
  */
 export function holdReplacedSession(refreshToken: string | null): void {

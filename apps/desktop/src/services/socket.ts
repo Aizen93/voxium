@@ -28,6 +28,8 @@ let handshakeInFlight = false;
 const readyCallbacks: Array<() => void> = [];
 const reconnectCallbacks: Array<() => void> = [];
 
+/** The server's answer to a handshake of an account that no longer exists. */
+const ACCOUNT_GONE_HANDSHAKE_ERROR = 'User not found';
 /**
  * The handshake answers the server gives for an ACCESS token it will not
  * take but which a refresh can replace. 'Token expired' is what the server
@@ -37,8 +39,11 @@ const reconnectCallbacks: Array<() => void> = [];
  * an older token version (the password was reset or changed): the refresh
  * either returns tokens of the current version (another tab or the caller
  * stored them) or is refused, which ends the session (services/session.ts).
+ * 'User not found' is an access token of an account that is gone: the
+ * server told the sockets open at its deletion, and this page's was not, so
+ * the refused refresh is what signs it out here.
  */
-const REFRESHABLE_HANDSHAKE_ERRORS = new Set(['Token expired', 'Invalid token', 'Session invalidated']);
+const REFRESHABLE_HANDSHAKE_ERRORS = new Set(['Token expired', 'Invalid token', 'Session invalidated', ACCOUNT_GONE_HANDSHAKE_ERROR]);
 /** The server could not verify the handshake (its database was unreachable):
  *  nothing wrong with the token, tried again after a growing wait. */
 export const HANDSHAKE_UNAVAILABLE_ERROR = 'Authentication unavailable';
@@ -413,6 +418,8 @@ export function connectSocket(token: string): VoxSocket | null {
     // later; every other refusal (banned, unverified, consent) is final
     // until the user acts.
     if (REFRESHABLE_HANDSHAKE_ERRORS.has(err.message)) {
+      // The sign-in page then says why, as to a page the server could tell
+      if (err.message === ACCOUNT_GONE_HANDSHAKE_ERROR) noteIgnoredSessionEnd('deleted');
       void refreshForHandshake(s);
     } else if (err.message === HANDSHAKE_UNAVAILABLE_ERROR) {
       scheduleHandshakeRetry(s);

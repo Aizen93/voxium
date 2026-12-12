@@ -2,6 +2,7 @@ import axios, { type InternalAxiosRequestConfig } from 'axios';
 import { connectSocket } from './socket';
 import { getAccessToken, getRefreshToken, isTokenOfAnotherAccount, reloadAfterSessionChange } from './tokenStorage';
 import { userIdOf } from './tokenClaims';
+import { currentE2ESessionUser } from './e2e/session';
 import { API_BASE, isAccessTokenFresh, shouldRenewBeforeSending, refreshAccessToken, currentSessionEpoch, SessionLostError } from './session';
 import { API_WRITE_TIMEOUT_MS, defaultTimeoutFor } from './apiTimeouts';
 
@@ -111,11 +112,19 @@ api.interceptors.request.use(async (config) => {
  * (services/session.ts); a transient renewal failure fails this request only,
  * the tokens stay for the next one.
  *
- * Only a request that CARRIED a token, from a session that CAN renew (a
- * refresh token is stored), gets here. A sign-in or a registration carries
- * none and a 401 is its answer (wrong password, expired TOTP challenge):
- * renewing for it ended a session that did not exist — a navigation to the
- * login page, which lost the typed e-mail and the error banner.
+ * On a page where nobody is signed in, only a request that CARRIED a token,
+ * from a session that CAN renew (a refresh token is stored), gets here. A
+ * sign-in or a registration carries none and a 401 is its answer (wrong
+ * password, expired TOTP challenge): renewing for it ended a session that did
+ * not exist — a navigation to the login page, which lost the typed e-mail and
+ * the error banner.
+ *
+ * On a page that shows a signed-in user every 401 gets here. With no token
+ * sent, or no refresh token held any more, another tab ended the session this
+ * page shows (its sign-out, an account deletion) and this page's memory
+ * followed it: the renewal then takes up what is stored now, or finds nothing
+ * and ends the session here too (services/session.ts). Passed through, the
+ * 401 of every request left the page on screen with nothing working.
  */
 api.interceptors.response.use(
   (response) => response,
@@ -125,7 +134,7 @@ api.interceptors.response.use(
     if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !originalRequest._noRenewal) {
       originalRequest._retry = true;
       const sent = bearerOf(originalRequest);
-      if (!sent || !getRefreshToken()) return Promise.reject(error);
+      if ((!sent || !getRefreshToken()) && !currentE2ESessionUser()) return Promise.reject(error);
       // Sent under a session since ended: its 401 is final, whatever is stored now
       if (originalRequest._sessionEpoch !== undefined && originalRequest._sessionEpoch !== currentSessionEpoch()) return Promise.reject(error);
       let accessToken: string;
@@ -136,7 +145,7 @@ api.interceptors.response.use(
           reloadAfterSessionChange();
           return Promise.reject(error);
         }
-        if (!sameAccount(stored, sent)) return Promise.reject(error);
+        if (sent && !sameAccount(stored, sent)) return Promise.reject(error);
         accessToken = stored;
       } else if (originalRequest._renewalFailed) {
         return Promise.reject(error);
@@ -147,7 +156,7 @@ api.interceptors.response.use(
           return Promise.reject(refreshErr);
         }
         // The renewal answers only its own account's tokens (services/session.ts): the same rule here
-        if (!sameAccount(accessToken, sent)) return Promise.reject(error);
+        if (sent && !sameAccount(accessToken, sent)) return Promise.reject(error);
         // The socket re-handshakes with the renewed token (or is reopened if
         // the server had closed its manager while the token was expired)
         connectSocket(accessToken);

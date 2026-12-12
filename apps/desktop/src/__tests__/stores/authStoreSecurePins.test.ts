@@ -21,6 +21,7 @@ vi.mock('../../services/tokenStorage', () => ({
   getAccessToken: vi.fn(() => 'tok'),
   setTokens: vi.fn(),
   clearTokens: vi.fn(),
+  setAsideStoredSession: vi.fn(() => null),
   getRefreshToken: vi.fn(() => null),
   clearSessionTokens: vi.fn(() => 'cleared'),
   reloadAfterSessionChange: vi.fn(),
