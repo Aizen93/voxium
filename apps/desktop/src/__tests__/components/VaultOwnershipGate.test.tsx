@@ -42,6 +42,7 @@ vi.mock('../../stores/authStore', () => ({ useAuthStore: { getState: () => auth 
 
 import { VaultOwnershipGate, installVaultOwnershipHooks, _resetVaultOwnershipGatesForTests } from '../../components/layout/VaultOwnershipGate';
 import {
+  acquireVaultOwnership,
   getVaultOwnershipState,
   HIDDEN_START_DELAY_MS,
   LOCK_REQUEST_SETTLE_MS,
@@ -968,5 +969,162 @@ describe('VaultOwnershipGate — a page older than the vault', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+// Signed out and back in, on the same gate: the controller is kept per
+// account for the life of the page, so what it shows must follow the vault
+// being let go, not only being taken away.
+describe('VaultOwnershipGate — signed out, then back in to the same account', () => {
+  /** Who this page is signed in as, as authStore registers it. */
+  let account: { user: string | null };
+
+  /** The app, noting at each render whether the vault was this tab's. */
+  function App({ seen }: { seen: string[] }) {
+    seen.push(getVaultOwnershipState(userId));
+    return <div data-testid="app">the app</div>;
+  }
+
+  function signIn(): string[] {
+    const seen: string[] = [];
+    account.user = userId;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(
+        <VaultOwnershipGate key={userId} userId={userId}>
+          <App seen={seen} />
+        </VaultOwnershipGate>
+      );
+    });
+    return seen;
+  }
+
+  /** A real sign-out: the signed-in user goes, the gate unmounts, the vault is let go. */
+  function signOut() {
+    account.user = null;
+    act(() => root.unmount());
+    container.remove();
+    releaseVaultOwnershipNotInUse();
+  }
+
+  async function later(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    account = { user: null };
+    registerE2ESessionUser(() => account.user);
+  });
+
+  afterEach(() => registerE2ESessionUser(null));
+
+  it('the app comes back only with the vault, never at the first render of the next sign-in', async () => {
+    signIn();
+    await later(50);
+    expect(appShown()).toBe(true);
+    signOut();
+    await later(50);
+    expect(getVaultOwnershipState(userId)).toBe('none');
+
+    const seen = signIn();
+    await later(50);
+    expect(appShown()).toBe(true);
+    expect(seen.filter((state) => state !== 'owned')).toEqual([]);
+  });
+
+  it('nor does a start still waiting at the sign-out leave it there', async () => {
+    install({ hidden: true });
+    signIn();
+    await later(10);
+    signOut();
+    await later(HIDDEN_START_DELAY_MS + 50);
+    expect(getVaultOwnershipState(userId)).toBe('none');
+
+    install();
+    const seen = signIn();
+    await later(50);
+    expect(appShown()).toBe(true);
+    expect(seen.filter((state) => state !== 'owned')).toEqual([]);
+  });
+
+  it('a start that asks the owner before it takes a place of its own is not reset by news of another vault', async () => {
+    // "Use it here" in a tab that gave the vault up, without Web Locks: the
+    // fresh page asks first, and holds nothing yet while it does
+    install({ locks: false });
+    session.set(TAKEOVER_INTENT_KEY, JSON.stringify({ vault: vaultKey, at: Date.now() }));
+    signIn();
+    expect(text()).toContain('vaultOwnership.asking');
+    expect(getVaultOwnershipState(userId)).toBe('none');
+    await act(async () => {
+      void acquireVaultOwnership(`${userId}-other`);
+    });
+    await later(OWNER_REPLY_TIMEOUT_MS + 50);
+    expect(appShown()).toBe(true);
+  });
+
+  it('the screen of a tab that waited does not come back with a later sign-in', async () => {
+    const owner = ownerTab();
+    signIn();
+    await later(50);
+    expect(text()).toContain('vaultOwnership.blockedTitle');
+    signOut();
+    await later(50);
+    expect(getVaultOwnershipState(userId)).toBe('none');
+    owner.release(); // the other tab closed meanwhile
+    await later(50);
+
+    socket.holdSocketConnections.mockClear();
+    signIn();
+    expect(text()).toBe(''); // the blank start, not "open in another tab"
+    await later(50);
+    expect(appShown()).toBe(true);
+    // not even at its first render, which would have closed the socket
+    expect(socket.holdSocketConnections).not.toHaveBeenCalled();
+    expect(me.get).not.toHaveBeenCalled(); // a start of its own, not the end of a wait
+  });
+
+  it.each([
+    ['asks the owner to let go', 'vaultOwnership.releasing'],
+    ['takes the vault over', 'vaultOwnership.opening'],
+  ])('signed out while it %s: how that ends is not shown at the next sign-in', async (_name, shown) => {
+    const takesOver = shown === 'vaultOwnership.opening';
+    const owner = ownerTab({ frozen: true });
+    if (takesOver) {
+      // the browser never answers the steal
+      const request = locks.request.bind(locks);
+      locks.request = (name, options, callback) => (options.steal ? new Promise(() => {}) : request(name, options, callback));
+    } else {
+      // the owner says it runs no call, then answers nothing more
+      other.onmessage = ({ data }) => {
+        const m = data as Record<string, unknown>;
+        if (m.type === 'query') other.postMessage({ v: 1, type: 'status', vault: vaultKey, to: m.from, nonce: m.nonce, call: 'none' });
+      };
+    }
+    signIn();
+    await later(50);
+    await click('vaultOwnership.useHere');
+    await later(takesOver ? OWNER_REPLY_TIMEOUT_MS + 50 : 50);
+    if (takesOver) {
+      await click('vaultOwnership.takeOverAnyway');
+      await later(50);
+    }
+    expect(text()).toContain(shown);
+
+    signOut();
+    await later(50);
+    expect(getVaultOwnershipState(userId)).toBe('none');
+    await later(60_000); // every wait of that step has ended
+    owner.release();
+    await later(50);
+
+    signIn();
+    expect(text()).toBe('');
+    await later(50);
+    expect(appShown()).toBe(true);
   });
 });

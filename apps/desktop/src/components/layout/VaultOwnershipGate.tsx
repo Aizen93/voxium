@@ -164,8 +164,19 @@ class GateController {
     const state = getVaultOwnershipState(this.userId);
     if (state === 'lost') this.show({ kind: 'lost' });
     else if (state === 'owned' && this.view.kind !== 'owned' && this.view.kind !== 'starting') void this.open();
-    // let go (signed out of the account): nothing of the app until it is this tab's again
-    else if (state === 'none' && this.view.kind === 'owned') this.show({ kind: 'starting' });
+    // (a start still running ends its own steps first, see start)
+    else if (state === 'none' && !this.running) this.reset();
+  }
+
+  /**
+   * Back to the blank start, once the vault was let go (signed out of the
+   * account): nothing of the app until it is this tab's again, and no screen
+   * of the sign-in that ended. The gate of an account lives as long as the
+   * page, so a later sign-in would find them here, at its first render.
+   */
+  private reset(): void {
+    this.screened = false;
+    this.show({ kind: 'starting' });
   }
 
   /** Called at every mount: picks up where the page stands, and starts at most one acquisition. */
@@ -186,12 +197,14 @@ class GateController {
       if (this.view.kind === 'starting' || this.view.kind === 'owned') this.show({ kind: 'blocked' });
       return;
     }
-    // Acquired again (a sign-in after this tab let the vault go): nothing of
-    // the app until it is this tab's
-    if (this.view.kind === 'owned') this.show({ kind: 'starting' });
+    // Acquired again after this tab let the vault go: whatever a step of the
+    // sign-in that ended ("Use it here") left on screen since goes too
+    this.reset();
     this.running = true;
     void this.acquire().finally(() => {
       this.running = false;
+      // signed out while it ran: what it ended with is nobody's any more
+      if (getVaultOwnershipState(this.userId) === 'none') this.reset();
     });
   }
 
