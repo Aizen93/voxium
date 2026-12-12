@@ -1381,6 +1381,16 @@ describe('e2eStore start failure record', () => {
     expect(useE2EStore.getState().error).toBeNull();
   });
 
+  it('records a failure, and starts again when asked, for a start refused because the page held no session', async () => {
+    const { E2ENoSessionForVaultError } = await import('../../services/e2e/vault');
+    service.initialize.mockRejectedValueOnce(new E2ENoSessionForVaultError());
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState()).toMatchObject({ ready: false, initializing: false, startFailed: true, startFailureKind: null, startNeedsPassword: false });
+
+    await useE2EStore.getState().initialize(USER);
+    expect(useE2EStore.getState()).toMatchObject({ ready: true, startFailed: false });
+  });
+
   it('records no failure for a start that a logout overtook', async () => {
     let fail!: (err: unknown) => void;
     service.initialize.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => (fail = reject)));

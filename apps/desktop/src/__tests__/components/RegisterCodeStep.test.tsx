@@ -28,11 +28,12 @@ vi.mock('../../services/socket', () => ({
   onConnectionStatusChange: vi.fn(() => () => {}),
   getConnectionStatus: vi.fn(() => 'connected'),
 }));
-const storage = vi.hoisted(() => ({ setTokens: vi.fn(), clearTokens: vi.fn() }));
+const storage = vi.hoisted(() => ({ setTokens: vi.fn(), clearTokens: vi.fn(), setAsideStoredSession: vi.fn(() => null) }));
 vi.mock('../../services/tokenStorage', () => ({
   getAccessToken: vi.fn(() => null),
   setTokens: storage.setTokens,
   clearTokens: storage.clearTokens,
+  setAsideStoredSession: storage.setAsideStoredSession,
   getRefreshToken: vi.fn(() => null),
   clearSessionTokens: vi.fn(() => { storage.clearTokens(); return 'cleared'; }),
   reloadAfterSessionChange: vi.fn(),

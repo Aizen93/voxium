@@ -467,6 +467,10 @@ let trustedWritten = false;
 // memory is newer than the page's storage meanwhile, and a re-read of that
 // storage (followSharedSession) must not put the older pair back over it
 let pendingTokenWrites = 0;
+// A sign-in began on this page (setAsideStoredSession) and has stored no pair
+// of its own yet: what is stored is not this page's, so neither a load that
+// lands now nor what another tab stores fills the memory again
+let sessionSetAside = false;
 
 function enqueue(what: string, op: (target: SessionStore) => void | Promise<void>): void {
   const target = store;
@@ -525,7 +529,26 @@ export function setTokens(accessToken: string, refreshToken: string, rememberMe?
 function storePair(accessToken: string, refreshToken: string, remembered: boolean): void {
   memory = { ...memory, accessToken, refreshToken, remembered };
   tokensWritten = true;
-  enqueueTokenWrite('Could not persist the session', (s) => s.saveTokens(accessToken, refreshToken, remembered));
+  sessionSetAside = false;
+  enqueueTokenWrite('Could not persist the session', async (s) => {
+    try {
+      await s.saveTokens(accessToken, refreshToken, remembered);
+    } catch (err) {
+      // Only the page's storage can be full; the OS credential store of the
+      // desktop app may answer the next write
+      if (!remembered || !isWebStore(s)) throw err;
+      // The browser cannot remember this session: it is this tab's alone then,
+      // as with "Remember me" off. Left as remembered, it would follow a
+      // storage that never held it: signed out at its first renewal, and
+      // reached by neither the storage events nor the other tabs' messages
+      console.warn('[Session] The browser could not remember the session — kept for this tab only:', describe(err));
+      if (memory.refreshToken === refreshToken) {
+        memory = { ...memory, remembered: false };
+        listenWhenNotRemembered();
+      }
+      await s.saveTokens(accessToken, refreshToken, false);
+    }
+  });
 }
 
 // ─── The not-remembered tabs of one session (the browser build) ──────────────
@@ -540,9 +563,11 @@ function storePair(accessToken: string, refreshToken: string, remembered: boolea
 // "sign out of all other sessions"), and a tab whose own pair names the same
 // session (`sid`) at a lower generation (`gen`), both decoded for routing
 // only, takes it. A sign-out posts 'ended' with the sid, and such a tab
-// forgets its pair and reloads, signed out. A tab whose pair is remembered
-// ignores the channel: it follows the `storage` events. A pair that names no
-// session is never touched.
+// forgets its pair and reloads, signed out. An account deletion ends every
+// session of the account, so its 'ended' names the account too (a digest,
+// accountScopeOf), and a tab that signed in to it on its own does the same. A
+// tab whose pair is remembered ignores the channel: it follows the `storage`
+// events. A pair that names no session is never touched.
 //
 // A twin that missed those messages (restored with its sessionStorage,
 // discarded and reloaded by the browser, kept in the back-forward cache)
@@ -599,7 +624,7 @@ export interface SessionChannel {
 
 type SessionMessage =
   | { type: 'rotated'; sid: string; accessToken: string; refreshToken: string }
-  | { type: 'ended'; sid: string }
+  | { type: 'ended'; sid: string; account?: string }
   | { type: 'sync'; sid: string; gen: number };
 
 // The page's BroadcastChannel unless a test installed its own (null: none)
@@ -648,13 +673,16 @@ function announceRotation(accessToken: string, refreshToken: string): void {
 
 /**
  * A sign-out of this tab: the not-remembered tabs of the same session (named
- * by `sessionToken`, any token of it) forget their copy of its pair. Nothing
- * outside the browser build, nothing for a token that names no session.
+ * by `sessionToken`, any token of it) forget their copy of its pair. With
+ * `accountWide` (an account deletion) every session of the account ended, and
+ * the not-remembered tabs that hold one of their own forget theirs too.
+ * Nothing outside the browser build, nothing for a token that names no session.
  */
-export function announceSessionEnded(sessionToken: string | null): void {
+export function announceSessionEnded(sessionToken: string | null, options: SameSessionOptions = {}): void {
   const sid = sessionIdOf(sessionToken);
   if (sid === null) return;
-  post({ type: 'ended', sid });
+  const owner = options.accountWide ? userIdOf(sessionToken) : null;
+  post(owner === null ? { type: 'ended', sid } : { type: 'ended', sid, account: accountScopeOf(owner) });
 }
 
 function isTokenString(value: unknown): value is string {
@@ -663,9 +691,9 @@ function isTokenString(value: unknown): value is string {
 
 function sessionMessageOf(data: unknown): SessionMessage | null {
   if (typeof data !== 'object' || data === null) return null;
-  const { type, sid, accessToken, refreshToken } = data as Record<string, unknown>;
+  const { type, sid, accessToken, refreshToken, account } = data as Record<string, unknown>;
   if (!isTokenString(sid)) return null;
-  if (type === 'ended') return { type, sid };
+  if (type === 'ended') return isTokenString(account) ? { type, sid, account } : { type, sid };
   if (type === 'rotated' && isTokenString(accessToken) && isTokenString(refreshToken)) return { type, sid, accessToken, refreshToken };
   const { gen } = data as Record<string, unknown>;
   if (type === 'sync' && typeof gen === 'number' && Number.isSafeInteger(gen) && gen >= 0 && gen <= CHANNEL_GEN_MAX) return { type, sid, gen };
@@ -678,11 +706,14 @@ function onSessionMessage(data: unknown): void {
   // A remembered pair follows the storage events; a tab without a pair has no session to keep current
   if (!message || memory.remembered || memory.accessToken === null || memory.refreshToken === null) return;
   const own = readTokenClaims(memory.refreshToken);
-  if (!own?.sid || own.sid !== message.sid) return;
+  if (!own?.sid) return;
+  // Every session of this tab's account ended, its own included
+  const accountEnded = message.type === 'ended' && message.account !== undefined && !!own.userId && accountScopeOf(own.userId) === message.account;
+  if (own.sid !== message.sid && !accountEnded) return;
   if (message.type === 'ended') {
-    // The other tab signed this session out: this copy goes with it
+    // The other tab ended this session: this copy goes with it
     clearSessionTokens(memory.refreshToken);
-    console.info('[Session] Another tab signed this session out — reloading');
+    console.info('[Session] Another tab ended this session — reloading');
     reloadAfterSessionChange();
     return;
   }
@@ -851,9 +882,53 @@ export function _setSessionChannelForTests(factory: (() => SessionChannel) | nul
 }
 
 /**
+ * A sign-in (or a registration) begins on this page: the memory lets go of
+ * whatever session this device holds, so that nothing of it rides along on
+ * the requests, and does not take it back until this page has stored a pair
+ * of its own: not from a load still on its way, not when another tab renews
+ * it while this one waits for a second factor. What is STORED stays until the
+ * new pair takes its place (setTokens). A sign-in that fails, or is left
+ * half-way, has then ended nothing on this device: neither the session the
+ * other tabs of this browser are using, nor one a launch could not verify,
+ * which the next launch restores. Answers the refresh token of the session set
+ * aside, as it is stored now: the one this sign-in replaces if it succeeds.
+ */
+export function setAsideStoredSession(): string | null {
+  let stored: TokenPair | null = null;
+  if (isWebStore(store) && pendingTokenWrites === 0) {
+    stored = followedWebPair(store.apiOrigin);
+    // Another tab signed in while an earlier attempt kept this page from
+    // following it: a session this tab still keeps of its own goes now
+    if (stored) endAbandonedSession(ownWebPair(store.apiOrigin), stored);
+  }
+  const refreshToken = stored?.refreshToken ?? memory.refreshToken;
+  memory = { ...memory, accessToken: null, refreshToken: null };
+  sessionSetAside = true;
+  return refreshToken;
+}
+
+/**
+ * A renewal of the stored session was answered after a sign-in on this page
+ * had set that session aside. The server expects the new pair from now on, so
+ * what is stored is brought up to date for whoever goes on with the session
+ * (another tab, the next launch), and only while it still is the pair the
+ * renewal sent (`sent`): a session signed out or replaced meanwhile never
+ * comes back. The memory stays as it is.
+ */
+export function keepRenewalOfSetAsideSession(sent: string, accessToken: string, refreshToken: string): void {
+  if (!sessionSetAside) return;
+  enqueueTokenWrite('Could not store the renewal of a session set aside', async (s) => {
+    const stored = await s.load();
+    if (stored.refreshToken !== sent) return;
+    await s.saveTokens(accessToken, refreshToken, stored.remembered);
+    if (!stored.remembered) announceRotation(accessToken, refreshToken);
+  });
+}
+
+/**
  * Forget the pair: in memory and in the page's storage now, in the store in
- * turn, whoever's session it is. For a sign-in replacing whatever this device
- * holds; a session that ENDS is forgotten with clearSessionTokens.
+ * turn, whoever's session it is. A session that ENDS is forgotten with
+ * clearSessionTokens, which looks at what is stored first.
  */
 export function clearTokens(): void {
   memory = { ...memory, accessToken: null, refreshToken: null };
@@ -867,8 +942,42 @@ function followedWebPair(apiOrigin: string): TokenPair | null {
   const remembered = markedOwn(SESSION_ORIGIN_KEY, apiOrigin) ? readPair(localStorage) : null;
   if (remembered) return remembered;
   if (memory.remembered) return null;
+  return ownWebPair(apiOrigin);
+}
+
+/** The not-remembered pair this tab keeps for itself (its sessionStorage), or null. */
+function ownWebPair(apiOrigin: string): TokenPair | null {
   const mark = sessionStorage.getItem(SESSION_ORIGIN_KEY);
   return mark === null || mark === apiOrigin ? readPair(sessionStorage) : null;
+}
+
+/**
+ * Whether a session of `userId` is still held where this tab keeps or follows
+ * it, read now, changing nothing. A remembered session is every tab's, so the
+ * page's storage answers for it (this tab's own, or one another tab stored):
+ * a sign-out or an account deletion in another tab empties it before this
+ * tab's memory hears of it (the `storage` event). A session that is not
+ * remembered is this tab's alone, and the memory answers; so it does for a
+ * pair whose write is still queued (a sign-in just made), and always in the
+ * desktop app, where it is the store. One token is enough, as at load, and
+ * one that names nobody counts as the user's. False while the page is
+ * reloading onto another session.
+ */
+export function holdsStoredSessionOf(userId: string): boolean {
+  if (reloadPending()) return false;
+  let { accessToken, refreshToken } = memory;
+  if (isWebStore(store) && pendingTokenWrites === 0) {
+    const own = markedOwn(SESSION_ORIGIN_KEY, store.apiOrigin);
+    const sharedAccess = own ? localStorage.getItem(ACCESS_KEY) : null;
+    const sharedRefresh = own ? localStorage.getItem(REFRESH_KEY) : null;
+    if (memory.remembered || sharedAccess !== null || sharedRefresh !== null) {
+      accessToken = sharedAccess;
+      refreshToken = sharedRefresh;
+    }
+  }
+  if (accessToken === null && refreshToken === null) return false;
+  const owner = userIdOf(accessToken) ?? userIdOf(refreshToken);
+  return owner === null || owner === userId;
 }
 
 /** Every copy of the ended session's pair the page's storage holds, gone — and no other. */
@@ -1012,8 +1121,13 @@ export function hydrateTokens(): Promise<boolean> {
       let reachable = false;
       try {
         const loaded = await s.load();
-        if (!tokensWritten) {
+        if (!tokensWritten && !sessionSetAside) {
           memory = { ...memory, accessToken: loaded.accessToken, refreshToken: loaded.refreshToken, remembered: loaded.remembered };
+          // A remembered session takes over every tab, this one at its load: it
+          // never followed the sign-in (closed or frozen then, or on a sign-in
+          // of its own), so a session it still keeps of its own goes now
+          const taken = isWebStore(s) && loaded.remembered ? readPair(localStorage) : null;
+          if (taken && isWebStore(s)) endAbandonedSession(ownWebPair(s.apiOrigin), taken);
         }
         if (!trustedWritten) {
           memory = { ...memory, trustedDeviceToken: loaded.trustedDeviceToken };
@@ -1132,6 +1246,8 @@ export function isTokenOfAnotherAccount(token: string | null): boolean {
  */
 function followRememberedPair(apiOrigin: string): 'followed' | 'reloading' {
   if (reloadPending()) return 'reloading';
+  // A sign-in of this page is under way: what is stored is another tab's
+  if (sessionSetAside) return 'followed';
   const pair = markedOwn(SESSION_ORIGIN_KEY, apiOrigin) ? readPair(localStorage) : null;
   if (pair) {
     const changed = pair.accessToken !== memory.accessToken || pair.refreshToken !== memory.refreshToken;
@@ -1317,10 +1433,11 @@ export const CREDENTIAL_CHANGE_MARK_POLL_MS = 250;
 let lastScope: { userId: string; scope: string } | null = null;
 
 /**
- * The scope of an account in a credential change's mark: the first 12
- * hexadecimal digits of the SHA-256 of a fixed label and the user id. Short
- * and one-way: the mark tells the tabs of one account apart from another's
- * without writing the account down.
+ * The scope of an account in a credential change's mark, and in the message
+ * that tells the other tabs of its deletion (announceSessionEnded): the first
+ * 12 hexadecimal digits of the SHA-256 of a fixed label and the user id. Short
+ * and one-way: it tells the tabs of one account apart from another's without
+ * writing the account down.
  */
 export function accountScopeOf(userId: string): string {
   if (lastScope?.userId !== userId) lastScope = { userId, scope: sha256Hex(`${ACCOUNT_SCOPE_LABEL}${userId}`).slice(0, 12) };
@@ -1448,6 +1565,7 @@ export function _resetTokenStorageForTests(backend?: SessionStore): void {
   tokensWritten = false;
   trustedWritten = false;
   pendingTokenWrites = 0;
+  sessionSetAside = false;
   _resetPageNavigationForTests();
   _setSessionChannelForTests(undefined);
   twinSync = null;

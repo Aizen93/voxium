@@ -137,6 +137,96 @@ describe('the tabs of these tests are tabs of one browser', () => {
   });
 });
 
+describe('a renewal still out when a sign-in begins on its page', () => {
+  const stored = () => localStorage.getItem('voxium_refresh_token');
+  /** Two tabs of one remembered session whose access token has expired; `b` renews, and the answer is held. */
+  async function renewing() {
+    vi.useFakeTimers();
+    const old = expiredPair('s-1', 1);
+    localStorage.setItem('voxium_access_token', old.accessToken);
+    localStorage.setItem('voxium_refresh_token', old.refreshToken);
+    const a = await openTab(null);
+    const b = await openTab(null);
+    let answer!: (pair: { accessToken: string; refreshToken: string }) => void;
+    post.mockReturnValueOnce(new Promise((resolve) => { answer = (pair) => resolve({ data: { data: pair } }); }));
+    const renewal = b.session.refreshAccessToken().then(() => 'answered', (err: Error) => err.name);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(post).toHaveBeenCalledTimes(1);
+    const next = { accessToken: jwt({ userId: 'user-x', sid: 's-1', exp: nowSeconds() + 900 }), refreshToken: jwt({ userId: 'user-x', sid: 's-1', gen: 2 }) };
+    return { a, b, old, next, renewal, answer: () => { answer(next); return vi.advanceTimersByTimeAsync(0); } };
+  }
+
+  it('goes to what is stored, for the tab that goes on with the session; nothing of it comes back to this page', async () => {
+    const { a, b, old, next, renewal, answer } = await renewing();
+    b.session.endSessionRenewals();
+    expect(b.storage.setAsideStoredSession()).toBe(old.refreshToken);
+    await answer();
+    expect(await renewal).toBe('SessionLostError');
+
+    expect(stored()).toBe(next.refreshToken); // the pair the server expects now
+    expect(a.storage.getRefreshToken()).toBe(next.refreshToken);
+    expect(b.storage.getRefreshToken()).toBeNull();
+    expect(b.navigate).not.toHaveBeenCalled();
+  });
+
+  it('is dropped once the other tab has signed the session out, or another one has taken its place', async () => {
+    const out = await renewing();
+    out.b.session.endSessionRenewals();
+    out.b.storage.setAsideStoredSession();
+    out.a.storage.clearSessionTokens(out.old.refreshToken);
+    await out.a.storage.flushTokenStorage();
+    await out.answer();
+    expect(await out.renewal).toBe('SessionLostError');
+    expect(stored()).toBeNull();
+    expect(out.b.tab.sessionStorage.getItem('voxium_refresh_token')).toBeNull(); // nor as a session of this tab's own
+
+    post.mockReset();
+    const replaced = await renewing();
+    replaced.b.session.endSessionRenewals();
+    replaced.b.storage.setAsideStoredSession();
+    const mine = expiredPair('s-2', 1, 'user-y');
+    replaced.b.storage.setTokens(mine.accessToken, mine.refreshToken, true); // the sign-in succeeded first
+    await replaced.answer();
+    expect(await replaced.renewal).toBe('SessionLostError');
+    expect(stored()).toBe(mine.refreshToken);
+    expect(replaced.b.storage.getRefreshToken()).toBe(mine.refreshToken);
+  });
+
+  it('of a session that is not remembered goes to this tab’s own storage, and to its twins', async () => {
+    vi.useFakeTimers();
+    const old = expiredPair('s-1', 1);
+    sessionStorage.setItem('voxium_access_token', old.accessToken);
+    sessionStorage.setItem('voxium_refresh_token', old.refreshToken);
+    const twin = await openTab(null, true);
+    const b = await openTab(null, true);
+    await vi.advanceTimersByTimeAsync(TWIN_SYNC_WAIT_MS);
+    let answer!: (value: unknown) => void;
+    post.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const renewal = b.session.refreshAccessToken().then(() => 'answered', (err: Error) => err.name);
+    await vi.advanceTimersByTimeAsync(0);
+    b.session.endSessionRenewals();
+    b.storage.setAsideStoredSession();
+    const next = { accessToken: jwt({ userId: 'user-x', sid: 's-1', exp: nowSeconds() + 900 }), refreshToken: jwt({ userId: 'user-x', sid: 's-1', gen: 2 }) };
+    answer({ data: { data: next } });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await renewal).toBe('SessionLostError');
+
+    expect(b.tab.sessionStorage.getItem('voxium_refresh_token')).toBe(next.refreshToken);
+    expect(b.storage.getRefreshToken()).toBeNull();
+    expect(twin.storage.getRefreshToken()).toBe(next.refreshToken);
+    expect(stored()).toBeNull();
+  });
+
+  it('is dropped after a sign-out of this page, as ever', async () => {
+    const { b, old, renewal, answer } = await renewing();
+    b.session.endSessionRenewals();
+    b.storage.clearSessionTokens(old.refreshToken);
+    await answer();
+    expect(await renewal).toBe('SessionLostError');
+    expect(stored()).toBeNull();
+  });
+});
+
 describe('a not-remembered tab restored with an old copy of its session renews with the newest refresh token', () => {
   const pairAt = (gen: number, expired: boolean) => ({
     accessToken: jwt({ userId: 'user-x', sid: 's-1', exp: expired ? nowSeconds() - 60 : nowSeconds() + 900, n: gen }),

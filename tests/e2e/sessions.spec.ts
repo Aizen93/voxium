@@ -204,6 +204,44 @@ test.describe('sign-in sessions', () => {
     }
   });
 
+  test('a wrong password on a sign-in page left open in another tab ends nothing; the right one signs that tab in too', async ({ browser, request }) => {
+    test.setTimeout(120_000);
+    const account = await newAccount(request, 'sest');
+    const context = await browser.newContext();
+    try {
+      // a tab left on the sign-in page, then another tab of the same browser signs in
+      const form = await context.newPage();
+      await form.goto('/login');
+      await form.getByPlaceholder('you@example.com').fill(account.email);
+      const signedIn = await context.newPage();
+      await injectSeparateSignIn(signedIn, request, account);
+      await expect(dmHeading(signedIn)).toBeVisible({ timeout: 20_000 });
+      const before = await storedRefreshToken(signedIn);
+
+      const refused = form.waitForResponse((r) => r.url().endsWith('/auth/login'), { timeout: 20_000 });
+      await form.getByPlaceholder('Your password').fill('mistyped-password');
+      await form.getByRole('button', { name: 'Sign In' }).click();
+      expect((await refused).status()).toBe(401);
+      await expect(form.locator('.text-vox-accent-danger')).toBeVisible({ timeout: 10_000 });
+
+      // the session of the browser is where it was, and the signed-in tab's requests are answered
+      expect(await storedRefreshToken(signedIn)).toBe(before);
+      const answered = signedIn.waitForResponse((r) => new URL(r.url()).pathname.endsWith('/auth/sessions') && r.request().method() === 'GET', { timeout: 20_000 });
+      await openSessions(signedIn);
+      expect((await answered).status()).toBe(200);
+
+      // the right password replaces it, for both tabs
+      await form.getByPlaceholder('Your password').fill(account.password);
+      await form.getByRole('button', { name: 'Sign In' }).click();
+      await expect(form.getByRole('heading', { name: 'Voxium is open in another tab', exact: true })).toBeVisible({ timeout: 20_000 });
+      await expect.poll(() => storedRefreshToken(signedIn), { timeout: 15_000 }).not.toBe(before);
+      await expect(signedIn.getByTestId('sessions-section')).toBeVisible();
+      expect(await refreshStatus(request, (await storedRefreshToken(signedIn)) as string)).toBe(200);
+    } finally {
+      await context.close();
+    }
+  });
+
   test('every refresh returns a new token, the replaced one is still answered in the grace window, and a sign-out ends them all', async ({ request }) => {
     const account = await newAccount(request, 'sesr');
     const first = await loginUser(request, account);

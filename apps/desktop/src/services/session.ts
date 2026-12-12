@@ -5,6 +5,7 @@ import {
   getAccessToken, getRefreshToken, setTokens, clearSessionTokens, flushTokenStorage,
   followSharedSession, isSharedWithOtherTabs, reloadAfterSessionChange,
   markCredentialChange, credentialChangeInFlightUntil, waitForCredentialChange, twinSyncPending, awaitTwinSync, askTwinsForNewestPair,
+  keepRenewalOfSetAsideSession,
 } from './tokenStorage';
 import { accountDeletionSettled } from './accountDeletion';
 import { isSameSession, readTokenClaims, sessionIdOf, userIdOf } from './tokenClaims';
@@ -226,7 +227,9 @@ let ignoredSessionEnd: { reason: LoginReason; at: number } | null = null;
 
 /**
  * A `force:logout` with `reason` (a code of the closed list, or null) was
- * ignored: it ended a session this tab no longer holds. A trip to the sign-in
+ * ignored: it ended a session this tab no longer holds. Or the server refused
+ * the socket of an account that is gone (services/socket.ts), and whether the
+ * session held ended with it is asked next. A trip to the sign-in
  * page that starts within IGNORED_SESSION_END_WINDOW_MS, with no reason of
  * its own, says that reason. Kept in memory only, and forgotten at a sign-in
  * (forgetIgnoredSessionEnd).
@@ -849,8 +852,13 @@ async function renew(epoch: number, intended: string | null, promptRetry = true)
       if (!mayRetryNow()) throw err;
       continue;
     }
-    // Logged out while the request was out: this answer belongs to nobody
-    if (epoch !== sessionEpoch) throw new SessionLostError('Session ended during the renewal');
+    if (epoch !== sessionEpoch) {
+      // Logged out while the request was out: this answer belongs to nobody.
+      // Or a sign-in began on this page and set the session aside: whoever
+      // goes on with it needs the pair the server expects now
+      keepRenewalOfSetAsideSession(refreshToken, answer.accessToken, answer.refreshToken);
+      throw new SessionLostError('Session ended during the renewal');
+    }
     followOtherTabsOrStop();
     if (getRefreshToken() !== refreshToken) {
       // Another tab (or a credential change of this client) stored a pair

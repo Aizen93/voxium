@@ -3,9 +3,9 @@ import { api } from '../services/api';
 import { API_LONG_WORK_TIMEOUT_MS } from '../services/apiTimeouts';
 import { connectSocket, disconnectSocket, reconnectSocketAfterCredentialChange, beginCredentialChange } from '../services/socket';
 import {
-  getAccessToken, getRefreshToken, setTokens, clearTokens, clearSessionTokens, reloadAfterSessionChange,
+  getAccessToken, getRefreshToken, setTokens, setAsideStoredSession, clearSessionTokens, reloadAfterSessionChange,
   isRemembered, hydrateTokens, isReloadPending, letGoOfSession, takeUpStoredSession,
-  getTrustedDeviceToken, setTrustedDeviceToken, clearTrustedDeviceToken, flushTokenStorage, announceSessionEnded,
+  getTrustedDeviceToken, setTrustedDeviceToken, clearTrustedDeviceToken, flushTokenStorage, announceSessionEnded, holdsStoredSessionOf,
 } from '../services/tokenStorage';
 import { endSessionOnServer, holdReplacedSession, endReplacedSession } from '../services/sessionRevocation';
 import type { AxiosRequestConfig } from 'axios';
@@ -259,22 +259,38 @@ interface AuthState {
  * — and renewed, or refused — on the sign-in request itself, and a socket
  * still open for the old account would be handed to the new one.
  *
- * The discarded session is abandoned on this device, so the server is told
- * to end it — once the new sign-in has SUCCEEDED (endReplacedSession, at
- * each step that stores the new pair), never on a failed one: until then
- * its refresh token is held in memory only (services/sessionRevocation.ts).
+ * Set aside, not forgotten: what is stored stays until the new pair takes its
+ * place, so an attempt that fails ends nothing, here or in another tab
+ * (tokenStorage.setAsideStoredSession). Once the new sign-in has SUCCEEDED the
+ * session it replaced is abandoned on this device, and the server is told to
+ * end it (endReplacedSession, at each step that stores the new pair), never on
+ * a failed one: until then its refresh token is held in memory
+ * (services/sessionRevocation.ts).
  */
-function discardStaleSession(): void {
-  holdReplacedSession(getRefreshToken());
+function setAsideHeldSession(): void {
+  holdReplacedSession(setAsideStoredSession());
   // An end of a session this tab ignored before says nothing about the new one
   forgetIgnoredSessionEnd();
   endSessionRestore();
-  // A renewal of the OLD session still in flight must store nothing when it
-  // lands — and, refused, must not end the NEW session (the stale session is
-  // usually why the user is signing in again)
+  // A renewal of the OLD session still in flight must bring nothing back to
+  // this page when it lands (its answer only goes to what is stored, for the
+  // tabs that go on with that session) — and, refused, must not end the NEW
+  // session (the stale session is usually why the user is signing in again)
   endSessionRenewals();
-  clearTokens();
   disconnectSocket();
+}
+
+/**
+ * The sign-in succeeded: its pair takes the place of the session stored now,
+ * and the server is told to end that one. Looked up again here: another tab
+ * may have renewed it, or stored another one, since the attempt began (a
+ * second factor takes a while), and what is replaced on this device must not
+ * stay live on the server.
+ */
+function storeSignedInSession(accessToken: string, refreshToken: string, rememberMe: boolean): void {
+  holdReplacedSession(setAsideStoredSession());
+  setTokens(accessToken, refreshToken, rememberMe);
+  endReplacedSession(refreshToken);
 }
 
 /** The restore's own deadline, over the WHOLE attempt — reading the stored
@@ -386,7 +402,7 @@ async function attemptRestore(): Promise<RestoreOutcome> {
  * restore runs again on it; where it cannot (the desktop app, another
  * account than the one on screen, a reload already pending) the page reloads
  * onto it. Never the sign-in page over a stored session: signing in there
- * would clear it. Nothing happens once the restore's session is over (a
+ * would replace it. Nothing happens once the restore's session is over (a
  * sign-in or a sign-out since: `epoch`). The restore runs again on a timer,
  * once the refused one has finished (checkAuth is single-flight).
  *
@@ -476,7 +492,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   login: async (email, password, rememberMe = true) => {
     set({ isSubmitting: true, error: null });
-    discardStaleSession();
+    setAsideHeldSession();
     try {
       // An account deletion of this client still in flight finishes first:
       // its cleanup signs out and clears the trusted-device token, which
@@ -494,8 +510,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
 
       const { user, accessToken, refreshToken } = data.data;
-      setTokens(accessToken, refreshToken, rememberMe);
-      endReplacedSession(refreshToken);
+      storeSignedInSession(accessToken, refreshToken, rememberMe);
       if (canConnect(user)) {
         connectSocket(accessToken);
       }
@@ -521,8 +536,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const body: TotpVerifyRequest = { totpToken, code, client: sessionClientHint() };
       const { data } = await api.post('/auth/totp/verify', body);
       const { user, accessToken, refreshToken, trustedDeviceToken } = data.data;
-      setTokens(accessToken, refreshToken, totpRememberMe);
-      endReplacedSession(refreshToken);
+      storeSignedInSession(accessToken, refreshToken, totpRememberMe);
       if (trustedDeviceToken) {
         setTrustedDeviceToken(trustedDeviceToken);
       }
@@ -551,7 +565,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const controller = new AbortController();
     registrationAbort = controller;
     set({ isRegistering: true, error: null, powProgress: 0, pendingRegistration: null });
-    discardStaleSession();
+    setAsideHeldSession();
     try {
       // as in login
       if (accountDeletionInFlight()) await accountDeletionSettled();
@@ -621,7 +635,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({ isRegistering: true, error: null });
     // The answer is a sign-in: whatever this launch kept of an older session
     // must not ride along on it, nor be renewed over the new one
-    discardStaleSession();
+    setAsideHeldSession();
     try {
       // as in login
       if (accountDeletionInFlight()) await accountDeletionSettled();
@@ -644,8 +658,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         endSessionOnServer(refreshToken);
         return;
       }
-      setTokens(accessToken, refreshToken, true);
-      endReplacedSession(refreshToken);
+      storeSignedInSession(accessToken, refreshToken, true);
 
       // The code proved the mailbox and the consent travelled with step one,
       // but the socket still waits for whatever the server says is missing
@@ -982,6 +995,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         data: { password, ...(totpCode ? { totpCode } : {}) },
         timeout: API_LONG_WORK_TIMEOUT_MS,
       });
+      // The not-remembered tabs of the account, whichever session of it they
+      // hold, keep a pair of their own that nothing here can reach: told
+      // first, before this tab lets the vault go, so that none of them starts
+      // on an account that is gone (a remembered session goes from the
+      // storage every tab reads)
+      announceSessionEnded(sessionToken, { accountWide: true });
       // The server has purged the account and disconnected its sockets; what
       // is left is this device's copy of it. Same cleanup as logout, plus the
       // E2E vault and its key, which logout deliberately keeps — every key
@@ -1053,4 +1072,10 @@ useAuthStore.subscribe((state, prev) => {
 // getE2EService serves only the signed-in account: work that held a user id
 // across a logout gets E2EServiceDisposedError instead of a new service that
 // would reopen (after a deletion, recreate) that account's vault.
-registerE2ESessionUser(() => useAuthStore.getState().user?.id ?? null);
+// The first write into a vault, which makes it, asks for more: a session of
+// that user still stored (another tab that ends it leaves this page's user on
+// screen until its next request is refused).
+registerE2ESessionUser(
+  () => useAuthStore.getState().user?.id ?? null,
+  (userId) => holdsStoredSessionOf(userId),
+);

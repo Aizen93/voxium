@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Mocks ──────────────────────────────────────────────────────────────────
 
@@ -64,6 +64,7 @@ const storage = vi.hoisted(() => ({
 vi.mock('../../services/tokenStorage', () => storage);
 
 import { api } from '../../services/api';
+import { registerE2ESessionUser } from '../../services/e2e/session';
 
 const requestInterceptor = () => fake.handlers.request[0];
 const responseRejected = () => fake.handlers.response[0].bad;
@@ -202,6 +203,58 @@ describe('api — the 401 retry', () => {
     await expect(responseRejected()(error)).rejects.toBe(error);
     expect(session.refreshAccessToken).not.toHaveBeenCalled();
     expect(fake.instance).not.toHaveBeenCalled();
+  });
+
+  describe('on a page that shows a signed-in user', () => {
+    beforeEach(() => registerE2ESessionUser(() => 'user-x'));
+    afterEach(() => registerE2ESessionUser(null));
+
+    it.each([
+      ['a request sent with no token (another tab ended the session before it left)', {}],
+      ['a request whose session another tab ended while it was out', { Authorization: 'Bearer access-old' }],
+    ])('%s: the 401 asks for a renewal, which ends the session here when nothing is stored', async (_name, headers) => {
+      storage.getAccessToken.mockReturnValue(null);
+      storage.getRefreshToken.mockReturnValue(null);
+      const lost = new session.SessionLostError('No refresh token');
+      session.refreshAccessToken.mockRejectedValueOnce(lost);
+      const error = { response: { status: 401 }, config: { ...config(), headers: { ...headers } } };
+
+      await expect(responseRejected()(error)).rejects.toBe(lost);
+      expect(session.refreshAccessToken).toHaveBeenCalledTimes(1);
+      expect(fake.instance).not.toHaveBeenCalled();
+    });
+
+    it('... and goes again with the session another tab stored since', async () => {
+      storage.getAccessToken.mockReturnValue(null);
+      storage.getRefreshToken.mockReturnValue(null);
+      session.refreshAccessToken.mockResolvedValueOnce('access-of-another-tab');
+      const original = config();
+
+      await responseRejected()({ response: { status: 401 }, config: original });
+
+      expect(original.headers.Authorization).toBe('Bearer access-of-another-tab');
+      expect(socket.connectSocket).toHaveBeenCalledWith('access-of-another-tab');
+      expect(fake.instance).toHaveBeenCalledTimes(1);
+    });
+
+    it('a request sent with no token goes again with the fresh one held by the time it is refused, without a renewal', async () => {
+      storage.getAccessToken.mockReturnValue('access-stored-since');
+      const original = config();
+
+      await responseRejected()({ response: { status: 401 }, config: original });
+
+      expect(session.refreshAccessToken).not.toHaveBeenCalled();
+      expect(original.headers.Authorization).toBe('Bearer access-stored-since');
+      expect(fake.instance).toHaveBeenCalledTimes(1);
+    });
+
+    it('a credential change is still left to its caller', async () => {
+      storage.getAccessToken.mockReturnValue(null);
+      storage.getRefreshToken.mockReturnValue(null);
+      const error = { response: { status: 401 }, config: { ...config(), _noRenewal: true } };
+      await expect(responseRejected()(error)).rejects.toBe(error);
+      expect(session.refreshAccessToken).not.toHaveBeenCalled();
+    });
   });
 
   it('a 401 with a token sent but no refresh token stored passes through as well (nothing to renew with)', async () => {

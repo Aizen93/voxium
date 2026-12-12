@@ -27,6 +27,12 @@ const storage = vi.hoisted(() => ({
   setTokens: vi.fn(),
   // the memory lets go of the pair
   clearTokens: vi.fn(() => storage.forgetPair()),
+  // ... for a sign-in, and what is stored stays until the new pair replaces it
+  setAsideStoredSession: vi.fn((): string | null => {
+    const held = storage.getRefreshToken();
+    storage.forgetPair();
+    return held;
+  }),
   getRefreshToken: vi.fn(() => 'refresh-old' as string | null),
   /** The memory lets go of the pair: nothing is read from it any more. */
   forgetPair: () => {
@@ -234,15 +240,17 @@ describe('authStore.checkAuth — the session restore at launch', () => {
   });
 });
 
-describe('authStore — a sign-in discards the session it replaces FIRST', () => {
+describe('authStore — a sign-in sets aside the session it replaces FIRST', () => {
   // A launch that could not reach the server keeps its tokens and shows the
   // login page. Signing in from there used to send that stale token on the
   // sign-in request itself (renewed, or refused — a reload that swallowed the
   // attempt), and a socket still open for the old account would have been
   // handed to the new one.
-  it('login clears the stored tokens and the socket before posting', async () => {
+  it('login lets go of the held tokens and the socket before posting, and clears nothing that is stored', async () => {
     api.post.mockImplementationOnce(async () => {
-      expect(storage.clearTokens).toHaveBeenCalledTimes(1);
+      expect(storage.setAsideStoredSession).toHaveBeenCalledTimes(1);
+      expect(storage.getAccessToken()).toBeNull();
+      expect(storage.clearTokens).not.toHaveBeenCalled();
       expect(socket.disconnectSocket).toHaveBeenCalledTimes(1);
       // an end of a session ignored before says nothing about this one
       expect(session.forgetIgnoredSessionEnd).toHaveBeenCalledTimes(1);
@@ -266,6 +274,8 @@ describe('authStore — a sign-in discards the session it replaces FIRST', () =>
     expect(useAuthStore.getState().isAuthenticated).toBe(false);
     expect(useAuthStore.getState().error).toBeTruthy();
     expect(socket.connectSocket).not.toHaveBeenCalled();
+    expect(storage.clearTokens).not.toHaveBeenCalled();
+    expect(storage.clearSessionTokens).not.toHaveBeenCalled();
   });
 
   it('a sign-in cancels the retry a failed launch restore left pending', async () => {
@@ -280,11 +290,11 @@ describe('authStore — a sign-in discards the session it replaces FIRST', () =>
     expect(api.get).toHaveBeenCalledTimes(1); // no restore ran over the new session
   });
 
-  it('register clears them too, before the proof of work is even fetched', async () => {
+  it('register lets go of them too, before the proof of work is even fetched', async () => {
     const { solveRegistrationPowOffThread } = await import('../../services/powSolver');
     vi.mocked(solveRegistrationPowOffThread).mockResolvedValueOnce({ nonce: 1 } as never);
     api.get.mockImplementationOnce(async () => {
-      expect(storage.clearTokens).toHaveBeenCalledTimes(1);
+      expect(storage.setAsideStoredSession).toHaveBeenCalledTimes(1);
       expect(socket.disconnectSocket).toHaveBeenCalledTimes(1);
       return { data: { data: { challenge: 'c' } } };
     });
@@ -293,16 +303,18 @@ describe('authStore — a sign-in discards the session it replaces FIRST', () =>
     await useAuthStore.getState().register('newbie', 'n@example.com', 'password123', { acceptTerms: true, acceptPrivacy: true });
 
     expect(api.get).toHaveBeenCalledWith('/auth/register-challenge');
-    // Step one creates no account: nothing to store yet
+    // Step one creates no account: nothing to store yet, and nothing to take out of the store
     expect(storage.setTokens).not.toHaveBeenCalled();
+    expect(storage.clearTokens).not.toHaveBeenCalled();
   });
 
-  it('completing a registration clears them before the code goes out, then stores the new session', async () => {
+  it('completing a registration lets go of them before the code goes out, then stores the new session', async () => {
     useAuthStore.setState({
       pendingRegistration: { pendingId: 'p-n', email: 'n@example.com', resendAfterSeconds: 600, issuedAt: Date.now(), resendUsed: false, usernameTaken: false },
     });
     api.post.mockImplementationOnce(async () => {
-      expect(storage.clearTokens).toHaveBeenCalledTimes(1);
+      expect(storage.setAsideStoredSession).toHaveBeenCalledTimes(1);
+      expect(storage.clearTokens).not.toHaveBeenCalled();
       expect(socket.disconnectSocket).toHaveBeenCalledTimes(1);
       return { data: { data: { user: me, accessToken: 'access-n', refreshToken: 'refresh-n' } } };
     });
@@ -664,7 +676,6 @@ describe('authStore.checkAuth — a restore outlived by the session it ran for a
 
     api.post.mockResolvedValueOnce({ data: { data: { user: bob, accessToken: 'access-b', refreshToken: 'refresh-b' } } });
     await useAuthStore.getState().login('b@example.com', 'pw');
-    storage.clearTokens.mockClear(); // the sign-in's own discard
     fail(status(401));
     await restore;
 
@@ -1178,6 +1189,31 @@ describe('authStore.logout — the sign-out ends the session on the server too',
     expect(revocation.endSessionOnServer).not.toHaveBeenCalled();
   });
 
+  it('an account deletion tells the other tabs, every session of the account, with the one it was sent from, before this tab signs out', async () => {
+    const order: string[] = [];
+    api.delete.mockImplementationOnce(async () => {
+      order.push('server deleted it');
+      // the server's word reaches this tab first: it has let go of the pair by the time the answer lands
+      storage.forgetPair();
+      return { data: {} };
+    });
+    storage.announceSessionEnded.mockImplementationOnce(() => { order.push('twins'); });
+    storage.letGoOfSession.mockImplementationOnce(() => { order.push('signed out here'); return 'cleared'; });
+
+    await useAuthStore.getState().deleteAccount('pw');
+
+    expect(order).toEqual(['server deleted it', 'twins', 'signed out here']);
+    expect(storage.announceSessionEnded).toHaveBeenCalledTimes(1);
+    expect(storage.announceSessionEnded).toHaveBeenCalledWith('refresh-old', { accountWide: true });
+  });
+
+  it('an account deletion the server refused tells no twin: the session goes on', async () => {
+    api.delete.mockRejectedValueOnce(status(401));
+    await expect(useAuthStore.getState().deleteAccount('wrong')).rejects.toBeTruthy();
+    expect(storage.announceSessionEnded).not.toHaveBeenCalled();
+    expect(storage.clearSessionTokens).not.toHaveBeenCalled();
+  });
+
   it('a refused session restore never calls the server either', async () => {
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true });
     api.get.mockRejectedValueOnce(status(401));
@@ -1191,10 +1227,10 @@ describe('authStore — a sign-in that replaces a stored session ends that one o
     useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false, totpRequired: false, totpToken: null });
   });
 
-  it('login: the stale token is held before the discard, and handed over with the new refresh token after success', async () => {
+  it('login: the token of the session set aside is held for the request, and handed over with the new refresh token after success', async () => {
     api.post.mockImplementationOnce(async () => {
+      expect(storage.getRefreshToken()).toBeNull();
       expect(revocation.holdReplacedSession).toHaveBeenCalledWith('refresh-old');
-      expect(revocation.holdReplacedSession.mock.invocationCallOrder[0]).toBeLessThan(storage.clearTokens.mock.invocationCallOrder[0]);
       expect(revocation.endReplacedSession).not.toHaveBeenCalled();
       return { data: { data: { user: me, accessToken: 'access-b', refreshToken: 'refresh-b' } } };
     });
