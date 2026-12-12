@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
 import { Pin, Search, Hash, Volume2 } from 'lucide-react';
@@ -73,10 +73,10 @@ export function ServerSwitcher({
   // and the layout effect re-measures before paint: positioned in an effect,
   // the dropdown painted one frame at the window's left edge, then jumped.
   // Repositions on resize only (portal-popup convention).
-  const measure = () => {
+  const measure = useCallback(() => {
     const r = anchorRef?.current?.getBoundingClientRect();
     return r ? { top: r.bottom + 8, right: Math.max(8, window.innerWidth - r.right) } : null;
-  };
+  }, [anchorRef]);
   const [pos, setPos] = useState<{ top: number; right: number } | null>(measure);
   useLayoutEffect(() => {
     if (!anchorRef) return;
@@ -84,7 +84,7 @@ export function ServerSwitcher({
     update();
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
-  }, [anchorRef]);
+  }, [anchorRef, measure]);
 
   /** serverId → people currently in that server's voice channels. */
   const voiceCounts = useMemo(() => {

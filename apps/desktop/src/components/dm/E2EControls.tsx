@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createPortal } from 'react-dom';
 import { Lock, ShieldCheck, ShieldAlert, X, Laptop2 } from 'lucide-react';
@@ -173,9 +173,10 @@ function SafetyNumberModal({ conversation, onClose }: Props & { onClose: () => v
   const [error, setError] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  const load = () => {
-    if (!user?.id) return;
-    const service = getE2EService(user.id);
+  const userId = user?.id;
+  const load = useCallback(() => {
+    if (!userId) return;
+    const service = getE2EService(userId);
     service
       .accountSafetyNumber(peerId)
       .then((result) => {
@@ -196,14 +197,11 @@ function SafetyNumberModal({ conversation, onClose }: Props & { onClose: () => v
         console.warn('e2e: safety numbers unavailable:', err instanceof Error ? err.message : err);
         setError(true);
       });
-  };
+  }, [userId, peerId]);
 
-  // `load` is re-created every render; keying on the ids it closes over is
-  // intentional (this project's ESLint has no react-hooks plugin, so there is
-  // no exhaustive-deps rule to disable here).
   useEffect(() => {
     load();
-  }, [user?.id, peerId]);
+  }, [load]);
 
   const handleMarkAccountVerified = async () => {
     if (!user?.id) return;

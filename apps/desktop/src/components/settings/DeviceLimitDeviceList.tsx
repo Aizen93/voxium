@@ -125,6 +125,7 @@ export function DeviceLimitDeviceList({ headingRef }: { headingRef: RefObject<HT
     void load();
     return () => {
       mountedRef.current = false;
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter, not a rendered node: the cleanup must move the latest value
       loadSeqRef.current++;
     };
   }, [load]);

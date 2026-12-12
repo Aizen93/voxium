@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Palette } from 'lucide-react';
@@ -80,13 +80,14 @@ export function ColorPalettePopover() {
   // default colour on each is fine, but applying it to a selected object on
   // each would ship an op and push a history entry per tick. The commit (the
   // native `change`, which React does not expose separately) applies it.
+  const commitPick = useEffectEvent((c: string) => pick(c));
   useEffect(() => {
     const el = customRef.current;
     if (!open || !el) return;
-    const onCommit = () => pick(el.value);
+    const onCommit = () => commitPick(el.value);
     el.addEventListener('change', onCommit);
     return () => el.removeEventListener('change', onCommit);
-  }, [open]); // `pick` reads the latest store action on each call
+  }, [open]);
 
   const swatch = (c: string, label: string) => (
     <button

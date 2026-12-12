@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useEffectEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useServerStore } from '../../stores/serverStore';
 import { X, Copy, Check } from 'lucide-react';
@@ -21,16 +21,19 @@ export function InviteModal({ serverId, onClose }: Props) {
   // The web client's /invite/:code page, on the web client's origin (utils/webClientUrl.ts)
   const link = inviteLink(inviteCode);
 
+  // One invite per opening: a language change must not create a second one, so
+  // the failure sentence is translated outside the effect's dependencies
+  const showFailure = useEffectEvent((err: unknown) => {
+    setError(getTranslatedError(err, t, 'server.invite.failedToCreate'));
+    setLoading(false);
+  });
   useEffect(() => {
     createInvite(serverId)
       .then((code) => {
         setInviteCode(code);
         setLoading(false);
       })
-      .catch((err: unknown) => {
-        setError(getTranslatedError(err, t, 'server.invite.failedToCreate'));
-        setLoading(false);
-      });
+      .catch((err: unknown) => showFailure(err));
   }, [serverId, createInvite]);
 
   const handleCopy = async () => {

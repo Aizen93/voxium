@@ -73,7 +73,7 @@ export function RoleEditor({ serverId, roles, canManageRoles }: RoleEditorProps)
     } finally {
       setCreating(false);
     }
-  }, [serverId, t]);
+  }, [serverId, roles, t]);
 
   const canCreateRole = roles.filter((r) => !r.isDefault).length < LIMITS.MAX_ROLES_PER_SERVER;
   // The server refuses a save and a delete of a role at or above the viewer's

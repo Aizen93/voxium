@@ -176,6 +176,23 @@ describe('ChannelPermissionsEditor — what a save sends', () => {
     expect(serverState.setChannelPermissionOverride).toHaveBeenCalledTimes(1);
   });
 
+  it('a render with another translation function (a language change) neither fetches again nor drops an unsaved edit', async () => {
+    serverState.fetchChannelPermissions.mockResolvedValueOnce(stored(Permissions.VIEW_CHANNEL, 0n) as never);
+    await render('text');
+    cycle('SEND_MESSAGES'); // inherit → allow
+
+    // the mock gives a new `t` at every render
+    await act(async () => root.render(
+      <ChannelPermissionsEditor serverId="s1" channelId="ch-1" channelName="general" channelType="text" onClose={() => {}} />,
+    ));
+
+    expect(serverState.fetchChannelPermissions).toHaveBeenCalledTimes(1);
+    await save();
+    expect(serverState.setChannelPermissionOverride).toHaveBeenCalledWith(
+      's1', 'ch-1', 'r-everyone', String(Permissions.VIEW_CHANNEL | Permissions.SEND_MESSAGES), '0',
+    );
+  });
+
   it('a role with no override and nothing set sends nothing', async () => {
     await render('text');
     cycle('SEND_MESSAGES'); // inherit → allow

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { useEffect, useEffectEvent, useRef, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 
 interface Props {
@@ -40,12 +40,16 @@ export function WebhookDialog({
 }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
 
-  // Once per dialog, on open (the ref object is stable; its target is set by now)
+  // Once per dialog, on open (the ref's target is set by now): running again
+  // would move the focus and record a field of the dialog as the opener
+  const focusOnOpen = useEffectEvent((panel: HTMLElement) => {
+    (initialFocusRef?.current ?? focusables(panel)[0] ?? panel).focus();
+  });
   useEffect(() => {
     // Nothing inside has focus yet (no child autofocuses), so this is the opener
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const panel = panelRef.current;
-    if (panel) (initialFocusRef?.current ?? focusables(panel)[0] ?? panel).focus();
+    if (panel) focusOnOpen(panel);
     return () => { if (opener?.isConnected) opener.focus(); };
   }, []);
 
