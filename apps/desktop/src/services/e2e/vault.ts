@@ -183,7 +183,10 @@ const SUPERSEDED_DB_PREFIXES = ['voxium-e2e-'];
  *
  * The version is never lowered. Raising it runs `onupgradeneeded` in the
  * newer build only; this build makes the key-value store at version 1 and has
- * no upgrade step of its own.
+ * no upgrade step of its own. An upgrade of an existing vault runs in
+ * whichever open comes first, the owner's claim or E2EVault.open: both may
+ * refuse to MAKE the database (`oldVersion` 0), and neither ever refuses to
+ * upgrade one. The owner check alone abandons both.
  */
 export const VAULT_DB_VERSION = 1;
 
@@ -469,6 +472,21 @@ export class E2EVaultNotOwnedError extends E2EVaultClosedError {
 }
 
 /**
+ * The vault has no claim of this page on disk yet, and the page holds no
+ * session of the account any more: nothing is made. Not an end of the session
+ * as isE2ESessionEnded means it (a start stopped quietly, for good): when the
+ * page is signed out the screens go with it, and when the session comes back
+ * (another tab signed out, and in again) a retry has to be offered, as after
+ * any start that failed.
+ */
+export class E2ENoSessionForVaultError extends Error {
+  constructor() {
+    super('This page holds no session of the account: its E2E vault is not claimed');
+    this.name = 'E2ENoSessionForVaultError';
+  }
+}
+
+/**
  * What the vault asks of the page-level ownership (vaultOwnership.ts) before
  * it writes. One page owns a vault at a time; the fence is what makes a page
  * that lost it (a takeover it has not heard of yet) unable to write.
@@ -491,7 +509,8 @@ export interface VaultFence {
 /**
  * How a stamp of the owner token ended (stampVaultOwner): written (`stamped`,
  * a claim), or what a check found: the page's own token (`kept`), another
- * page's (`other`), or none at all, the database included (`missing`).
+ * page's (`other`), or none at all, the database included (`missing`). A
+ * claim answers `missing` when there was no database and it might not make one.
  */
 export type VaultOwnerStamp = 'stamped' | 'kept' | 'other' | 'missing';
 
@@ -503,6 +522,10 @@ export type VaultOwnerStamp = 'stamped' | 'kept' | 'other' | 'missing';
  * - `claim`: an acquisition. The token is written whatever is there, in one
  *   read-write transaction (the database is made when there is none): the
  *   newest owner wins, and the page it replaced is fenced at its next write.
+ *   It is the one write that makes a vault. `mayMake` is asked at that very
+ *   moment, which comes after every delete of the database requested before
+ *   this open has run; on a no, the open is abandoned and nothing is made
+ *   (`missing`).
  * - `keep`: a check, for a page that owns the vault already (a service start,
  *   a takeover notice, the read-back of a claim). It never writes and never
  *   makes the database: an open that would make it (or upgrade it) is
@@ -511,19 +534,47 @@ export type VaultOwnerStamp = 'stamped' | 'kept' | 'other' | 'missing';
  *   `missing` are for the caller to give the vault up on. Rejects when the
  *   database cannot be read.
  */
-export function stampVaultOwner(name: string, token: string, mode: 'claim' | 'keep'): Promise<VaultOwnerStamp> {
-  return mode === 'claim' ? claimVaultOwner(name, token) : checkVaultOwner(name, token);
+export function stampVaultOwner(
+  name: string,
+  token: string,
+  mode: 'claim' | 'keep',
+  mayMake: () => boolean = () => true
+): Promise<VaultOwnerStamp> {
+  return mode === 'claim' ? claimVaultOwner(name, token, mayMake) : checkVaultOwner(name, token);
 }
 
-function claimVaultOwner(name: string, token: string): Promise<VaultOwnerStamp> {
+/**
+ * Abandon an open in its upgrade: what the upgrade did is undone (a database
+ * it was making is not there afterwards), and the open fails.
+ */
+function abandonOpen(req: IDBOpenDBRequest): void {
+  try {
+    req.transaction?.abort();
+  } catch (err) {
+    // already finishing: the open ends by itself, and its handlers answer it
+    console.debug('e2e: the open of a vault could not be abandoned:', err instanceof Error ? err.message : err);
+  }
+}
+
+function claimVaultOwner(name: string, token: string, mayMake: () => boolean): Promise<VaultOwnerStamp> {
   return new Promise<VaultOwnerStamp>((resolve, reject) => {
+    let refused = false;
     // A database a newer build raised: the open fails (VersionError) with
     // nothing written, and the claim rejects with it (isVaultNewerThanBuild)
     const req = indexedDB.open(name, VAULT_DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
+      // no database: this claim would make the vault
+      if (event.oldVersion === 0 && !mayMake()) {
+        refused = true;
+        abandonOpen(req);
+        return;
+      }
       if (!req.result.objectStoreNames.contains(KV_STORE)) req.result.createObjectStore(KV_STORE);
     };
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
+    req.onerror = () => {
+      if (refused) resolve('missing');
+      else reject(req.error ?? new Error('IndexedDB open failed'));
+    };
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => db.close();
@@ -558,12 +609,7 @@ function checkVaultOwner(name: string, token: string): Promise<VaultOwnerStamp> 
       // No database at this version (deleted, or never made): the open is
       // abandoned, which leaves nothing behind, and the check answers so
       wouldMake = true;
-      try {
-        req.transaction?.abort();
-      } catch (err) {
-        // already finishing: the open then fails, and is answered below
-        console.debug('e2e: the open of an owner check could not be abandoned:', err instanceof Error ? err.message : err);
-      }
+      abandonOpen(req);
     };
     req.onerror = () => {
       if (wouldMake) resolve('missing');
@@ -761,12 +807,31 @@ export class E2EVault {
     // the pickle key is read or made, and every later access reopens and is
     // refused the same way (isVaultNewerThanBuild)
     const req = indexedDB.open(name, VAULT_DB_VERSION);
-    req.onupgradeneeded = () => {
+    // With an owner, only the owner's claim makes the database
+    // (claimVaultOwner), and it came before this open. No database here means
+    // the vault was deleted under this page, which must not bring it back:
+    // the open is abandoned, which leaves nothing behind. Only a NEW database
+    // (oldVersion 0): a later version's upgrade of an existing vault (R1) is
+    // this open's to run.
+    let gone = false;
+    req.onupgradeneeded = (event) => {
+      if (this.fence && event.oldVersion === 0) {
+        gone = true;
+        abandonOpen(req);
+        return;
+      }
       if (!req.result.objectStoreNames.contains(KV_STORE)) {
         req.result.createObjectStore(KV_STORE);
       }
     };
-    const db = await requestToPromise(req as IDBRequest<IDBDatabase>);
+    let db: IDBDatabase;
+    try {
+      db = await requestToPromise(req as IDBRequest<IDBDatabase>);
+    } catch (err) {
+      if (!gone) throw err;
+      this.assertNotClosed();
+      throw this.trip();
+    }
     if (this.closedForGood) {
       // closed while this connection was being opened: it is not ours to keep
       db.close();
@@ -796,8 +861,8 @@ export class E2EVault {
     this.db = db;
     this.everOpened = true;
     // Still this page's vault, before anything is read from it or the pickle
-    // key is made: a database made again under this page (deleted meanwhile)
-    // holds no token, and another page's token means it took the vault over
+    // key is made: another page's token means it took the vault over, and one
+    // deleted and made anew by another page never holds this page's
     if (this.fence) {
       const stored = await requestToPromise(db.transaction(KV_STORE, 'readonly').objectStore(KV_STORE).get(VAULT_OWNER_KEY));
       this.assertNotClosed();

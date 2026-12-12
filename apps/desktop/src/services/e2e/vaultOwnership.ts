@@ -37,6 +37,7 @@
 // Module state, one per page: services, stores and the gate (the screen
 // shown instead of the app) all read the same ownership.
 import {
+  E2ENoSessionForVaultError,
   E2EVaultNotOwnedError,
   isVaultNewerThanBuild,
   stampVaultOwner,
@@ -44,7 +45,7 @@ import {
   type VaultFence,
   type VaultOwnerStamp,
 } from './vault';
-import { currentE2ESessionUser } from './session';
+import { currentE2ESessionUser, holdsE2ESessionOf } from './session';
 import { sha256Hex } from '../../utils/sha256';
 
 /** The call a page has running, as it answers a tab that asks before taking over. */
@@ -88,7 +89,7 @@ interface StorageLike {
 export interface VaultOwnershipEnvironment {
   locks: VaultLockManager | null;
   openChannel: (() => VaultChannel) | null;
-  stamp: (vaultName: string, token: string, mode: 'claim' | 'keep') => Promise<VaultOwnerStamp>;
+  stamp: (vaultName: string, token: string, mode: 'claim' | 'keep', mayMake?: () => boolean) => Promise<VaultOwnerStamp>;
   visibility: () => 'visible' | 'hidden' | null;
   /** Calls `onChange` at every visibility change; returns the unsubscribe. */
   watchVisibility: (onChange: () => void) => () => void;
@@ -164,16 +165,18 @@ interface OwnershipRecord {
    */
   claimPending: boolean;
   /**
-   * The token's write was refused because a newer version of Voxium wrote
-   * the vault (vault.ts, VAULT_DB_VERSION): this page can never use it. In
-   * fence mode it holds no lock either, while the tab that really owns the
-   * vault may be answering too, so such a page answers a question about the
-   * vault only to name a call of its own (the asker warns about it), and
-   * never lets a vault it cannot use go on request: the first answer an asker
-   * takes must not be one that hides the real owner's call or tells it to go
-   * on before the real owner has let go. Cleared once a write goes through.
+   * The token's write was refused: a newer version of Voxium wrote the vault
+   * (vault.ts, VAULT_DB_VERSION), which this page can never use, or the page
+   * holds no session of the account any more (holdsE2ESessionOf). The other
+   * tabs were not told that this page took the vault. In fence mode it holds
+   * no lock either, while the tab that really owns the vault may be answering
+   * too, so such a page answers a question about the vault only to name a
+   * call of its own (the asker warns about it), and never lets a vault it
+   * cannot use go on request: the first answer an asker takes must not be one
+   * that hides the real owner's call or tells it to go on before the real
+   * owner has let go. Cleared once a write goes through, which tells them then.
    */
-  refusedAsNewer: boolean;
+  claimRefused: boolean;
   /**
    * Given up to a tab that asked for it ("Use it here"), and waiting for this
    * page's teardowns: the token stays for them (a key-share claim in flight
@@ -400,11 +403,11 @@ function parseMessage(data: unknown): OwnershipMessage | null {
 
 /**
  * A page that counts as owning the vault without the lock (fence mode) and
- * cannot use it (refusedAsNewer): another tab may own it for real, and that
+ * cannot use it (claimRefused): another tab may own it for real, and that
  * tab's answers are the ones an asker must act on.
  */
 function passiveOwner(record: OwnershipRecord): boolean {
-  return record.mode === 'fence' && record.refusedAsNewer;
+  return record.mode === 'fence' && record.claimRefused;
 }
 
 function ownedRecordFor(vaultKey: string): OwnershipRecord | null {
@@ -756,15 +759,27 @@ function requestLock(
  * (vault.ts, VAULT_DB_VERSION): the other tabs are not told this page took
  * it, since a tab that holds its lock gives the vault up on that word alone,
  * and this page could not open it.
+ *
+ * The write makes the vault when there is none, so it is made only while the
+ * page holds a session of the account (holdsE2ESessionOf). A page that has
+ * left it meanwhile (signed out, or its session ended in another tab, while
+ * the start waited for the lock or for an answer) writes nothing and tells
+ * nobody; the claim stays pending, and the page lets the vault go as any
+ * signed-out page does. Asked twice: before the write, and again at the
+ * moment it would make the vault. What another tab clears from the storage
+ * reaches this one a little later, while the delete it requests next is run
+ * before this page's open: only the second answer is sure to be a late one.
  */
 async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow = true): Promise<'owned' | 'busy' | 'lost'> {
   const token = randomId();
   let written = false;
   let newerVault = false;
-  if (stampNow) {
+  const mayMake = () => holdsE2ESessionOf(record.userId);
+  let left = stampNow && !mayMake();
+  if (stampNow && !left) {
     try {
-      await env().stamp(record.vaultName, token, 'claim');
-      written = true;
+      written = (await env().stamp(record.vaultName, token, 'claim', mayMake)) !== 'missing';
+      left = !written;
     } catch (err) {
       // The service's start writes it again (ensureOwned), and fails as a vault
       // failure if it cannot: E2E unavailable, never the screen of a lost vault
@@ -772,6 +787,7 @@ async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow 
       console.warn('e2e: the vault owner token could not be written:', errText(err));
     }
   }
+  if (left) console.info('e2e: this page holds no session of the account any more: its vault is not claimed');
   if (written && record.mode === 'fence' && record.takenWhileAcquiring) {
     record.takenWhileAcquiring = false;
     let verdict: VaultOwnerStamp | 'unread';
@@ -797,12 +813,12 @@ async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow 
   record.waitAbort = null;
   record.token = token;
   record.claimPending = !written;
-  record.refusedAsNewer = newerVault;
+  record.claimRefused = newerVault || left;
   record.state = 'owned';
   record.lostReason = null;
   record.takenWhileAcquiring = false;
   record.generation++;
-  if (announce && !newerVault) post({ v: 1, type: 'taken', vault: record.vaultKey, from: pageId });
+  if (announce && !record.claimRefused) post({ v: 1, type: 'taken', vault: record.vaultKey, from: pageId });
   notify();
   return 'owned';
 }
@@ -857,7 +873,7 @@ function newRecord(vaultName: string, userId: string): OwnershipRecord {
     state: 'acquiring',
     token: null,
     claimPending: false,
-    refusedAsNewer: false,
+    claimRefused: false,
     retiring: false,
     takenWhileAcquiring: false,
     callAtStart: null,
@@ -1383,7 +1399,10 @@ export interface VaultOwnershipHandle extends VaultFence {
    * Resolve once this page owns the vault, and its token is the one on disk:
    * acquiring it first when nothing did (a start outside the gate). Rejects
    * E2EVaultNotOwnedError when another page owns it, this page gave it up, or
-   * the token on disk is not this page's (the page gives the vault up then).
+   * the token on disk is not this page's (the page gives the vault up then),
+   * and E2ENoSessionForVaultError when the vault is not claimed yet and this
+   * page holds no session of the account any more (the page keeps the vault,
+   * and the next start asks again).
    */
   ensure(): Promise<void>;
   /** Called when this page gives the vault up; may return its teardown, which the release waits for. Returns the unsubscribe. */
@@ -1415,18 +1434,32 @@ async function ensureOwned(userId: string, vaultName: string): Promise<void> {
   // (IndexedDB unusable): the start fails as a vault failure, and the next
   // start writes or checks again.
   const claim = record.claimPending;
+  // The write makes the vault when there is none: never for an account this
+  // page has left (becomeOwner, asked twice there too)
+  const mayMake = () => holdsE2ESessionOf(record.userId);
+  if (claim && !mayMake()) {
+    record.claimRefused = true;
+    throw new E2ENoSessionForVaultError();
+  }
   let stamp: VaultOwnerStamp;
   try {
-    stamp = await env().stamp(vaultName, token, claim ? 'claim' : 'keep');
+    stamp = claim ? await env().stamp(vaultName, token, 'claim', mayMake) : await env().stamp(vaultName, token, 'keep');
   } catch (err) {
-    // a vault a newer version wrote: this page can never use it (refusedAsNewer)
-    if (isVaultNewerThanBuild(err) && records.get(vaultName) === record) record.refusedAsNewer = true;
+    // a vault a newer version wrote: this page can never use it (claimRefused)
+    if (isVaultNewerThanBuild(err) && records.get(vaultName) === record) record.claimRefused = true;
     throw err;
   }
   if (record.state !== 'owned' || record.token !== token) throw new E2EVaultNotOwnedError();
+  if (claim && stamp === 'missing') {
+    record.claimRefused = true;
+    throw new E2ENoSessionForVaultError();
+  }
   if (claim) {
     record.claimPending = false;
-    record.refusedAsNewer = false;
+    // The claim the acquisition told nobody about. Without the lock this write
+    // is what takes the vault, from a tab that may be using it: told now
+    if (record.claimRefused && record.mode === 'fence') post({ v: 1, type: 'taken', vault: record.vaultKey, from: pageId });
+    record.claimRefused = false;
   }
   if (stamp === 'other' || stamp === 'missing') {
     lose(record, 'fenced');

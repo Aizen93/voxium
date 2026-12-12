@@ -62,6 +62,10 @@ async function asBackgroundTab(page: Page) {
   });
 }
 
+/** The encrypted vaults this browser holds, by database name. */
+const vaults = (page: Page) =>
+  page.evaluate(async () => (await indexedDB.databases()).map((db) => db.name ?? '').filter((name) => name.startsWith('voxium-e2e-')));
+
 /** The heading of the screen a tab shows instead of the app. */
 const screenTitle = (page: Page, title: string) => page.getByRole('heading', { name: title, exact: true });
 
@@ -218,6 +222,54 @@ test.describe('one tab owns the encrypted vault of an account', () => {
     await expect(screenTitle(owner, BLOCKED_TITLE)).toHaveCount(0);
     await expect(screenTitle(background, BLOCKED_TITLE)).toBeVisible();
     await expect(background.getByRole('heading', { name: 'Direct Messages' })).toHaveCount(0);
+
+    await context.close();
+  });
+
+  test('an account deleted in one tab while another one starts in the background: no vault is left, and both tabs end on the sign-in page', async ({ browser, request }) => {
+    test.setTimeout(120_000);
+    const erinUser = testUser('tabse');
+    const erin = await registerUser(request, erinUser);
+
+    const context = await browser.newContext();
+    const first = await context.newPage();
+    await injectAuth(first, erin);
+    await expect(dmHeading(first)).toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => vaults(first), { timeout: 20_000 }).toEqual([`voxium-e2e-v2-${erin.user.id}`]);
+
+    // the deletion, one click away
+    await first.locator('button[title="Settings"]').last().click();
+    await first.getByRole('button', { name: 'Security', exact: true }).click();
+    await first.getByTestId('delete-account-open').click();
+    await first.locator('#delete-account-password').fill(erinUser.password);
+    await first.locator('#delete-account-confirm').fill('DELETE');
+
+    // a second tab, in the background, on a connection that never opens its
+    // socket: nothing tells it, and it waits two seconds before it asks for
+    // the vault (HIDDEN_START_DELAY_MS). Its clock is stopped in that wait,
+    // so that the account is gone before the wait ends, however slow the machine
+    const second = await context.newPage();
+    await asBackgroundTab(second);
+    await second.route('**/socket.io/**', (route) => route.abort());
+    await second.clock.install();
+    const restored = second.waitForResponse((r) => r.url().endsWith('/auth/me') && r.ok(), { timeout: 30_000 });
+    await second.goto('/', { waitUntil: 'commit' });
+    await restored;
+    // the blank page of a tab that has not asked yet: the app's root, nothing in it
+    await expect(second.locator('#root > *').first()).toBeAttached();
+    await second.clock.pauseAt(Date.now() + 100);
+    expect(await vaultLocks(second)).toEqual({ held: 1, pending: 0 });
+
+    const deleted = first.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().endsWith('/auth/account'));
+    await first.getByTestId('delete-account-confirm').click();
+    expect((await deleted).ok()).toBe(true);
+    await expect(first).toHaveURL(/\/login/, { timeout: 30_000 });
+    expect(await vaults(first)).toEqual([]);
+
+    // its wait ends now; its start has come and gone by the time it is signed out
+    await second.clock.resume();
+    await expect(second).toHaveURL(/\/login/, { timeout: 30_000 });
+    expect(await vaults(second)).toEqual([]);
 
     await context.close();
   });

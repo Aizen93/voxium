@@ -599,12 +599,12 @@ ciphertexts at one Megolm index. So one page owns a vault at a time
   nothing from a stale ratchet. What a task asks the server before its first
   write is covered by a read of the token at the start of every task of the
   serial queue, before every request of the service and before each claim of
-  the key-share inbox. A write that finds no token at all (the database
-  deleted and made again under a running service) is refused the same way:
-  the page gives the vault up and shows the screen of a tab that did, and a
-  reload starts again. Every check of the token on disk outside a write (a
-  service start in a page that owns the vault, a `taken` notice, the
-  read-back below) is a read that writes nothing and never makes the
+  the key-share inbox. An access that finds no database (deleted under a
+  running service), or no token in it, is refused the same way and makes
+  nothing: the page gives the vault up and shows the screen of a tab that
+  did, and a reload starts again. Every check of the token on disk outside a
+  write (a service start in a page that owns the vault, a `taken` notice,
+  the read-back below) is a read that writes nothing and never makes the
   database: an open that would make or upgrade it is abandoned first, and
   leaves nothing behind. The page keeps the vault only when that token is
   its own: another page's token, no token, or no database at all (deleted
@@ -612,6 +612,34 @@ ciphertexts at one Megolm index. So one page owns a vault at a time
   vault up. A read that fails gives it up too, except at a service start,
   which fails instead (end-to-end encryption unavailable, nothing opened)
   and is tried again by the next start.
+- **What makes a vault.** One write does: the owner token of a page that
+  acquires it. The page makes the database only while it holds a session of
+  the account: it shows the account's user, and the session is still held
+  where that page keeps it. A remembered session is every tab's, so the
+  browser's storage answers: a sign-out or an account deletion in another tab
+  empties it before this one hears of it. A session that is not remembered
+  (or that the browser could not remember, its storage being full) is the
+  page's own, and its memory answers, as it always does in the desktop app.
+  The tab that deletes an account clears the remembered session from the
+  storage, and tells the tabs whose session is not remembered, whichever
+  session of the account they hold, before it requests the delete.
+
+  The page asks twice. What another tab just cleared, or said, can reach this
+  page a moment later, so the answer before the write may be out of date; the
+  answer at the moment the database would be made comes after every delete
+  requested before it has run, later than that news. An existing vault is
+  claimed on the first answer alone. A page that holds no session writes
+  nothing and tells no other tab. Its start is recorded as failed (it can be
+  tried again, were the session to come back), and the page signs out at the
+  first request the server refuses it. Without the lock (below) such a page
+  speaks for no vault when another tab asks, except to name a call of its
+  own, and tells the others if it writes its token after all.
+
+  No other open makes the database. In a page that owns the vault, the
+  service's own open abandons the making of one that is missing, which leaves
+  nothing behind, and the page gives the vault up (above). Both refuse only
+  the making: an existing vault is always upgraded by whichever open comes
+  first (§7.5, R1).
 - **Without Web Locks** (a page served over plain http; where Web Locks
   exist, only after the lock manager refused a request, by throwing or by a
   rejection that is not an abort, or after a steal that did not settle) the

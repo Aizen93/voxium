@@ -205,7 +205,7 @@ describe('the vault fence', () => {
     b.vault.close();
   });
 
-  it('refuses a write into a database made again under the page (no token at all)', async () => {
+  it('refuses a write once the database was deleted under the page, and does not make it again', async () => {
     n++;
     const userId = `fence-user-${n}`;
     const namespace = `fence-${n}`;
@@ -214,7 +214,7 @@ describe('the vault fence', () => {
     const a = page(userId, namespace, 'token-a');
     await a.vault.open();
     await a.vault.putDeviceId('device-a');
-    // an account deletion drops the database; the page's next access opens a new, empty one
+    // an account deletion drops the database; the page's next access finds none and makes none
     await new Promise<void>((resolve, reject) => {
       const del = indexedDB.deleteDatabase(name);
       del.onsuccess = () => resolve();
@@ -222,7 +222,31 @@ describe('the vault fence', () => {
     });
     await expect(a.vault.putDeviceId('device-a')).rejects.toBeInstanceOf(E2EVaultFencedError);
     expect(a.fence.fencedCalls).toBe(1);
+    expect((await indexedDB.databases()).map((db) => db.name)).not.toContain(name);
+    // refused from then on, and still none made
+    await expect(a.vault.getDeviceId()).rejects.toBeInstanceOf(E2EVaultFencedError);
+    expect(a.fence.fencedCalls).toBe(1);
+    expect((await indexedDB.databases()).map((db) => db.name)).not.toContain(name);
+  });
+
+  it('refuses a write into a database another page made again (its token, not this page’s)', async () => {
+    n++;
+    const userId = `fence-user-${n}`;
+    const namespace = `fence-${n}`;
+    const name = vaultDbName(userId, namespace);
+    await stampVaultOwner(name, 'token-a', 'claim');
+    const a = page(userId, namespace, 'token-a');
+    await a.vault.open();
+    await new Promise<void>((resolve, reject) => {
+      const del = indexedDB.deleteDatabase(name);
+      del.onsuccess = () => resolve();
+      del.onerror = () => reject(del.error);
+    });
+    await stampVaultOwner(name, 'token-b', 'claim');
+    await expect(a.vault.putDeviceId('device-a')).rejects.toBeInstanceOf(E2EVaultFencedError);
+    expect(a.fence.fencedCalls).toBe(1);
     expect(await rawGet(name, 'device_id')).toBeUndefined();
+    expect(await rawGet(name, VAULT_OWNER_KEY)).toBe('token-b');
   });
 
   it('refuses every write once the page gave the vault up (its token is gone)', async () => {

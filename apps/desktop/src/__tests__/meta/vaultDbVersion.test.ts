@@ -231,6 +231,23 @@ describe('the rules for later builds stay where every build reads them', () => {
     expect(vault).toMatch(/^export const VAULT_DB_VERSION = 1;$/m);
   });
 
+  it('an open may refuse to make a vault, never to upgrade one: only the owner check abandons both', () => {
+    // No test can run the upgrade of an existing vault while the version is
+    // 1, and an open that abandoned one would lock every vault out at the
+    // first raise: so what each open abandons is read here
+    const code = masked(vault);
+    const abandoned = [...code.matchAll(/^ +abandonOpen\(req\);$/gm)].map((match) => {
+      const index = match.index ?? 0;
+      const handler = code.slice(code.lastIndexOf('req.onupgradeneeded', index), index);
+      return { in: enclosingFunction(code.slice(0, code.lastIndexOf('req.onupgradeneeded', index)), index), only: handler.match(/if \((.*)\) \{/)?.[1] ?? 'every upgrade' };
+    });
+    expect(abandoned).toEqual([
+      { in: 'claimVaultOwner', only: 'event.oldVersion === 0 && !mayMake()' },
+      { in: 'checkVaultOwner', only: 'every upgrade' },
+      { in: 'open', only: 'this.fence && event.oldVersion === 0' },
+    ]);
+  });
+
   it('states R1, R2 and R3 beside the constant', () => {
     const doc = vault.slice(0, vault.indexOf('export const VAULT_DB_VERSION'));
     for (const rule of ['R1.', 'R2.', 'R3.']) expect(doc).toContain(rule);
