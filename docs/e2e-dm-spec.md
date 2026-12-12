@@ -578,7 +578,8 @@ ciphertexts at one Megolm index. So one page owns a vault at a time
   page gives its vault up; coming back from it, it reloads. A question or a
   release about the vault of an account the page has signed out of (its
   teardown still pending after an account switch) is answered with no call
-  and ends nothing of the account it is signed in to now.
+  and ends nothing of the account it is signed in to now (a page that owns a
+  vault without the lock and cannot use it, §7.5, answers nothing then).
 - **The fence.** Acquiring the vault writes a random owner token into it
   (`vault_owner`): at once at the start and after a steal, and for a tab that
   got the vault through the queue at its first use of it, once the screen has
@@ -691,6 +692,74 @@ the next start with no other writer (sending it makes nothing new), and no
 one-time key is made beside it meanwhile. A kept share that holds the
 rotation back is logged once a start, as a warning. A pairwise session two
 tabs already forked is not repaired (§11).
+
+### 7.5 A vault a newer version wrote
+
+Every open of the vault names one IndexedDB version, `VAULT_DB_VERSION`
+(`services/e2e/vault.ts`, 1 today). An open at a lower version than the
+database holds is refused by the browser with `VersionError`: nothing is read,
+upgraded, written or deleted. That refusal is what keeps a build away from a
+vault a newer build wrote, for example a desktop app that was downgraded, or a
+page served by an older deployment.
+
+- **Where the start stops.** The ownership's token write at the acquisition is
+  refused first; it is logged, and the page owns the vault with the write left
+  to the start (§7.4). The start's own write or check of the token is refused
+  next, before the vault is opened. So no device id, pickle key or account is
+  read or made, no request is sent, nothing is registered, and the database
+  keeps its version and its records.
+- **What the person sees.** The start is recorded as failed with its own kind
+  (`startFailureKind: 'vault-newer'`, never an end of the session). The devices
+  panel says encrypted data on this device was saved by a newer version of
+  Voxium, and that encrypted messages and calls do not work here until the
+  app (or, in a browser, the page) is updated to that version or a later one.
+  A browser also gets a Reload button, and is told that a reload loads the
+  newest version available, which after a rollback of the web client may
+  still be older. No "Try again" is shown, since no start of this build can
+  open the vault. Outside the panel, one notice per account and page load
+  says the same, and a direct call or a secure voice channel that cannot
+  start says it instead of asking to try again (unless a newer call or join
+  has replaced that attempt meanwhile).
+- **A service already running when a newer build raises the database.** Its
+  connection is closed for the raise (`onversionchange`), and its next access
+  reopens and is refused the same way. The service treats the refusal as a
+  failure of the storage: a key-share claim stops before it is sent, a share
+  already claimed stays kept, nothing is acknowledged or discarded, and no
+  Olm step is committed. A claim already sent when the raise lands leases its
+  page on the server without storing it; the server hands that page out
+  again when the lease ends.
+- **An older page does not displace a newer tab (§7.4).** With Web Locks,
+  before a page asks the tab that owns the vault to let go ("Use it here",
+  which ends that tab's calls) or takes its lock ("Take over anyway"), it
+  reads the vault's version with the owner check, which writes nothing (a
+  read with no answer within 3 seconds goes on as before). On a vault a
+  newer version wrote, it asks nothing and takes nothing: its screen says
+  why, with a Reload button, and the other tab keeps the vault. A vault
+  given to such a page through the queue (the owner closed) opens the app as
+  usual, and the start says why encryption cannot start. Without Web Locks
+  (or a page fallen back from them) nothing is read first, and a claim the
+  vault refuses this way is not announced to the other tabs: a tab that holds
+  the lock would give the vault up on that word alone, while a tab without
+  Web Locks keeps it anyway as long as the token on disk is its own. Such a
+  page, owning the vault without the lock and unable to use it, answers
+  another tab's question only to name a call of its own, and never lets the
+  vault go on request: the tab that really owns it is the one to answer.
+
+**Rules for every later build** (stated beside the constant and held by a test
+of the desktop sources):
+
+- **R1.** A release that writes anything to the vault that this build or an
+  older one cannot read raises `VAULT_DB_VERSION` in that same release.
+- **R2.** A device publishes keys or capabilities that older builds cannot
+  serve only from a vault already at the raised version.
+- **R3.** The prefix `voxium-e2e-v2-` is never renamed to keep an older build
+  out, and the current prefix is never listed as superseded. An older build
+  would find no vault, make a new empty one, and register a new device beside
+  the newer one. Only a cutover that invalidates every vault, the server's key
+  material included, renames the prefix (as the always-on cutover did).
+
+The version is never lowered. A build older than this rule (2.1.x) is refused
+the same way by the browser, but shows its generic start failure.
 
 ## 8. Safety numbers
 

@@ -1848,6 +1848,8 @@
     "linkConfirmAction": "Aprobar dispositivo",
     "devicesNotReady": "El cifrado aún se está configurando en este dispositivo, así que todavía no se pueden mostrar tus dispositivos. Vuelve en un momento.",
     "startFailed": "No se pudo configurar el cifrado en este dispositivo.",
+    "vaultNewerDesktop": "Los datos cifrados de este dispositivo se guardaron con una versión de Voxium más reciente que esta aplicación. Los mensajes y las llamadas cifrados no funcionan aquí hasta que la aplicación se actualice a esa versión o a una posterior.",
+    "vaultNewerBrowser": "Los datos cifrados de este navegador se guardaron con una versión de Voxium más reciente que esta página. Los mensajes y las llamadas cifrados no funcionan aquí hasta que la página se actualice a esa versión o a una posterior. Al recargar se carga la versión más reciente disponible.",
     "startFailedDeviceLimitWhere": "En un dispositivo donde el cifrado ya esté configurado, abre {{settings}}, {{security}}, «{{devices}}» y usa «{{revoke}}» en un dispositivo que ya no uses. Después vuelve aquí e inténtalo de nuevo.",
     "deviceLimitListNote": "Estos son los dispositivos que el servidor indica para tu cuenta. Este dispositivo aún no tiene claves, así que no puede comprobarlos.",
     "deviceLimitListLoading": "Cargando tus dispositivos…",

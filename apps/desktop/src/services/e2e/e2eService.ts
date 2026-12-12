@@ -65,6 +65,7 @@ import {
 import {
   E2EVault,
   E2EVaultClosedError,
+  isVaultNewerThanBuild,
   type CacheSweepRecord,
   type DeviceListState,
   type HistoryPullMarker,
@@ -4556,11 +4557,15 @@ export class E2EService {
           // (this page closing included) leaves its page leased, unseen by the
           // next start's claim for a while (claimSentBeforeStart). Advisory:
           // a failed write costs no claim (a later start then may not see
-          // that lease; the fallback key's other conditions still hold)
+          // that lease; the fallback key's other conditions still hold).
+          // Except a vault a newer version raised meanwhile (vault.ts,
+          // VAULT_DB_VERSION): nothing the claim hands out could be stored
+          // here, so it is not sent. (A claim already sent when the raise
+          // lands leases its page; the server hands it out again later.)
           try {
             await this.vault.putClaimSent();
           } catch (err) {
-            if (isE2ESessionEnded(err)) throw err;
+            if (isE2ESessionEnded(err) || isVaultNewerThanBuild(err)) throw err;
             console.warn('e2e: the time of this key-share claim could not be recorded:', errText(err));
           }
           if (this.disposed) break;

@@ -1848,6 +1848,8 @@
     "linkConfirmAction": "Aprovar dispositivo",
     "devicesNotReady": "A criptografia ainda está sendo configurada neste dispositivo, então seus dispositivos ainda não podem ser listados. Volte em instantes.",
     "startFailed": "Não foi possível configurar a criptografia neste dispositivo.",
+    "vaultNewerDesktop": "Os dados criptografados deste dispositivo foram salvos por uma versão do Voxium mais recente que este aplicativo. Mensagens e chamadas criptografadas não funcionam aqui até que o aplicativo seja atualizado para essa versão ou uma posterior.",
+    "vaultNewerBrowser": "Os dados criptografados deste navegador foram salvos por uma versão do Voxium mais recente que esta página. Mensagens e chamadas criptografadas não funcionam aqui até que a página seja atualizada para essa versão ou uma posterior. Recarregar a página carrega a versão mais recente disponível.",
     "startFailedDeviceLimitWhere": "Em um dispositivo onde a criptografia já esteja configurada, abra {{settings}}, {{security}}, “{{devices}}” e use “{{revoke}}” em um dispositivo que você não usa mais. Depois volte aqui e tente novamente.",
     "deviceLimitListNote": "Estes são os dispositivos que o servidor lista para a sua conta. Este dispositivo ainda não tem chaves, por isso não pode verificá-los.",
     "deviceLimitListLoading": "Carregando seus dispositivos…",

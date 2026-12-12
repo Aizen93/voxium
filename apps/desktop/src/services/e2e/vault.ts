@@ -159,6 +159,49 @@ const VAULT_DB_PREFIX = 'voxium-e2e-v2-';
 const SUPERSEDED_DB_PREFIXES = ['voxium-e2e-'];
 
 /**
+ * The IndexedDB version every open of a vault names: one constant, so that no
+ * open can name another (a meta test counts the opens and reads each one).
+ *
+ * It is what keeps an older build away from a vault a newer build wrote. An
+ * open at a lower version than the database holds fails with `VersionError`:
+ * nothing is read, nothing is upgraded, nothing is deleted
+ * (isVaultNewerThanBuild). The start then stops at its first access to the
+ * vault, before it reads or makes a device id, a pickle key or an account,
+ * and before any request. Rules for every later build:
+ *
+ * - R1. A release that writes anything to the vault that this build or an
+ *   older one cannot read raises VAULT_DB_VERSION in that same release, so
+ *   that no older build ever opens what it would misread, discard or
+ *   overwrite.
+ * - R2. A device publishes keys or capabilities that older builds cannot
+ *   serve only from a vault already at the raised version.
+ * - R3. VAULT_DB_PREFIX is never renamed to keep an older build out, and the
+ *   current prefix is never listed in SUPERSEDED_DB_PREFIXES: an older build
+ *   would then find no vault, make a new empty one, and register a new device
+ *   beside the newer one. Only a cutover that invalidates every vault, the
+ *   server's key material included, renames the prefix.
+ *
+ * The version is never lowered. Raising it runs `onupgradeneeded` in the
+ * newer build only; this build makes the key-value store at version 1 and has
+ * no upgrade step of its own.
+ */
+export const VAULT_DB_VERSION = 1;
+
+/**
+ * Was this a vault open refused because the database holds a higher version
+ * than this build names (VAULT_DB_VERSION)? A newer build of Voxium wrote it.
+ *
+ * Recognised by name (`VersionError`): the browser's own DOMException is left
+ * as it is everywhere in the service, where a DOMException reads as a
+ * failure of the storage (a key share is kept, never discarded; an Olm step is
+ * not committed). The vault is the only IndexedDB database the app opens, so
+ * the name says which database refused.
+ */
+export function isVaultNewerThanBuild(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'VersionError';
+}
+
+/**
  * The namespace a build names its vaults with, so that builds for different
  * servers keep separate vaults: none in a browser build or the official
  * desktop build (their vaults keep the name they always had), and in a
@@ -474,7 +517,9 @@ export function stampVaultOwner(name: string, token: string, mode: 'claim' | 'ke
 
 function claimVaultOwner(name: string, token: string): Promise<VaultOwnerStamp> {
   return new Promise<VaultOwnerStamp>((resolve, reject) => {
-    const req = indexedDB.open(name, 1);
+    // A database a newer build raised: the open fails (VersionError) with
+    // nothing written, and the claim rejects with it (isVaultNewerThanBuild)
+    const req = indexedDB.open(name, VAULT_DB_VERSION);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(KV_STORE)) req.result.createObjectStore(KV_STORE);
     };
@@ -506,7 +551,9 @@ function claimVaultOwner(name: string, token: string): Promise<VaultOwnerStamp> 
 function checkVaultOwner(name: string, token: string): Promise<VaultOwnerStamp> {
   return new Promise<VaultOwnerStamp>((resolve, reject) => {
     let wouldMake = false;
-    const req = indexedDB.open(name, 1);
+    // A database a newer build raised: no upgrade runs, so `wouldMake` stays
+    // false and the check rejects with the VersionError (isVaultNewerThanBuild)
+    const req = indexedDB.open(name, VAULT_DB_VERSION);
     req.onupgradeneeded = () => {
       // No database at this version (deleted, or never made): the open is
       // abandoned, which leaves nothing behind, and the check answers so
@@ -710,7 +757,10 @@ export class E2EVault {
     // sessions that decrypt nothing. Dropped rather than left orphaned: it is
     // pickled key material sitting on disk with no purpose.
     void dropSupersededVaults(this.userId, this.namespace);
-    const req = indexedDB.open(name, 1);
+    // A database a newer build raised: the open rejects (VersionError) before
+    // the pickle key is read or made, and every later access reopens and is
+    // refused the same way (isVaultNewerThanBuild)
+    const req = indexedDB.open(name, VAULT_DB_VERSION);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(KV_STORE)) {
         req.result.createObjectStore(KV_STORE);

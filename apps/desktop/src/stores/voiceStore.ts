@@ -47,6 +47,7 @@ import { VOICE_SPEAK_REFUSED_MESSAGE } from '@voxium/shared';
 import type { VoiceUser, TransportOptions, E2ECallSignal } from '@voxium/shared';
 import type { CallPeerDevice } from '../services/e2e/callCrypto';
 import { isE2ESessionEnded } from '../services/e2e/session';
+import { vaultNewerSentence } from '../services/vaultNewerNotice';
 import { resolveStunUrl } from '../utils/stunUrl';
 import { isHeldReadOnly } from '../utils/dmParticipant';
 
@@ -105,6 +106,24 @@ const ICE_SERVERS: RTCIceServer[] = [
 
 const ICE_RESTART_DELAY_MS = 3000;
 const MAX_TRANSPORT_REJOIN_ATTEMPTS = 3;
+
+/**
+ * What to tell the person when an encrypted call or secure voice session
+ * could not start: the sentence of a vault a newer version of Voxium wrote
+ * when the last E2E start found one (e2eStore startFailureKind), since
+ * waiting or trying again cannot help then; else the sentence of
+ * `fallbackKey`. Only the words change, never what the caller does; a caller
+ * shows them only if no newer join or call started while they were read.
+ */
+async function e2eStartFailureSentence(fallbackKey: string): Promise<string> {
+  try {
+    const { useE2EStore } = await import('./e2eStore');
+    if (useE2EStore.getState().startFailureKind === 'vault-newer') return vaultNewerSentence();
+  } catch (err) {
+    console.warn('[Voice] The E2E start state could not be read:', err instanceof Error ? err.message : err);
+  }
+  return i18n.t(fallbackKey);
+}
 
 /** Wait until the E2E store reports ready (or errored / timed out). */
 async function waitForE2EReady(timeoutMs: number): Promise<void> {
@@ -1877,7 +1896,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
         stopSpeakingDetection();
         stopNoiseSuppression();
         console.error('[SecureVoice] Could not start the E2E media session — join aborted:', err);
-        toast.error(i18n.t('secureVoice.cantJoin'));
+        const sentence = await e2eStartFailureSentence('secureVoice.cantJoin');
+        // a newer join or leave while the words were read owns the UI
+        if (generation === voiceSessionGeneration) toast.error(sentence);
         return;
       }
     }
@@ -3310,7 +3331,11 @@ export const useVoiceStore = create<VoiceState>((set, get) => ({
       // side, with an honest message.
       console.warn('[DMVoice] E2E device unavailable — refusing to start an unprotectable call');
       get().handleDMCallEnded();
-      toast.error(i18n.t('e2e.callNotReady'));
+      // the end above moved the generation on: a call started while the words
+      // are read moves it again, and owns the UI then
+      const ended = voiceSessionGeneration;
+      const sentence = await e2eStartFailureSentence('e2e.callNotReady');
+      if (ended === voiceSessionGeneration) toast.error(sentence);
       return;
     }
 

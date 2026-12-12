@@ -38,6 +38,7 @@
 // shown instead of the app) all read the same ownership.
 import {
   E2EVaultNotOwnedError,
+  isVaultNewerThanBuild,
   stampVaultOwner,
   vaultDbName,
   type VaultFence,
@@ -163,6 +164,17 @@ interface OwnershipRecord {
    */
   claimPending: boolean;
   /**
+   * The token's write was refused because a newer version of Voxium wrote
+   * the vault (vault.ts, VAULT_DB_VERSION): this page can never use it. In
+   * fence mode it holds no lock either, while the tab that really owns the
+   * vault may be answering too, so such a page answers a question about the
+   * vault only to name a call of its own (the asker warns about it), and
+   * never lets a vault it cannot use go on request: the first answer an asker
+   * takes must not be one that hides the real owner's call or tells it to go
+   * on before the real owner has let go. Cleared once a write goes through.
+   */
+  refusedAsNewer: boolean;
+  /**
    * Given up to a tab that asked for it ("Use it here"), and waiting for this
    * page's teardowns: the token stays for them (a key-share claim in flight
    * writes what it was handed), until they have settled and `released` is
@@ -204,7 +216,8 @@ interface OwnershipRecord {
  * What the page does about its calls. Each hook is given the account of the
  * vault concerned, and is called only for the account the page is signed in
  * to now: a question or a release about the vault of an account this page
- * signed out of (its teardown still pending) answers 'none' and ends nothing.
+ * signed out of (its teardown still pending) answers 'none' and ends nothing
+ * (a passive owner, passiveOwner, answers nothing then).
  */
 export interface VaultOwnershipHooks {
   /** Which call this page has running, answered to a tab that asks. */
@@ -385,6 +398,15 @@ function parseMessage(data: unknown): OwnershipMessage | null {
   }
 }
 
+/**
+ * A page that counts as owning the vault without the lock (fence mode) and
+ * cannot use it (refusedAsNewer): another tab may own it for real, and that
+ * tab's answers are the ones an asker must act on.
+ */
+function passiveOwner(record: OwnershipRecord): boolean {
+  return record.mode === 'fence' && record.refusedAsNewer;
+}
+
 function ownedRecordFor(vaultKey: string): OwnershipRecord | null {
   for (const record of records.values()) {
     if (record.vaultKey === vaultKey && record.state === 'owned') return record;
@@ -452,12 +474,16 @@ function onMessage(data: unknown): void {
       const record = ownedRecordFor(message.vault);
       if (!record) return;
       const call = liveCallFor(record);
+      // a page without the lock that cannot use the vault speaks only for a call of its own
+      if (passiveOwner(record) && call === 'none') return;
       post({ v: 1, type: 'status', vault: message.vault, to: message.from, nonce: message.nonce, call });
       return;
     }
     case 'release': {
       const record = ownedRecordFor(message.vault);
       if (!record) return;
+      // the tab that really owns the vault answers; this one goes when it hears `taken`
+      if (passiveOwner(record)) return;
       // the answer first: the asker's clock measures this, not the teardown
       post({ v: 1, type: 'releasing', vault: message.vault, to: message.from, nonce: message.nonce });
       lose(record, 'released', { to: message.from, nonce: message.nonce });
@@ -725,10 +751,16 @@ function requestLock(
  * (yieldToTaken), read back with a check that writes nothing and never makes
  * the database. This start owns it only when that token is its own; another
  * page's, none, no database or a failed read, and it waits instead (`busy`).
+ *
+ * A vault a newer version of Voxium wrote refuses the write for good
+ * (vault.ts, VAULT_DB_VERSION): the other tabs are not told this page took
+ * it, since a tab that holds its lock gives the vault up on that word alone,
+ * and this page could not open it.
  */
 async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow = true): Promise<'owned' | 'busy' | 'lost'> {
   const token = randomId();
   let written = false;
+  let newerVault = false;
   if (stampNow) {
     try {
       await env().stamp(record.vaultName, token, 'claim');
@@ -736,6 +768,7 @@ async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow 
     } catch (err) {
       // The service's start writes it again (ensureOwned), and fails as a vault
       // failure if it cannot: E2E unavailable, never the screen of a lost vault
+      newerVault = isVaultNewerThanBuild(err);
       console.warn('e2e: the vault owner token could not be written:', errText(err));
     }
   }
@@ -764,11 +797,12 @@ async function becomeOwner(record: OwnershipRecord, announce: boolean, stampNow 
   record.waitAbort = null;
   record.token = token;
   record.claimPending = !written;
+  record.refusedAsNewer = newerVault;
   record.state = 'owned';
   record.lostReason = null;
   record.takenWhileAcquiring = false;
   record.generation++;
-  if (announce) post({ v: 1, type: 'taken', vault: record.vaultKey, from: pageId });
+  if (announce && !newerVault) post({ v: 1, type: 'taken', vault: record.vaultKey, from: pageId });
   notify();
   return 'owned';
 }
@@ -823,6 +857,7 @@ function newRecord(vaultName: string, userId: string): OwnershipRecord {
     state: 'acquiring',
     token: null,
     claimPending: false,
+    refusedAsNewer: false,
     retiring: false,
     takenWhileAcquiring: false,
     callAtStart: null,
@@ -1026,7 +1061,8 @@ async function claimInFenceMode(record: OwnershipRecord): Promise<'owned' | 'bus
  * Take the vault over now: "Take over anyway", or the end of a hand-over the
  * owner agreed to. A steal in lock mode (the owner's lock is taken away and
  * its writes are fenced from then on), a claim in fence mode; either way the
- * other tabs are told. A steal the lock manager refuses, or that has not
+ * other tabs are told, unless a vault a newer version wrote refused the claim
+ * (becomeOwner). A steal the lock manager refuses, or that has not
  * settled within LOCK_REQUEST_SETTLE_MS (abandoned), leaves the page in fence
  * mode: the person chose to take over, and the claim fences the owner. The
  * page stays out of the lock's queue until this is done. A page that gave the
@@ -1064,6 +1100,47 @@ export async function takeOverVault(userId: string, vaultName: string = vaultDbN
     taking.takingOver = false;
     // still waiting (nothing was taken): back in the queue, while visible
     if (taking.state === 'waiting' && taking.mode === 'lock' && records.get(vaultName) === taking) startWaiting(taking);
+  }
+}
+
+/** The token a version probe checks against: never one a page writes (randomId), so the check only reads. */
+const VERSION_PROBE_TOKEN = 'version-probe';
+
+/**
+ * How long the version read before a takeover may take. An open held back
+ * (an upgrade or a delete waiting in another tab) may never answer: the
+ * takeover then goes on as it would have without the read.
+ */
+export const VERSION_PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Was the vault on disk written by a newer version of Voxium than this page
+ * (vault.ts, VAULT_DB_VERSION)? Asked before this page displaces the tab that
+ * owns the vault: this page could not open the vault it took, while that tab
+ * may run the newer version. Read with the owner check ('keep'), which writes
+ * nothing and never makes the database; any other failure of the read, or no
+ * answer within VERSION_PROBE_TIMEOUT_MS, answers false, and the caller goes
+ * on as it would have.
+ */
+export async function vaultNewerThanThisPage(userId: string, vaultName: string = vaultDbName(userId)): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), VERSION_PROBE_TIMEOUT_MS);
+  });
+  try {
+    const read = env()
+      .stamp(vaultName, VERSION_PROBE_TOKEN, 'keep')
+      .then(() => 'read' as const);
+    if ((await Promise.race([read, late])) === 'late') {
+      console.warn('e2e: the vault version was not read in time before taking it over (going on)');
+    }
+    return false;
+  } catch (err) {
+    if (isVaultNewerThanBuild(err)) return true;
+    console.warn('e2e: the vault could not be read before taking it over (going on):', errText(err));
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1338,9 +1415,19 @@ async function ensureOwned(userId: string, vaultName: string): Promise<void> {
   // (IndexedDB unusable): the start fails as a vault failure, and the next
   // start writes or checks again.
   const claim = record.claimPending;
-  const stamp = await env().stamp(vaultName, token, claim ? 'claim' : 'keep');
+  let stamp: VaultOwnerStamp;
+  try {
+    stamp = await env().stamp(vaultName, token, claim ? 'claim' : 'keep');
+  } catch (err) {
+    // a vault a newer version wrote: this page can never use it (refusedAsNewer)
+    if (isVaultNewerThanBuild(err) && records.get(vaultName) === record) record.refusedAsNewer = true;
+    throw err;
+  }
   if (record.state !== 'owned' || record.token !== token) throw new E2EVaultNotOwnedError();
-  if (claim) record.claimPending = false;
+  if (claim) {
+    record.claimPending = false;
+    record.refusedAsNewer = false;
+  }
   if (stamp === 'other' || stamp === 'missing') {
     lose(record, 'fenced');
     throw new E2EVaultNotOwnedError();
