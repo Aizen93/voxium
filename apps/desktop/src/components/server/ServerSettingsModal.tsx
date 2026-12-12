@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useEffectEvent } from 'react';
 import { useTranslation, Trans } from 'react-i18next';
 import { useServerStore } from '../../stores/serverStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -504,6 +504,9 @@ function LimitsTab({ serverId }: { serverId: string }) {
   const [limits, setLimits] = useState<ResourceLimits | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const reportLoadFailure = useEffectEvent(() => {
+    toast.error(t('serverSettings.limits.failedToLoad'));
+  });
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -511,7 +514,7 @@ function LimitsTab({ serverId }: { serverId: string }) {
         const { data } = await api.get(`/servers/${serverId}/limits`);
         if (!cancelled) setLimits(data.data);
       } catch {
-        if (!cancelled) toast.error(t('serverSettings.limits.failedToLoad'));
+        if (!cancelled) reportLoadFailure();
       } finally {
         if (!cancelled) setLoading(false);
       }

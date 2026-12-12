@@ -92,9 +92,11 @@ export function MentionAutocomplete({ text, cursorPos, canMentionEveryone = fals
     ]);
   }, [members, offerEveryone]);
 
-  // Debounced server-side search
+  // Debounced server-side search: again only when the typed name or the space
+  // changes (`mention` is a new object at every render)
+  const query = mention?.query ?? '';
   useEffect(() => {
-    if (!mention || !activeServerId || mention.query.length === 0) {
+    if (!activeServerId || query.length === 0) {
       // Cancel any in-flight request when mention context is lost
       if (abortRef.current) abortRef.current.abort();
       if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -105,7 +107,6 @@ export function MentionAutocomplete({ text, cursorPos, canMentionEveryone = fals
     // Cancel previous debounce
     if (debounceRef.current) clearTimeout(debounceRef.current);
 
-    const query = mention.query;
     const serverId = activeServerId;
 
     debounceRef.current = setTimeout(async () => {
@@ -136,7 +137,7 @@ export function MentionAutocomplete({ text, cursorPos, canMentionEveryone = fals
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
-  }, [mention?.query, activeServerId]); // Only re-trigger on query/serverId changes
+  }, [query, activeServerId]);
 
   // Cleanup abort controller on unmount
   useEffect(() => {

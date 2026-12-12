@@ -144,13 +144,14 @@ export function UserProfilePopup({ userId, anchorRef, popupProps, onClose }: Pro
 
   // Re-measure once after first render when we have the actual popup height.
   // Keyed on boolean transition (null → non-null) to avoid infinite loop
-  // (updatePosition sets position, so position itself can't be a dependency).
+  // (updatePosition sets position, so position itself can't be a dependency;
+  // updatePosition does not change when position does).
   const hasPosition = position !== null;
   useEffect(() => {
     if (hasPosition) updatePosition();
     // Re-measure when the content changes height: the membership row (roles,
     // "joined" line) or the public profile landing after the first paint
-  }, [hasPosition, member, fetchedUser]); // intentionally excludes updatePosition — it calls setPosition which would loop
+  }, [hasPosition, member, fetchedUser, updatePosition]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

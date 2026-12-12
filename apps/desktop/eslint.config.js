@@ -1,6 +1,7 @@
 import eslint from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import { browserCodeConfig } from '../../scripts/lib/eslintBrowserCode.mjs';
+import { reactHooksConfig } from '../../scripts/lib/eslintReactHooks.mjs';
 
 export default tseslint.config(
   eslint.configs.recommended,
@@ -16,5 +17,7 @@ export default tseslint.config(
   },
   // src/ outside the tests runs in a browser: no Node global, no Node built-in module
   browserCodeConfig,
+  // a hook called conditionally, a dependency an effect reads and does not list
+  reactHooksConfig,
   { ignores: ['dist/'] },
 );

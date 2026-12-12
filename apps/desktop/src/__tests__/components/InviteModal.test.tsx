@@ -9,10 +9,10 @@ import { createRoot, type Root } from 'react-dom/client';
  * such page).
  */
 
-const t = (k: string) => k;
+const i18n = vi.hoisted(() => ({ t: (k: string) => k }));
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
-  return { ...actual, useTranslation: () => ({ t }) };
+  return { ...actual, useTranslation: () => ({ t: i18n.t }) };
 });
 const { createInvite } = vi.hoisted(() => ({ createInvite: vi.fn() }));
 vi.mock('../../stores/serverStore', () => {
@@ -43,6 +43,7 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.unstubAllEnvs();
+  i18n.t = (k: string) => k;
   resetWebClientBaseForTests();
 });
 
@@ -57,6 +58,26 @@ describe('InviteModal', () => {
     expect(createInvite).toHaveBeenCalledWith('s1');
     expect(input.value).toBe(`${window.location.origin}/invite/UsLnacI8`);
     expect(input.value).not.toContain('api.example.com');
+  });
+
+  it('a language change while it is open creates no second invite', async () => {
+    await open();
+    i18n.t = (k: string) => `fr:${k}`;
+    const input = await open();
+    expect(container.textContent).toContain('fr:server.invite.title');
+    expect(createInvite).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe(`${window.location.origin}/invite/UsLnacI8`);
+  });
+
+  it('a failure that arrives after a language change is shown in the new language', async () => {
+    let fail!: (err: unknown) => void;
+    createInvite.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await open();
+    i18n.t = (k: string) => `fr:${k}`;
+    await open();
+    await act(async () => { fail({}); });
+    expect(container.textContent).toContain('fr:server.invite.failedToCreate');
+    expect(createInvite).toHaveBeenCalledTimes(1);
   });
 
   it('copies that same link', async () => {

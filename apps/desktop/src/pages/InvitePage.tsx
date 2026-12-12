@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useEffectEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useServerStore } from '../stores/serverStore';
@@ -26,6 +26,10 @@ export function InvitePage() {
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState('');
 
+  const showFailure = useEffectEvent((err: unknown) => {
+    setError(getTranslatedError(err, t, 'invite.invalidOrExpired'));
+    setLoading(false);
+  });
   useEffect(() => {
     if (!code) return;
     api.get(`/invites/${code}`)
@@ -33,10 +37,7 @@ export function InvitePage() {
         setPreview(data.data);
         setLoading(false);
       })
-      .catch((err: unknown) => {
-        setError(getTranslatedError(err, t, 'invite.invalidOrExpired'));
-        setLoading(false);
-      });
+      .catch((err: unknown) => showFailure(err));
   }, [code]);
 
   const handleJoin = async () => {

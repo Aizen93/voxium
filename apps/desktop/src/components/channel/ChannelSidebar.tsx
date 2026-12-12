@@ -557,7 +557,7 @@ export function ChannelSidebar() {
     [categories]
   );
 
-  const uncategorizedChannels = channelsByCategory.get(null) || [];
+  const uncategorizedChannels = useMemo(() => channelsByCategory.get(null) ?? [], [channelsByCategory]);
 
   // Sortable IDs for DndContext
   const categoryIds = useMemo(

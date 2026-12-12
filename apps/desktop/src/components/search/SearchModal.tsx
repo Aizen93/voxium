@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useEffectEvent, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import axios from 'axios';
 import { api } from '../../services/api';
@@ -162,11 +162,15 @@ export function SearchModal({ onClose, serverId, channels, conversationId, parti
     };
   }, [query, doSearch]);
 
-  // Re-search when channel filter changes
-  useEffect(() => {
+  // Re-search at once when the channel filter changes, with the query as it is
+  // then (typing goes through the debounce above)
+  const searchCurrentQuery = useEffectEvent(() => {
     if (query.length >= 2) {
       doSearch(query);
     }
+  });
+  useEffect(() => {
+    searchCurrentQuery();
   }, [channelFilter]);
 
   const handleLoadMore = () => {

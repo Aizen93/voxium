@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useEffectEvent, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useServerStore } from '../../stores/serverStore';
 import { toast } from '../../stores/toastStore';
@@ -141,7 +141,12 @@ export function ChannelPermissionsEditor({
     }
   }, [sortedRoles, selectedRoleId]);
 
-  // Fetch overrides on mount
+  // Fetch overrides on mount. The failure notice reads the language of the
+  // moment: a language change must not fetch again, which would throw away the
+  // edits not saved yet.
+  const reportLoadFailure = useEffectEvent(() => {
+    toast.error(t('channelPermissions.failedToLoad'));
+  });
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -165,7 +170,7 @@ export function ChannelPermissionsEditor({
       } catch (err) {
         if (!cancelled) {
           console.error('Failed to fetch channel permissions:', err);
-          toast.error(t('channelPermissions.failedToLoad'));
+          reportLoadFailure();
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -252,6 +257,7 @@ export function ChannelPermissionsEditor({
     serverId,
     channelId,
     setChannelPermissionOverride,
+    t,
   ]);
 
   const handleReset = useCallback(() => {

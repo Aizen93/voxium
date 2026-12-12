@@ -3635,8 +3635,9 @@ function serverMutedInActiveChannel(state: VoiceState): boolean {
  * A push-to-talk press under a moderator's mute is refused as the unmute
  * click is, with the same notice: the server would keep the microphone
  * silent while the person's own controls showed it open. Answers whether
- * the press was refused; a refused press holds nothing, so the key is left
- * alone (usePushToTalk).
+ * the press was refused; a refused press holds nothing, but it is taken: its
+ * default and its repeats' and release's are prevented, so the key presses no
+ * focused button either (usePushToTalk).
  */
 export function refusePushToTalkUnderServerMute(): boolean {
   if (!serverMutedInActiveChannel(useVoiceStore.getState())) return false;

@@ -143,7 +143,7 @@ export function AnnouncementBanner() {
       }
       return true;
     });
-    // expiryTick is not read: it only makes the filter run again once an expiry has passed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- expiryTick is not read: it only makes the filter run again once an expiry has passed
   }, [announcements, dismissedIds, activeServerId, expiryTick]);
 
   useEffect(() => {

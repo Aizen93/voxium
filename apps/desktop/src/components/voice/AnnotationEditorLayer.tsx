@@ -544,14 +544,15 @@ export function AnnotationEditorLayer({ videoRef, capabilities = ALL_TOOL_CAPABI
   // Escape cancels an open caption. Selection keys (Delete, Escape-deselect)
   // and every other shortcut live in useAnnotationShortcuts — one listener,
   // one editable-target guard, one PTT rule.
+  const { cancel: cancelText } = text;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || isEditableTarget(e.target)) return;
-      text.cancel();
+      cancelText();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [text.cancel]);
+  }, [cancelText]);
 
   if (rect.w <= 0 || rect.h <= 0) return null;
 

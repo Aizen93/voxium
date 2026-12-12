@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useEffectEvent, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { useSettingsStore } from '../../stores/settingsStore';
@@ -643,7 +643,7 @@ function AppearanceTab() {
     }
     // Reset input so same file can be re-selected
     if (fileInputRef.current) fileInputRef.current.value = '';
-  }, []);
+  }, [t]);
 
   const handleEdit = useCallback((localId: string) => {
     const ct = customThemes.find((t) => t.localId === localId);
@@ -655,7 +655,7 @@ function AppearanceTab() {
   const handleDelete = useCallback((localId: string) => {
     deleteLocalTheme(localId);
     toast.success(t('settings.appearance.themeDeleted'));
-  }, [deleteLocalTheme]);
+  }, [deleteLocalTheme, t]);
 
   const handlePublish = useCallback(async (localId: string) => {
     const ct = customThemes.find((t) => t.localId === localId);
@@ -682,7 +682,7 @@ function AppearanceTab() {
     } finally {
       setPublishing(null);
     }
-  }, [customThemes, setThemeRemoteId]);
+  }, [customThemes, setThemeRemoteId, t]);
 
   const handleUnpublish = useCallback(async (localId: string) => {
     const ct = customThemes.find((t) => t.localId === localId);
@@ -696,7 +696,7 @@ function AppearanceTab() {
     } finally {
       setPublishing(null);
     }
-  }, [customThemes]);
+  }, [customThemes, t]);
 
   return (
     <div className="space-y-6">
@@ -955,105 +955,111 @@ function AudioTab() {
   const [micLevel, setMicLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  const micStreamRef = useRef<MediaStream | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const rafRef = useRef<number | null>(null);
-
-  const stopMicPreview = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch((err: unknown) => console.warn('[Settings] The microphone preview audio context did not close:', err instanceof Error ? err.message : String(err)));
-      audioCtxRef.current = null;
-    }
-    setMicLevel(0);
-  }, []);
-
-  const startMicPreview = useCallback(async (deviceId: string) => {
-    stopMicPreview();
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setError(t('settings.audio.micNotAvailable'));
-      return;
-    }
-
-    try {
-      const constraints: MediaStreamConstraints = {
-        audio: deviceId ? { deviceId: { exact: deviceId } } : true,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      micStreamRef.current = stream;
-
-      const ctx = new AudioContext();
-      audioCtxRef.current = ctx;
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 2048;
-      source.connect(analyser);
-
-      const dataArray = new Float32Array(analyser.fftSize);
-
-      function tick() {
-        analyser.getFloatTimeDomainData(dataArray);
-        let sum = 0;
-        for (let i = 0; i < dataArray.length; i++) {
-          sum += dataArray[i] * dataArray[i];
-        }
-        const rms = Math.sqrt(sum / dataArray.length);
-        setMicLevel(Math.min(rms / 0.15, 1));
-        rafRef.current = requestAnimationFrame(tick);
-      }
-      rafRef.current = requestAnimationFrame(tick);
-      setError(null);
-    } catch {
-      toast.error(t('settings.audio.couldNotAccessMic'));
-      setError(t('settings.audio.couldNotAccessMic'));
-    }
-  }, [stopMicPreview]);
+  // The sentences are translated outside the effects' dependencies: a language
+  // change must neither list the devices nor open the microphone again
+  const showDevices = useEffectEvent((devices: MediaDeviceInfo[]) => {
+    setInputDevices(
+      devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d) => ({ deviceId: d.deviceId, label: d.label || t('settings.audio.microphoneFallback', { id: d.deviceId.slice(0, 8) }) }))
+    );
+    setOutputDevices(
+      devices
+        .filter((d) => d.kind === 'audiooutput')
+        .map((d) => ({ deviceId: d.deviceId, label: d.label || t('settings.audio.speakerFallback', { id: d.deviceId.slice(0, 8) }) }))
+    );
+  });
+  const showDeviceListUnsupported = useEffectEvent(() => setError(t('settings.audio.deviceEnumNotAvailable')));
+  const showDeviceListFailure = useEffectEvent(() => setError(t('settings.audio.couldNotListDevices')));
+  const showMicUnsupported = useEffectEvent(() => setError(t('settings.audio.micNotAvailable')));
+  const showMicFailure = useEffectEvent(() => {
+    toast.error(t('settings.audio.couldNotAccessMic'));
+    setError(t('settings.audio.couldNotAccessMic'));
+  });
 
   useEffect(() => {
     async function loadDevices() {
       if (!navigator.mediaDevices?.enumerateDevices) {
-        setError(t('settings.audio.deviceEnumNotAvailable'));
+        showDeviceListUnsupported();
         return;
       }
 
       try {
         if (navigator.mediaDevices.getUserMedia) {
           const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          tempStream.getTracks().forEach((t) => t.stop());
+          tempStream.getTracks().forEach((track) => track.stop());
         }
 
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        setInputDevices(
-          devices
-            .filter((d) => d.kind === 'audioinput')
-            .map((d) => ({ deviceId: d.deviceId, label: d.label || t('settings.audio.microphoneFallback', { id: d.deviceId.slice(0, 8) }) }))
-        );
-        setOutputDevices(
-          devices
-            .filter((d) => d.kind === 'audiooutput')
-            .map((d) => ({ deviceId: d.deviceId, label: d.label || t('settings.audio.speakerFallback', { id: d.deviceId.slice(0, 8) }) }))
-        );
+        showDevices(await navigator.mediaDevices.enumerateDevices());
       } catch (err) {
         console.warn('[Settings] enumerateDevices failed:', err);
-        setError(t('settings.audio.couldNotListDevices'));
+        showDeviceListFailure();
       }
     }
 
     loadDevices();
   }, []);
 
+  // The level meter's microphone is open only while this effect is: one that
+  // opens after the tab has closed, or after another device was chosen, is
+  // closed at once and shows nothing.
   useEffect(() => {
-    startMicPreview(audioInputDeviceId);
-    return () => stopMicPreview();
-  }, [audioInputDeviceId, startMicPreview, stopMicPreview]);
+    let ended = false;
+    let stream: MediaStream | null = null;
+    let ctx: AudioContext | null = null;
+    let raf: number | null = null;
+
+    async function startMicPreview() {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showMicUnsupported();
+        return;
+      }
+
+      try {
+        const opened = await navigator.mediaDevices.getUserMedia({
+          audio: audioInputDeviceId ? { deviceId: { exact: audioInputDeviceId } } : true,
+        });
+        if (ended) {
+          opened.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        stream = opened;
+
+        ctx = new AudioContext();
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 2048;
+        source.connect(analyser);
+
+        const dataArray = new Float32Array(analyser.fftSize);
+
+        function tick() {
+          analyser.getFloatTimeDomainData(dataArray);
+          let sum = 0;
+          for (let i = 0; i < dataArray.length; i++) {
+            sum += dataArray[i] * dataArray[i];
+          }
+          const rms = Math.sqrt(sum / dataArray.length);
+          setMicLevel(Math.min(rms / 0.15, 1));
+          raf = requestAnimationFrame(tick);
+        }
+        raf = requestAnimationFrame(tick);
+        setError(null);
+      } catch (err) {
+        console.warn('[Settings] The microphone preview did not start:', err instanceof Error ? err.message : String(err));
+        if (!ended) showMicFailure();
+      }
+    }
+
+    void startMicPreview();
+    return () => {
+      ended = true;
+      if (raf !== null) cancelAnimationFrame(raf);
+      stream?.getTracks().forEach((track) => track.stop());
+      ctx?.close().catch((err: unknown) => console.warn('[Settings] The microphone preview audio context did not close:', err instanceof Error ? err.message : String(err)));
+      setMicLevel(0);
+    };
+  }, [audioInputDeviceId]);
 
   return (
     <div>

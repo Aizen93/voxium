@@ -72,7 +72,7 @@ export function useServerPermissions(serverId: string | null | undefined, userId
   // rather than stay on a stale yes. It is tried once more after a short
   // delay; a reconnect (below) asks again too.
   useEffect(() => {
-    if (!key || !serverId) return;
+    if (!key || !scope || !serverId) return;
     if (cache.has(key)) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -84,7 +84,7 @@ export function useServerPermissions(serverId: string | null | undefined, userId
             if (oldest !== undefined) cache.delete(oldest);
           }
           cache.set(key, bits);
-          if (!cancelled) setAnswer({ key, scope: scope!, bits });
+          if (!cancelled) setAnswer({ key, scope, bits });
         })
         .catch((err) => {
           console.warn('[Permissions] Failed to fetch effective permissions:', err instanceof Error ? err.message : err);
@@ -100,7 +100,7 @@ export function useServerPermissions(serverId: string | null | undefined, userId
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [key, serverId, fetchEffectivePermissions, reload]);
+  }, [key, scope, serverId, fetchEffectivePermissions, reload]);
 
   // After a reconnect the roles may have changed while the socket was away:
   // forget the cached answer and ask again

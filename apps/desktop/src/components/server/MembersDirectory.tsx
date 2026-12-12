@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useServerStore } from '../../stores/serverStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -81,11 +81,12 @@ export function MembersDirectory({ serverId }: { serverId: string }) {
   // The next page loads as the end of the list scrolls into view; the button
   // stays for keyboards, for tests, and for the environments without an observer
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const onEndVisible = useEffectEvent(() => loadMore());
   useEffect(() => {
     const el = sentinelRef.current;
     if (!el || !hasMore || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) loadMore();
+      if (entries.some((e) => e.isIntersecting)) onEndVisible();
     });
     observer.observe(el);
     return () => observer.disconnect();

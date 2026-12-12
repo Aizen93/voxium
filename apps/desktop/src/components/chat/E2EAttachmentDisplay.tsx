@@ -31,7 +31,7 @@ interface Props {
 /** Fetch the ciphertext through the authenticated proxy and decrypt it in the
  *  engine; the plaintext is made into a Blob of the real type. The download
  *  has no bound on its time: that depends on the file and the link. */
-async function fetchAndDecrypt(meta: E2EAttachmentMeta): Promise<Blob> {
+async function fetchAndDecrypt(meta: Pick<E2EAttachmentMeta, 's3Key' | 'key' | 'iv' | 'mimeType'>): Promise<Blob> {
   const [{ data }, engine] = await Promise.all([
     api.get(`/uploads/${meta.s3Key}`, { responseType: 'arraybuffer', timeout: NO_REQUEST_TIMEOUT }),
     import('../../services/e2e/engine'),
@@ -71,6 +71,9 @@ function EagerE2EAttachment({ meta }: Props) {
   const { t } = useTranslation();
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  // The fields, not the object: a row decrypted again (an edit, a refetch)
+  // carries a new one for the same file
+  const { s3Key, key, iv, mimeType } = meta;
 
   useEffect(() => {
     let revoked = false;
@@ -78,7 +81,7 @@ function EagerE2EAttachment({ meta }: Props) {
 
     (async () => {
       try {
-        const blob = await fetchAndDecrypt(meta);
+        const blob = await fetchAndDecrypt({ s3Key, key, iv, mimeType });
         if (revoked) return;
         url = URL.createObjectURL(blob);
         setBlobUrl(url);
@@ -94,7 +97,7 @@ function EagerE2EAttachment({ meta }: Props) {
       revoked = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [meta.s3Key, meta.key, meta.iv, meta.mimeType]);
+  }, [s3Key, key, iv, mimeType]);
 
   const Icon = iconFor(meta.mimeType);
 

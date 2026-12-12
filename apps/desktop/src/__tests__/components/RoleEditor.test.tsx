@@ -11,9 +11,12 @@ import type { Role } from '@voxium/shared';
  * general category, next to the other server-management flags.
  */
 
+// One `t` for every render, as i18next gives until the language changes: with a
+// new one each time, a callback that keeps an old list of roles would not show
+const t = (k: string) => k;
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
-  return { ...actual, useTranslation: () => ({ t: (k: string) => k }) };
+  return { ...actual, useTranslation: () => ({ t }) };
 });
 
 vi.mock('../../stores/serverStore', () => {
@@ -89,6 +92,28 @@ describe('RoleEditor — the order of the list', () => {
       container.remove();
     }
     render();
+  });
+});
+
+describe('RoleEditor — the name of a new role', () => {
+  it('is free among the roles the space has now, not those it had when the editor opened', async () => {
+    const createRole = useServerStore.getState().createRole as Mock;
+    const named = (id: string, name: string): Role => ({ ...roles[0], id, name });
+    const create = () => [...container.querySelectorAll('button')].find((b) => b.textContent === 'roles.createRole')!;
+
+    render();
+    createRole.mockResolvedValueOnce(named('r-new', 'roles.newRole'));
+    await act(async () => create().click());
+    expect(createRole).toHaveBeenLastCalledWith('s1', 'roles.newRole');
+
+    // role:created adds it to the list: the next one needs another name, or the
+    // server refuses it as taken
+    const after = [named('r-new', 'roles.newRole'), ...roles];
+    act(() => root.render(<RoleEditor serverId="s1" roles={after} canManageRoles />));
+    createRole.mockResolvedValueOnce(named('r-new-2', 'roles.newRole 2'));
+    await act(async () => create().click());
+    expect(createRole).toHaveBeenCalledTimes(2);
+    expect(createRole).toHaveBeenLastCalledWith('s1', 'roles.newRole 2');
   });
 });
 
