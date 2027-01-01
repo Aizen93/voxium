@@ -14,16 +14,16 @@
   "dependencies": {
     "@fontsource/inter": "^5.3.1",
     "@voxium/shared": "workspace:*",
-    "axios": "^1.22.0",
+    "axios": "^1.23.0",
     "clsx": "^2.1.1",
-    "cobe": "^2.1.0",
-    "flag-icons": "^7.6.0",
-    "lucide-react": "^1.89.0",
+    "cobe": "^2.2.1",
+    "flag-icons": "^7.10.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "react-router-dom": "^7.18.7",
+    "react-router-dom": "^7.18.8",
     "socket.io-client": "^4.8.4",
-    "zustand": "^5.1.0"
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
